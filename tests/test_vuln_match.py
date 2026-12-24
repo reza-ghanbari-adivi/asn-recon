@@ -238,7 +238,20 @@ class SeverityEnrichmentTests(unittest.TestCase):
         self.assertEqual(vuln_match.severity_from_score(""), "")
 
     def test_parse_nvd_cve_prefers_primary_v31(self):
-        payload = {"vulnerabilities": [{"cve": {"id": "CVE-2025-24813", "metrics": {
+        payload = {"vulnerabilities": [{"cve": {
+            "id": "CVE-2025-24813",
+            "published": "2025-03-10T15:15:00.000",
+            "vulnStatus": "Analyzed",
+            "descriptions": [
+                {"lang": "es", "value": "texto"},
+                {"lang": "en", "value": "Apache Tomcat remote code execution via partial PUT."},
+            ],
+            "weaknesses": [{"description": [
+                {"lang": "en", "value": "CWE-502"}, {"lang": "en", "value": "NVD-CWE-noinfo"},
+            ]}],
+            "references": [{"url": "https://tomcat.apache.org/security.html"},
+                           {"url": "https://nvd.nist.gov/vuln/detail/CVE-2025-24813"}],
+            "metrics": {
             "cvssMetricV31": [
                 {"type": "Secondary", "cvssData": {"baseScore": 8.0, "baseSeverity": "HIGH"}},
                 {"type": "Primary", "cvssData": {
@@ -252,6 +265,11 @@ class SeverityEnrichmentTests(unittest.TestCase):
         self.assertEqual(metrics["severity"], "Critical")
         self.assertEqual(metrics["source"], "NVD")
         self.assertIn("CVSS:3.1", metrics["cvss_vector"])
+        self.assertEqual(metrics["published"], "2025-03-10")
+        self.assertEqual(metrics["cwe"], "CWE-502")
+        self.assertIn("partial PUT", metrics["description"])
+        self.assertEqual(len(metrics["references"]), 2)
+        self.assertEqual(metrics["status"], "Analyzed")
 
     def test_parse_nvd_cve_without_metrics(self):
         self.assertIsNone(vuln_match.parse_nvd_cve({}))
@@ -264,6 +282,7 @@ class SeverityEnrichmentTests(unittest.TestCase):
                 json.dumps({"CVE-1": {
                     "cvss": 9.8, "cvss_vector": "CVSS:3.1/X",
                     "severity": "Critical", "source": "NVD",
+                    "description": "cached description",
                 }}),
                 encoding="utf-8",
             )
@@ -305,6 +324,58 @@ class SeverityEnrichmentTests(unittest.TestCase):
             result = vuln_match.enrich_matches_with_nvd(matches, min_interval=0)
         self.assertEqual(result[0]["Severity"], "")
         self.assertEqual(result[0]["CVE"], "CVE-1")
+
+    def test_enrich_fills_details_from_nvd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "nvd.json"
+            matches = [blank_match("CVE-2025-24813")]
+            matches[0].update({"Description": "", "CWE": "", "Reference": "", "Published": ""})
+            payload = {"cvss": 9.8, "cvss_vector": "CVSS:3.1/X", "severity": "Critical",
+                       "description": "Tomcat RCE", "cwe": "CWE-502",
+                       "references": ["https://tomcat.apache.org/security.html"],
+                       "published": "2025-03-10", "source": "NVD"}
+            with patch.object(vuln_match, "fetch_nvd_cve", return_value=payload):
+                result = vuln_match.enrich_matches_with_nvd(
+                    matches, cache_path=cache_path, min_interval=0,
+                )
+            row = result[0]
+            self.assertEqual(row["Description"], "Tomcat RCE")
+            self.assertEqual(row["CWE"], "CWE-502")
+            self.assertEqual(row["Reference"], "https://tomcat.apache.org/security.html")
+            self.assertEqual(row["Published"], "2025-03-10")
+            self.assertEqual(row["Severity"], "Critical")
+
+    def test_reference_falls_back_to_nvd_detail_page(self):
+        matches = [blank_match("CVE-2025-24813")]
+        matches[0].update({"Description": "", "CWE": "", "Reference": "", "Published": ""})
+        with patch.object(vuln_match, "fetch_nvd_cve", return_value={
+            "cvss": 9.8, "severity": "Critical", "references": [],
+        }):
+            result = vuln_match.enrich_matches_with_nvd(matches, min_interval=0)
+        self.assertEqual(
+            result[0]["Reference"], "https://nvd.nist.gov/vuln/detail/CVE-2025-24813"
+        )
+
+    def test_kev_notes_become_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            kev = Path(directory) / "kev.csv"
+            write_csv(kev, KEV_HEADER, [[
+                "CVE-2025-24813", "Apache", "Tomcat", "Apache Tomcat RCE", "2025-03-25",
+                "Tomcat partial PUT RCE", "Apply updates", "2025-04-15", "Known", "",
+                "https://nvd.nist.gov/vuln/detail/CVE-2025-24813", "CWE-502",
+            ]])
+            records = vuln_match.load_vulnerability_records(kev)
+            rows = [{"IP": "192.0.2.10", "Port": 8080, "Service": "http",
+                     "Product": "Apache Tomcat", "Version": "9.0.91"}]
+            results = vuln_match.match_vulnerabilities(
+                rows, [ipaddress.ip_network("192.0.2.0/24")], records
+            )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(
+            results[0]["Reference"], "https://nvd.nist.gov/vuln/detail/CVE-2025-24813"
+        )
+        self.assertEqual(results[0]["Due_Date"], "2025-04-15")
+        self.assertEqual(results[0]["Ransomware_Use"], "Known")
 
     def test_sort_matches_by_severity(self):
         matches = [

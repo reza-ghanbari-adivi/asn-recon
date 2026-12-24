@@ -33,7 +33,7 @@ MATCH_COLUMNS = [
     "IP", "Port", "Protocol", "Service", "Product", "Version",
     "CVE", "Vendor", "CSV_Product", "Vulnerability_Name",
     "Severity", "CVSS", "CVSS_Vector", "Severity_Source",
-    "Date_Added", "Ransomware_Use", "CWE",
+    "Date_Added", "Due_Date", "Published", "Ransomware_Use", "CWE",
     "Affected_Versions", "Version_Check", "Confidence", "Match_Basis",
     "Required_Action", "Description", "Reference", "Source",
 ]
@@ -55,7 +55,7 @@ COLUMN_ALIASES = {
     ),
     "cvss": ("cvss", "cvss_score", "cvssscore", "basescore", "base_score"),
     "severity": ("severity", "risk"),
-    "reference": ("reference", "url", "link", "advisory", "references"),
+    "reference": ("reference", "url", "link", "advisory", "references", "notes"),
 }
 
 # Words ignored when comparing product names token-by-token.
@@ -473,6 +473,8 @@ def match_vulnerabilities(rows, networks, records, source=""):
                 "CVSS_Vector": "",
                 "Severity_Source": severity_source,
                 "Date_Added": record["date_added"],
+                "Due_Date": record["due_date"],
+                "Published": "",
                 "Ransomware_Use": record["ransomware"],
                 "CWE": record["cwes"],
                 "Affected_Versions": spec,
@@ -481,7 +483,10 @@ def match_vulnerabilities(rows, networks, records, source=""):
                 "Match_Basis": match["basis"],
                 "Required_Action": record["required_action"],
                 "Description": record["description"],
-                "Reference": record["reference"],
+                "Reference": record["reference"] or (
+                    f"https://nvd.nist.gov/vuln/detail/{record['cve']}"
+                    if record["cve"].upper().startswith("CVE-") else ""
+                ),
                 "Source": source,
             }
 
@@ -546,10 +551,53 @@ def parse_nvd_cve(payload):
             "cvss_vector": data.get("vectorString", ""),
             "severity": severity,
             "source": "NVD",
+            "published": str(cve.get("published") or "")[:10],
+            "status": str(cve.get("vulnStatus") or ""),
+            "description": _english_text(cve.get("descriptions")),
+            "cwe": _cwe_values(cve.get("weaknesses")),
+            "references": _reference_urls(cve.get("references")),
             "fetched_at": datetime.now(timezone.utc).isoformat(),
         }
 
     return None
+
+
+def _english_text(items):
+    for entry in items or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("lang", "")).lower().startswith("en"):
+            value = str(entry.get("value") or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _cwe_values(weaknesses):
+    values = set()
+    for weakness in weaknesses or []:
+        if not isinstance(weakness, dict):
+            continue
+        for entry in weakness.get("description") or []:
+            if not isinstance(entry, dict):
+                continue
+            value = str(entry.get("value") or "").strip()
+            if value.upper().startswith("CWE-"):
+                values.add(value)
+    return "; ".join(sorted(values))
+
+
+def _reference_urls(references, limit=5):
+    urls = []
+    for entry in references or []:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("url") or "").strip()
+        if url and url not in urls:
+            urls.append(url)
+        if len(urls) >= limit:
+            break
+    return urls
 
 
 def _load_nvd_cache(path):
@@ -601,8 +649,9 @@ def enrich_matches_with_nvd(
             continue
 
         cve = match.get("CVE", "")
+        cached = cache.get(cve)
 
-        if cve and cve not in cache and cve not in needed:
+        if cve and (cached is None or "description" not in cached) and cve not in needed:
             needed.append(cve)
 
     if needed:
@@ -646,6 +695,26 @@ def enrich_matches_with_nvd(
 
         if not match.get("CVSS_Vector"):
             match["CVSS_Vector"] = data.get("cvss_vector", "")
+
+        if not str(match.get("Description") or "").strip() and data.get("description"):
+            match["Description"] = data["description"]
+
+        if not str(match.get("CWE") or "").strip() and data.get("cwe"):
+            match["CWE"] = data["cwe"]
+
+        if not str(match.get("Published") or "").strip() and data.get("published"):
+            match["Published"] = data["published"]
+
+        if not str(match.get("Reference") or "").strip():
+            references = data.get("references") or []
+            if isinstance(references, list) and references:
+                match["Reference"] = "; ".join(str(url) for url in references[:3])
+            elif data.get("reference"):
+                match["Reference"] = str(data["reference"])
+            elif data.get("cve") or match.get("CVE"):
+                match["Reference"] = (
+                    "https://nvd.nist.gov/vuln/detail/" + str(match.get("CVE", ""))
+                )
 
     return matches
 

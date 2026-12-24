@@ -88,7 +88,24 @@ SUMMARY_COLUMNS = [
     "Findings_Info", "Highest_finding_severity",
     "CVE_count", "CVE_Critical", "CVE_High", "CVE_Medium", "CVE_Low",
     "CVE_Unknown", "Highest_CVE_severity", "Max_CVSS", "CVEs",
-    "Highest_severity",
+    "CVE_Details", "Highest_severity",
+]
+
+PORT_REPORT_COLUMNS = [
+    "IP", "Port", "Protocol", "Service", "Product", "Version",
+    "Domain", "PTR", "TLS_certificate_names",
+    "Severity", "Finding_count", "Findings",
+    "CVE_count", "CVE_Highest_severity", "Max_CVSS", "CVEs",
+    "Vulnerability_Names",
+]
+
+VULN_REPORT_COLUMNS = [
+    "CVE", "Severity", "CVSS", "CVSS_Vector", "CWE", "Vulnerability_Name",
+    "Description", "Required_Action", "Affected_Versions", "Ransomware_Use",
+    "Date_Added", "Due_Date", "Published", "Reference",
+    "Affected_IP_count", "Affected_endpoint_count", "Affected_endpoints",
+    "Vendors", "Products", "KEV_Products", "Confidence", "Match_Basis",
+    "Version_Check", "Source",
 ]
 
 SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
@@ -300,6 +317,37 @@ def choose_ports():
         return ["-p", ports]
 
     fail("Invalid port selection.")
+
+
+def parse_port_selection(value):
+    """Translate a --ports value into Naabu port options."""
+    text = str(value or "").strip().lower()
+
+    if not text or text in ("top1000", "top-1000", "default", "1000"):
+        return ["-top-ports", "1000"]
+
+    if text in ("top100", "top-100"):
+        return ["-top-ports", "100"]
+
+    if text in ("all", "full", "-", "1-65535"):
+        return ["-p", "1-65535"]
+
+    if not re.fullmatch(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", text):
+        fail(
+            "Invalid --ports value: use top100, top1000, all, "
+            "or a list/range such as 22,80,443,8000-8010"
+        )
+
+    for item in text.split(","):
+        bounds = [int(part) for part in item.split("-")]
+
+        if any(number < 1 or number > 65535 for number in bounds):
+            fail("Port number out of range in --ports.")
+
+        if len(bounds) == 2 and bounds[0] > bounds[1]:
+            fail("Invalid port range in --ports.")
+
+    return ["-p", text]
 
 
 def naabu_scan(networks, port_options, tag, targets=None, rate=None):
@@ -993,6 +1041,12 @@ def build_ip_summary(
         if previous is None or rank < previous["rank"]:
             entry["cves"][cve] = {
                 "severity": severity, "cvss": cvss, "score": score, "rank": rank,
+                "name": str(match.get("Vulnerability_Name") or ""),
+                "description": str(match.get("Description") or ""),
+                "cwe": str(match.get("CWE") or ""),
+                "ransomware": str(match.get("Ransomware_Use") or ""),
+                "action": str(match.get("Required_Action") or ""),
+                "reference": str(match.get("Reference") or ""),
             }
 
     if include_empty:
@@ -1030,6 +1084,7 @@ def build_ip_summary(
             info["severity"] for info in entry["cves"].values()
         )
         cve_labels = []
+        cve_details = []
 
         for cve in sorted(
             entry["cves"],
@@ -1040,6 +1095,16 @@ def build_ip_summary(
             if info["score"] is not None:
                 label += f" {info['score']:.1f}"
             cve_labels.append(f"{cve} ({label})")
+
+            parts = [f"{cve} [{label}]"]
+            for field, prefix in (
+                ("name", ""), ("description", ""), ("cwe", "CWE: "),
+                ("ransomware", "Ransomware: "), ("action", "Action: "),
+                ("reference", "Ref: "),
+            ):
+                if info.get(field):
+                    parts.append(prefix + info[field])
+            cve_details.append(" | ".join(parts))
 
         highest_finding = highest_severity(finding_severities)
         highest_cve = highest_severity(
@@ -1086,10 +1151,217 @@ def build_ip_summary(
             "Highest_CVE_severity": highest_cve,
             "Max_CVSS": f"{max(scores):.1f}" if scores else "",
             "CVEs": "; ".join(cve_labels),
+            "CVE_Details": "; ".join(cve_details),
             "Highest_severity": highest,
         })
 
     return summary
+
+
+def _cvss_number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return -1.0
+
+
+def _format_cvss(value):
+    try:
+        return f"{float(value):.1f}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _cve_label(cve, match):
+    severity = severity_label(match.get("Severity")) or "Unknown"
+    score = _format_cvss(match.get("CVSS"))
+    return f"{cve} ({severity} {score})" if score else f"{cve} ({severity})"
+
+
+def _endpoint_sort(value):
+    ip, _, port = str(value).partition(":")
+    try:
+        return (int(ipaddress.ip_address(ip)), int(port) if port.isdigit() else 0)
+    except ValueError:
+        return (0, 0)
+
+
+def _scope_ip(value, networks):
+    text = str(value or "")
+    if not text:
+        return None
+    try:
+        return text if inside(text, networks) else None
+    except ValueError:
+        return None
+
+
+def build_port_report(rows, networks, findings_rows=None, vuln_matches=None):
+    """One row per in-scope open port with severity, findings and CVEs."""
+    entries = {}
+
+    for row in rows or []:
+        ip = _scope_ip(row.get("IP"), networks)
+        if ip is None:
+            continue
+        key = (ip, str(row.get("Port") or ""))
+        entries.setdefault(key, {"row": row, "findings": [], "cves": {}})
+
+    for finding in findings_rows or []:
+        ip = _scope_ip(finding.get("IP"), networks)
+        key = (ip, str(finding.get("Port") or ""))
+        if ip is None or key not in entries:
+            continue
+        entries[key]["findings"].append(finding)
+
+    for match in vuln_matches or []:
+        ip = _scope_ip(match.get("IP"), networks)
+        key = (ip, str(match.get("Port") or ""))
+        if ip is None or key not in entries:
+            continue
+        cve = str(match.get("CVE") or "").strip()
+        if cve:
+            entries[key]["cves"].setdefault(cve, match)
+
+    report = []
+
+    for (ip, port), entry in sorted(
+        entries.items(),
+        key=lambda item: (
+            int(ipaddress.ip_address(item[0][0])),
+            int(item[0][1]) if item[0][1].isdigit() else 0,
+        ),
+    ):
+        row = entry["row"]
+        findings = entry["findings"]
+        cves = entry["cves"]
+        severities = [
+            severity_label(finding.get("Severity")) for finding in findings
+        ] + [severity_label(match.get("Severity")) for match in cves.values()]
+        highest = highest_severity(severities)
+        if not highest and (findings or cves):
+            highest = "Unknown"
+        scores = [_cvss_number(match.get("CVSS")) for match in cves.values()]
+        scores = [score for score in scores if score >= 0]
+
+        finding_labels = sorted(
+            (
+                (SEVERITY_RANK.get(severity_label(f.get("Severity")), 9),
+                 f"[{severity_label(f.get('Severity'))}] {f.get('Finding', '')}")
+                for f in findings
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        cve_labels = sorted(
+            (
+                (SEVERITY_RANK.get(severity_label(m.get("Severity")), 9),
+                 _cve_label(cve, m))
+                for cve, m in cves.items()
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+
+        report.append({
+            "IP": ip,
+            "Port": port,
+            "Protocol": row.get("Protocol", ""),
+            "Service": row.get("Service", ""),
+            "Product": row.get("Product", ""),
+            "Version": row.get("Version", ""),
+            "Domain": row.get("Domain", ""),
+            "PTR": row.get("PTR_names_for_IP", ""),
+            "TLS_certificate_names": row.get("TLS_certificate_names_on_this_port", ""),
+            "Severity": highest,
+            "Finding_count": len(findings),
+            "Findings": "; ".join(label for _, label in finding_labels),
+            "CVE_count": len(cves),
+            "CVE_Highest_severity": highest_severity(
+                severity_label(match.get("Severity")) for match in cves.values()
+            ),
+            "Max_CVSS": f"{max(scores):.1f}" if scores else "",
+            "CVEs": "; ".join(label for _, label in cve_labels),
+            "Vulnerability_Names": "; ".join(sorted({
+                str(match.get("Vulnerability_Name") or "").strip()
+                for match in cves.values()
+                if str(match.get("Vulnerability_Name") or "").strip()
+            })),
+        })
+
+    return report
+
+
+def build_vulnerability_report(vuln_matches):
+    """One row per unique matched CVE with full details and affected endpoints."""
+    entries = {}
+
+    for match in vuln_matches or []:
+        cve = str(match.get("CVE") or "").strip()
+        if not cve:
+            continue
+        entry = entries.setdefault(cve, {
+            "match": match, "ips": set(), "endpoints": set(), "vendors": set(),
+            "products": set(), "csv_products": set(), "confidences": set(),
+            "bases": set(), "version_checks": set(),
+        })
+        entry["ips"].add(str(match.get("IP") or ""))
+        entry["endpoints"].add(f"{match.get('IP', '')}:{match.get('Port', '')}")
+        for field, target in (
+            ("Vendor", "vendors"), ("Product", "products"),
+            ("CSV_Product", "csv_products"), ("Confidence", "confidences"),
+            ("Match_Basis", "bases"), ("Version_Check", "version_checks"),
+        ):
+            value = str(match.get(field) or "").strip()
+            if value:
+                entry[target].add(value)
+
+        current_rank = (
+            SEVERITY_RANK.get(severity_label(entry["match"].get("Severity")), 9),
+            -_cvss_number(entry["match"].get("CVSS")),
+        )
+        candidate_rank = (
+            SEVERITY_RANK.get(severity_label(match.get("Severity")), 9),
+            -_cvss_number(match.get("CVSS")),
+        )
+        if candidate_rank < current_rank:
+            entry["match"] = match
+
+    report = []
+
+    for cve, entry in entries.items():
+        match = entry["match"]
+        report.append({
+            "CVE": cve,
+            "Severity": severity_label(match.get("Severity")) or "Unknown",
+            "CVSS": _format_cvss(match.get("CVSS")),
+            "CVSS_Vector": match.get("CVSS_Vector", ""),
+            "CWE": match.get("CWE", ""),
+            "Vulnerability_Name": match.get("Vulnerability_Name", ""),
+            "Description": match.get("Description", ""),
+            "Required_Action": match.get("Required_Action", ""),
+            "Affected_Versions": match.get("Affected_Versions", ""),
+            "Ransomware_Use": match.get("Ransomware_Use", ""),
+            "Date_Added": match.get("Date_Added", ""),
+            "Due_Date": match.get("Due_Date", ""),
+            "Published": match.get("Published", ""),
+            "Reference": match.get("Reference", ""),
+            "Affected_IP_count": len(entry["ips"]),
+            "Affected_endpoint_count": len(entry["endpoints"]),
+            "Affected_endpoints": "; ".join(sorted(entry["endpoints"], key=_endpoint_sort)),
+            "Vendors": "; ".join(sorted(entry["vendors"])),
+            "Products": "; ".join(sorted(entry["products"])),
+            "KEV_Products": "; ".join(sorted(entry["csv_products"])),
+            "Confidence": "; ".join(sorted(entry["confidences"])),
+            "Match_Basis": "; ".join(sorted(entry["bases"])),
+            "Version_Check": "; ".join(sorted(entry["version_checks"])),
+            "Source": match.get("Source", ""),
+        })
+
+    report.sort(key=lambda row: (
+        SEVERITY_RANK.get(row["Severity"], 9),
+        -_cvss_number(row["CVSS"]),
+        row["CVE"],
+    ))
+    return report
 
 
 def other_asn_rows(mapped, target_asn, discovered_networks):
@@ -1241,6 +1513,11 @@ def main():
         help="Naabu packets per second (default: NAABU_RATE or 1000)",
     )
     parser.add_argument(
+        "--ports",
+        default="top1000",
+        help="Ports for Naabu: top100, top1000 (default), all (every TCP port 1-65535), or a list/range such as 22,80,443,8000-8010",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="Confirm the displayed scope and save origin-review findings without prompting; use only when authorized",
@@ -1323,7 +1600,7 @@ def main():
         print("Cancelled. No port scan started.")
         return
 
-    port_options = ["-top-ports", "1000"]
+    port_options = parse_port_selection(args.ports)
 
     endpoints = naabu_scan(
         networks,
@@ -1484,6 +1761,20 @@ def main():
         summary_rows,
     )
     print(f"[+] IP summary rows: {len(summary_rows)}")
+
+    port_rows = build_port_report(rows, networks, findings_rows, vuln_matches)
+    write_csv(
+        REPORTS / f"port_report_{tag}.csv",
+        PORT_REPORT_COLUMNS,
+        port_rows,
+    )
+
+    vulnerability_rows = build_vulnerability_report(vuln_matches)
+    write_csv(
+        REPORTS / f"vulnerabilities_{tag}.csv",
+        VULN_REPORT_COLUMNS,
+        vulnerability_rows,
+    )
 
     print("\n[+] Initial inventory and hostname enumeration finished. Primary reports saved.")
     review_other_origins(mappings, asn, networks, tag, auto_save=args.yes)

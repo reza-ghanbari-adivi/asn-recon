@@ -51,6 +51,7 @@ Useful options:
 | --- | --- |
 | `--asn AS62367` | Skip the ASN entry prompt. |
 | `--rate N` | Naabu packets per second (1-10000). Overrides `NAABU_RATE`; without either, 1000 is used. |
+| `--ports VALUE` | Ports for Naabu: `top1000` (default), `top100`, `all` (every TCP port 1-65535), or a list/range such as `22,80,443,8000-8010`. |
 | `--yes` | Answer the scope confirmation and the final save-review prompt with `y`. Use only for authorized, non-interactive runs. |
 | `--ptr-all` | Also reverse-resolve every address in the confirmed scope (more DNS queries). |
 | `--skip-checks` | Skip the TLS/HTTP exposure checks and anonymous-access service probes but keep the inventory, DNS and vulnerability reports. |
@@ -62,7 +63,7 @@ Useful options:
 
 1. **Review the initial scope.** The CLI lists the announced IPv4 prefixes and address count. Answer `y` only if authorized to inventory **every listed prefix**. Enter or `n` cancels before port scanning. If your permission covers only a subset, do not use this whole-ASN mode. The default initial size limit is 9,999 addresses.
 
-2. **Wait for inventory and enumeration.** Naabu checks its top 1,000 ports profile; Nmap identifies services on discovered endpoints. The CLI extracts candidate domains from observed names, enumerates names through passive sources, and resolves DNS records. It does not port-scan those DNS answers.
+2. **Wait for inventory and enumeration.** Naabu checks its top 1,000 ports profile by default; use `--ports all` to scan every TCP port 1-65535 (much slower: 768 addresses × 65,535 ports is about 50 million probes, so think in hours even at high `--rate`), or pass a custom list/range. Nmap identifies services on discovered endpoints. The CLI extracts candidate domains from observed names, enumerates names through passive sources, and resolves DNS records. It does not port-scan those DNS answers.
 
 3. **DNS enrichment of discovered IPs.** For every in-scope IP with an open port, the CLI records PTR names, forward-confirms each PTR name (A/AAAA), and adds routing origin ASN, prefix, country and AS name through Team Cymru DNS. With `--ptr-all`, it also reverse-resolves every address in the approved prefixes and reports any PTR names found. This is written to `dns_enrichment_<tag>.csv`.
 
@@ -74,9 +75,14 @@ Useful options:
 
    Findings are review leads, not proof of a vulnerability. Authentication is not brute-forced or bypassed. Results go to `findings_<tag>.csv`. Disable everything with `--skip-checks` or only the protocol probes with `--skip-service-probes`.
 
-5. **Match services to a vulnerability CSV (in-scope IPs only).** Each in-scope service `Product`/`Version` is matched against the CISA Known Exploited Vulnerabilities (KEV) CSV by vendor and product name. The feed is downloaded once to `state/cisa_kev.csv` and reused; pass `--vuln-csv PATH` to use another CSV or `--refresh-vuln-csv` to re-download. Services outside the confirmed ASN prefixes are never matched, and rows are written only for in-scope endpoints. KEV has no version ranges, so those matches are product-level candidates to verify against the vendor advisory. If the CSV has an `affected_versions` column, version constraints are applied and failures are excluded. Matched CVEs without a severity in the CSV are scored through the NVD API (`Severity`, `CVSS`, `CVSS_Vector`, `Severity_Source`), cached in `state/nvd_cvss_cache.json`. Without an `NVD_API_KEY` the lookup is rate-limited to about one CVE every 6 seconds; with the key it uses about 0.7 seconds per CVE. Results go to `vuln_matches_<tag>.csv` sorted by severity. Disable matching with `--skip-vuln-match` or only the CVSS lookup with `--skip-cvss`.
+5. **Match services to a vulnerability CSV (in-scope IPs only).** Each in-scope service `Product`/`Version` is matched against the CISA Known Exploited Vulnerabilities (KEV) CSV by vendor and product name. The feed is downloaded once to `state/cisa_kev.csv` and reused; pass `--vuln-csv PATH` to use another CSV or `--refresh-vuln-csv` to re-download. Services outside the confirmed ASN prefixes are never matched, and rows are written only for in-scope endpoints. KEV has no version ranges, so those matches are product-level candidates to verify against the vendor advisory. If the CSV has an `affected_versions` column, version constraints are applied and failures are excluded. Matched CVEs without a severity in the CSV are scored through the NVD API (`Severity`, `CVSS`, `CVSS_Vector`, `Severity_Source`), and missing vulnerability details are filled from NVD (`Description`, `CWE`, `Published`, `Reference`), cached in `state/nvd_cvss_cache.json`. Without an `NVD_API_KEY` the lookup is rate-limited to about one CVE every 6 seconds; with the key it uses about 0.7 seconds per CVE. Results go to `vuln_matches_<tag>.csv` sorted by severity. Disable matching with `--skip-vuln-match` or only the CVSS lookup with `--skip-cvss`.
 
-6. **Read the primary reports.** The service inventory, hostname/IP map, DNS enrichment, findings, vulnerability matches, and a consolidated `ip_summary_<tag>.csv` are written before the final review. The IP summary has one row per in-scope address with PTR/forward-confirmed names, origin ASN/name/prefix/country, open ports, services, technologies, finding counts by severity, matched CVEs with CVSS, and the highest severity for that IP. An outside-range flag alone is not evidence of another ASN.
+6. **Read the primary reports.** The service inventory, hostname/IP map, DNS enrichment, findings, vulnerability matches, and consolidated reports are written before the final review:
+   - `ip_summary_<tag>.csv`: one row per in-scope address with PTR/forward-confirmed names, origin ASN/name/prefix/country, open ports, services, technologies, finding counts by severity, matched CVEs with CVSS, full `CVE_Details` (name, description, CWE, ransomware use, action, reference), and the highest severity for that IP;
+   - `port_report_<tag>.csv`: one row per open in-scope port with its severity rating, findings, CVEs, max CVSS and vulnerability names;
+   - `vulnerabilities_<tag>.csv`: one row per unique matched CVE with full details (severity, CVSS score/vector, CWE, description, required action, ransomware use, dates, reference) and every affected endpoint.
+
+   An outside-range flag alone is not evidence of another ASN.
 
 7. **Decide at the end.** For mapped public IPs outside the initial ranges, the CLI queries routing origin using Team Cymru DNS. This discloses candidate IPs to the resolver/service. Same-ASN, unknown, ambiguous, and failed results do not trigger a prompt. If confirmed different-origin mappings remain, the CLI shows them together and asks **once** whether to save a separate review CSV. Enter or `n` skips; `y` saves. Neither answer starts another scan.
 
@@ -89,7 +95,9 @@ Useful options:
 | `dns_enrichment_<tag>.csv` | Per-IP PTR, forward-confirmed PTR, routing origin ASN/prefix/country/name |
 | `findings_<tag>.csv` | Non-intrusive exposure findings (including anonymous-access probe results) with severity, evidence and recommendation |
 | `vuln_matches_<tag>.csv` | In-scope services matched to vulnerability CSV rows (CISA KEV by default), with NVD CVSS severity |
-| `ip_summary_<tag>.csv` | One consolidated row per in-scope IP: DNS/origin, ports, technologies, findings by severity, CVEs/CVSS and highest severity |
+| `ip_summary_<tag>.csv` | One consolidated row per in-scope IP: DNS/origin, open ports, technologies, findings by severity, CVEs/CVSS, `CVE_Details` and highest severity |
+| `port_report_<tag>.csv` | One row per open in-scope port: severity rating, findings, CVEs, max CVSS, vulnerability names |
+| `vulnerabilities_<tag>.csv` | One row per unique matched CVE: severity, CVSS score/vector, CWE, description, action, ransomware use, dates, reference, affected endpoints |
 | `external_origin_review_<tag>.csv` | Hostname, IP, and different origin ASN; written only if you answer `y` at the end |
 
 The tag includes the ASN and a UTC timestamp. The initial inventory is IPv4-only; DNS mappings can include IPv6. Routing origin is not proof of ownership. Results are observations, not a complete list of every service or subdomain.
@@ -100,7 +108,8 @@ The tag includes the ASN and a UTC timestamp. The initial inventory is IPv4-only
 - **Size limit reached:** The inventory stops before scanning. Check the displayed scope against your authorization rather than assuming a larger run is appropriate.
 - **No final question:** Expected if no confirmed different-origin mappings were found. The primary reports are still available after a completed inventory.
 - **Non-interactive runs:** Use `--yes` with `--asn`. Child tools (`asnmap`, `naabu`, `nmap`, `subfinder`) are run with stdin closed, so piped input is not consumed by them.
-- **Vulnerability CSV format:** any CSV with CVE and product columns works (aliases include `cveID`/`cve`, `product`/`component`, `vendorProject`/`vendor`). Optional columns: `affected_versions`, `severity`, `cvss`, `description`, `dateAdded`, `requiredAction`, `reference`. Version specs accept `<=9.0.90`, `>=9.0,<9.1`, `9.0.0-9.0.90`, `9.0.x`, and `9.0` (prefix); separate alternatives with `;`.
+- **Vulnerability CSV format:** any CSV with CVE and product columns works (aliases include `cveID`/`cve`, `product`/`component`, `vendorProject`/`vendor`). Optional columns: `affected_versions`, `severity`, `cvss`, `description`, `dateAdded`, `dueDate`, `requiredAction`, `cwes`, `knownRansomwareCampaignUse`, `reference`/`url`/`notes`. Version specs accept `<=9.0.90`, `>=9.0,<9.1`, `9.0.0-9.0.90`, `9.0.x`, and `9.0` (prefix); separate alternatives with `;`.
+- **All-ports scans are slow:** `--ports all` probes 65,535 TCP ports per address. Estimate roughly `addresses × 65535 / rate` seconds before starting and keep `--rate` within what your authorization allows. Prefer `--ports 22,80,443,...` or ranges for targeted coverage.
 - **Vulnerability CSV download fails:** pass `--vuln-csv PATH` to use a local CSV (the tool falls back to the cached `state/cisa_kev.csv` when available).
 - **NVD severity:** Set `NVD_API_KEY` in `.env` to speed up the CVSS lookup. Scores are cached in `state/nvd_cvss_cache.json`; CVEs without an NVD score keep an empty severity or `Unknown` in the IP summary. KEV is product-level, so verify candidates against the vendor advisory.
 - **Anonymous-access probes:** These are single read-only requests and only positive unauthenticated answers become findings. A service that refuses or requires authentication produces no finding. Use `--skip-service-probes` to disable them.
