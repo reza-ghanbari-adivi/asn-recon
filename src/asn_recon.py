@@ -110,7 +110,7 @@ VULN_REPORT_COLUMNS = [
     "Date_Added", "Due_Date", "Published", "Reference",
     "Affected_IP_count", "Affected_endpoint_count", "Affected_endpoints",
     "Vendors", "Products", "KEV_Products", "Confidence", "Match_Basis",
-    "Version_Check", "Source",
+    "Version_Check", "Applicability", "Applicability_Reason", "Source",
 ]
 
 SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
@@ -1024,7 +1024,7 @@ def build_ip_summary(
             continue
         entry_for(ip)["findings"][severity_label(finding.get("Severity"))] += 1
 
-    for match in vuln_matches or []:
+    for match in vuln_match.reportable_matches(vuln_matches or []):
         ip = in_scope_ip(match.get("IP"))
         if ip is None:
             continue
@@ -1219,7 +1219,7 @@ def build_port_report(rows, networks, findings_rows=None, vuln_matches=None):
             continue
         entries[key]["findings"].append(finding)
 
-    for match in vuln_matches or []:
+    for match in vuln_match.reportable_matches(vuln_matches or []):
         ip = _scope_ip(match.get("IP"), networks)
         key = (ip, str(match.get("Port") or ""))
         if ip is None or key not in entries:
@@ -1306,7 +1306,8 @@ def build_vulnerability_report(vuln_matches):
         entry = entries.setdefault(cve, {
             "match": match, "ips": set(), "endpoints": set(), "vendors": set(),
             "products": set(), "csv_products": set(), "confidences": set(),
-            "bases": set(), "version_checks": set(),
+            "bases": set(), "version_checks": set(), "applicabilities": set(),
+            "reasons": set(),
         })
         entry["ips"].add(str(match.get("IP") or ""))
         entry["endpoints"].add(f"{match.get('IP', '')}:{match.get('Port', '')}")
@@ -1314,6 +1315,8 @@ def build_vulnerability_report(vuln_matches):
             ("Vendor", "vendors"), ("Product", "products"),
             ("CSV_Product", "csv_products"), ("Confidence", "confidences"),
             ("Match_Basis", "bases"), ("Version_Check", "version_checks"),
+            ("Applicability", "applicabilities"),
+            ("Applicability_Reason", "reasons"),
         ):
             value = str(match.get(field) or "").strip()
             if value:
@@ -1334,6 +1337,31 @@ def build_vulnerability_report(vuln_matches):
 
     for cve, entry in entries.items():
         match = entry["match"]
+        statuses = entry["applicabilities"]
+        if "Applicable" in statuses:
+            applicability = "Applicable"
+        elif "Needs validation" in statuses:
+            applicability = "Needs validation"
+        elif statuses:
+            applicability = "Not applicable"
+        else:
+            applicability = ""
+        reasons = sorted(entry["reasons"])
+        if len(reasons) > 1 and all(
+            "outside the affected version range" in reason for reason in reasons
+        ):
+            reason_text = (
+                "detected versions are outside the affected version range for this "
+                "KEV entry"
+            )
+        elif len(reasons) > 1 and all("patch level" in reason for reason in reasons):
+            reason_text = reasons[0]
+        else:
+            reason_text = "; ".join(reasons)
+            if len(reason_text) > 600:
+                reason_text = (
+                    reasons[0] + f" (+{len(reasons) - 1} more version-specific variants)"
+                )
         report.append({
             "CVE": cve,
             "Severity": severity_label(match.get("Severity")) or "Unknown",
@@ -1358,6 +1386,8 @@ def build_vulnerability_report(vuln_matches):
             "Confidence": "; ".join(sorted(entry["confidences"])),
             "Match_Basis": "; ".join(sorted(entry["bases"])),
             "Version_Check": "; ".join(sorted(entry["version_checks"])),
+            "Applicability": applicability,
+            "Applicability_Reason": reason_text,
             "Source": match.get("Source", ""),
         })
 
@@ -1674,14 +1704,22 @@ def main():
             )
             unique_cves = len({entry["CVE"] for entry in vuln_matches})
             affected = len({(entry["IP"], entry["Port"]) for entry in vuln_matches})
+            reportable = vuln_match.reportable_matches(vuln_matches)
+            excluded = vuln_match.excluded_matches(vuln_matches)
             print(
                 "[+] Vulnerability CSV matches for in-scope services: "
                 f"{len(vuln_matches)} row(s), {unique_cves} CVE(s), "
                 f"{affected} service(s) ({csv_path.name})"
             )
+            print(
+                "[+] Applicability gating: "
+                f"{len({entry['CVE'] for entry in reportable})} reportable CVE(s), "
+                f"{len({entry['CVE'] for entry in excluded})} excluded as not "
+                f"applicable ({len(excluded)} row(s))"
+            )
 
-            if vuln_matches and not args.skip_cvss:
-                cve_ids = sorted({entry["CVE"] for entry in vuln_matches})
+            if reportable and not args.skip_cvss:
+                cve_ids = sorted({entry["CVE"] for entry in reportable})
                 print(f"[+] Looking up CVSS severity on NVD for {len(cve_ids)} CVE(s)...")
                 try:
                     vuln_match.enrich_matches_with_nvd(
@@ -1693,7 +1731,7 @@ def main():
                     print(f"[!] NVD severity lookup incomplete: {exc}")
 
                 cve_severity = {}
-                for entry in vuln_matches:
+                for entry in reportable:
                     cve_severity.setdefault(
                         entry["CVE"], entry.get("Severity") or "Unknown"
                     )

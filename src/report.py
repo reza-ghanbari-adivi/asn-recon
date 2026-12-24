@@ -41,6 +41,11 @@ SEVERITY_BG = {
     "Low": "#DBEAFE",
     "Info": "#E2E8F0",
 }
+STATUS_COLORS = {
+    "Applicable": "#166534",
+    "Needs validation": "#A16207",
+    "Not applicable": "#475569",
+}
 
 # Analyst notes for KEV rows that are easy to misread from a product-level
 # match. They explain what still has to be verified before remediation claims
@@ -104,6 +109,11 @@ def _num(value, default=0.0):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _is_excluded(row):
+    """True when a match was ruled out by the version/component rules."""
+    return str(row.get("Applicability") or "").strip().lower() == "not applicable"
 
 
 def _ip_key(value):
@@ -197,6 +207,8 @@ def _host_groups(data):
         ip = str(match.get("IP") or "").strip()
         if not ip:
             continue
+        if _is_excluded(match):
+            continue
         entry = host(ip)
         entry["matches"].append(match)
         cve = str(match.get("CVE") or "").strip()
@@ -232,7 +244,7 @@ def build_facts(data, networks=None):
         category = str(finding.get("Category") or "Unclassified")
         cat_sev[category][_sev(finding.get("Severity")) or "Unspecified"] += 1
 
-    cve_rows = sorted(
+    all_cve_rows = sorted(
         vulns,
         key=lambda row: (
             SEVERITY_RANK.get(_sev(row.get("Severity")), 9),
@@ -240,8 +252,16 @@ def build_facts(data, networks=None):
             str(row.get("CVE") or ""),
         ),
     )
+    cve_rows = [row for row in all_cve_rows if not _is_excluded(row)]
+    excluded_cve_rows = [row for row in all_cve_rows if _is_excluded(row)]
     cve_by_sev = Counter(_sev(row.get("Severity")) or "Unknown" for row in cve_rows)
     cve_by_id = {str(row.get("CVE") or ""): row for row in cve_rows}
+    applicability_counts = Counter(
+        str(row.get("Applicability") or "Unknown").strip() or "Unknown"
+        for row in cve_rows
+    )
+    reportable_matches = [match for match in matches if not _is_excluded(match)]
+    excluded_matches = [match for match in matches if _is_excluded(match)]
     port_sev = Counter(_sev(p.get("Severity")) or "Unrated" for p in ports)
     hosts = _host_groups(data)
 
@@ -312,10 +332,15 @@ def build_facts(data, networks=None):
         "findings_by_cat": findings_by_cat,
         "cat_sev": cat_sev,
         "cve_rows": cve_rows,
+        "excluded_cve_rows": excluded_cve_rows,
         "cve_by_sev": cve_by_sev,
         "cve_by_id": cve_by_id,
+        "applicability_counts": applicability_counts,
         "unique_cves": len(cve_rows),
-        "match_rows": len(matches),
+        "excluded_cves": len(excluded_cve_rows),
+        "match_rows": len(reportable_matches),
+        "excluded_match_rows": len(excluded_matches),
+        "raw_match_rows": len(matches),
         "port_count": len(ports),
         "port_sev": port_sev,
         "hosts": hosts,
@@ -430,9 +455,15 @@ def validate_scope(data, networks):
 
 def _cve_verification(row):
     cve = str(row.get("CVE") or "")
+    parts = []
     note = CVE_NOTES.get(cve)
     if note:
-        return note
+        parts.append(note)
+    reason = str(row.get("Applicability_Reason") or "").strip()
+    if reason and reason not in " ".join(parts):
+        parts.append(reason)
+    if parts:
+        return " ".join(parts)
     confidence = str(row.get("Confidence") or "").strip()
     basis = str(row.get("Match_Basis") or "").strip().lower()
     if "observed" in basis:
@@ -488,7 +519,7 @@ def _rce_group(match):
 
 
 def _build_attack_paths(data, facts):
-    matches = data["matches"]
+    matches = [match for match in data["matches"] if not _is_excluded(match)]
     hosts = facts["hosts"]
     paths = []
 
@@ -947,6 +978,12 @@ def _sev_markup(value):
     return _Markup(f'<font color="{color}"><b>{_esc(severity)}</b></font>')
 
 
+def _status_markup(value):
+    status = str(value or "").strip() or "Unknown"
+    color = STATUS_COLORS.get(status, "#475569")
+    return _Markup(f'<font color="{color}"><b>{_esc(status)}</b></font>')
+
+
 def _table(header, rows, widths, styles, *, repeat=True, cell_style="table_cell"):
     from reportlab.lib import colors
     from reportlab.platypus import Paragraph, Table, TableStyle
@@ -1112,8 +1149,9 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         (str(facts["findings_total"]),
          f"findings ({high_count} High / {medium_count} Medium)", "#C2410C"),
         (str(facts["unique_cves"]),
-         f"unique KEV-matched CVEs ({critical_cves} Critical)", "#B42318"),
-        ("0", "out-of-scope hosts scanned or probed", "#166534"),
+         f"KEV candidates after gating ({critical_cves} Critical)", "#B42318"),
+        (str(facts["excluded_cves"]),
+         "excluded as not applicable to detected versions", "#166534"),
     ]
     # Wrap each KPI card in its own bordered table for a clean card look.
     card_gap = 4
@@ -1207,13 +1245,19 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         f"{facts['findings_by_sev'].get('Info', 0)} Info). "
         f"{len(facts['tls_findings'])} relate to TLS/certificates and "
         f"{len(facts['exposed_findings'])} to exposed management/database services.",
-        f"<b>Vulnerabilities:</b> {facts['match_rows']} KEV match(es) "
-        "(product- or technology-level) collapse to "
-        f"{facts['unique_cves']} unique CVE(s): "
+        f"<b>Vulnerabilities:</b> {facts['raw_match_rows']} raw product-level "
+        f"matches were reduced to {facts['match_rows']} reportable match(es) and "
+        f"{facts['unique_cves']} unique candidate CVE(s): "
         f"{facts['cve_by_sev'].get('Critical', 0)} Critical, "
         f"{facts['cve_by_sev'].get('High', 0)} High, "
         f"{facts['cve_by_sev'].get('Medium', 0)} Medium. "
-        "Validate the exact build/patch level before treating any match as exploitable.",
+        "Every candidate still needs a build/patch or configuration check before "
+        "it is treated as exploitable.",
+        f"<b>False-positive control:</b> {facts['excluded_cves']} unique CVE(s) "
+        f"({facts['excluded_match_rows']} match row(s)) were excluded as not "
+        "applicable because the detected version is outside the affected range or "
+        "a required component is missing (for example the IIS 6.0-only CVE-2017-7269 "
+        "and fixed Tomcat builds). See Appendix B for the full list.",
         f"<b>Top priorities:</b> {_esc(top_priority_text)}.",
         f"<b>Scope assurance:</b> {facts['in_scope_names']} in-scope DNS mapping record(s); "
         f"{facts['external_names']} hostname mapping(s) resolve outside {_esc(asn)} "
@@ -1225,17 +1269,17 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
 
     # Scope and method.
     story.append(Paragraph("Scope, method and data quality", styles["h2"]))
+    excluded_ids = {str(row.get("CVE") or "") for row in facts["excluded_cve_rows"]}
     data_notes = []
-    if "CVE-2017-7269" in facts["cve_by_id"]:
+    if "CVE-2017-7269" in excluded_ids:
         data_notes.append(
-            "CVE-2017-7269 is specific to IIS 6.0 on Windows Server 2003 R2; the "
-            "affected endpoints are likely false positives unless that legacy build "
-            "is confirmed."
+            "CVE-2017-7269 was excluded: it is specific to IIS 6.0 on Windows "
+            "Server 2003 R2 and the scan detected newer IIS builds."
         )
-    if "CVE-2020-0618" in facts["cve_by_id"]:
+    if "CVE-2020-0618" in excluded_ids:
         data_notes.append(
-            "CVE-2020-0618 requires SQL Server Reporting Services, which an open "
-            "SQL Server port does not confirm."
+            "CVE-2020-0618 was excluded: it requires SQL Server Reporting "
+            "Services, which was not detected behind the open SQL Server port."
         )
     method_bullets = [
         f"<b>Authorized scope:</b> {_esc(asn)} - {_esc(scope_text)}"
@@ -1249,11 +1293,17 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         "write operations were used. WAF/EDR testing and vulnerability confirmation "
         "require separate authorization.",
         "<b>Vulnerability source:</b> CISA Known Exploited Vulnerabilities (KEV) with "
-        "NVD CVSS scores. KEV matching is product/family-level (no version ranges); "
-        "a match is a candidate that must be verified against the vendor advisory. "
-        "ASP.NET/IIS detections are matched from observed HTTP headers/banners to the "
-        "relevant .NET Framework/IIS KEV entries; these technology-level matches need "
-        "confirmation of the exact build and used application features.",
+        "NVD CVSS scores. KEV has no version ranges, so matches are first treated as "
+        "candidates, then gated against the detected product version and required "
+        "components. Only candidates that pass version/component gating appear in the "
+        "vulnerability table; ruled-out matches are listed in Appendix B with the "
+        "reason. ASP.NET/IIS detections are matched from observed HTTP "
+        "headers/banners to the relevant .NET Framework/IIS KEV entries.",
+        "<b>Verification status:</b> <i>Applicable</i> means the detected version is "
+        "inside the published affected range; <i>Needs validation</i> means the "
+        "version is plausible but a patch level or configuration prerequisite cannot "
+        "be confirmed from outside (for example an enabled AJP connector, the "
+        "installed .NET Framework patch, or an ASP.NET Forms-authenticated endpoint).",
     ]
     if data_notes:
         method_bullets.append(
@@ -1283,7 +1333,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             [44 * mm, 14 * mm], styles, repeat=False,
         ),
         _table(
-            ["Unique KEV CVEs", "Count"],
+            ["KEV candidates (gated)", "Count"],
             overview_rows(facts["cve_by_sev"], ["Critical", "High", "Medium", "Low"]),
             [44 * mm, 14 * mm], styles, repeat=False,
         ),
@@ -1458,12 +1508,14 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         ]))
 
     # Vulnerability table.
-    story.append(Paragraph("Matched vulnerabilities (CISA KEV + NVD CVSS)", styles["h2"]))
+    story.append(Paragraph("KEV candidates after applicability gating", styles["h2"]))
     story.append(Paragraph(
-        "One row per unique CVE. 'Endpoints' counts affected IP:port pairs; "
-        "'Matched product' is the scanner detection that caused the match. "
-        "KEV has no version ranges, so every row needs the verification step "
-        "shown in the assessment column before it is treated as exploitable.",
+        "One row per unique candidate CVE. Candidates that fail version/component "
+        "gating are excluded here and listed in Appendix B with the reason. "
+        "<b>Applicable</b>: detected version is inside the published affected range. "
+        "<b>Needs validation</b>: version is plausible but a patch level or "
+        "configuration prerequisite must be confirmed. No exploitation was "
+        "attempted, so even Applicable rows still need the stated verification.",
         styles["small"],
     ))
     vuln_table_rows = []
@@ -1472,9 +1524,13 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         severity = _sev(row.get("Severity")) or "Unknown"
         cvss = str(row.get("CVSS") or "").strip()
         ransomware = str(row.get("Ransomware_Use") or "").strip()
+        kev_added = str(row.get("Date_Added") or "").strip()
         cve_markup = f"<b>{_esc(cve)}</b>"
         if ransomware.lower() == "known":
             cve_markup += '<br/><font color="#B42318"><b>Ransomware: Known</b></font>'
+        if kev_added:
+            cve_markup += f"<br/><i>KEV {_esc(kev_added)}</i>"
+        status_cell = _status_markup(row.get("Applicability") or "Needs validation")
         sev_cell = _Markup(
             f"{_sev_markup(severity)}<br/>{_esc(cvss) if cvss else 'n/a'}"
         )
@@ -1496,16 +1552,15 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             )
         else:
             product_cell = products
-        assessment = _cve_verification(row)
-        kev_added = str(row.get("Date_Added") or "").strip() or "-"
         vuln_table_rows.append([
-            _Markup(cve_markup), sev_cell, affected, product_cell,
-            assessment, kev_added,
+            _Markup(cve_markup), status_cell, sev_cell, affected, product_cell,
+            _cve_verification(row),
         ])
     story.append(_table(
-        ["CVE", "Severity / CVSS", "Endpoints", "Matched product", "Verification and action", "KEV added"],
+        ["CVE", "Status", "Severity / CVSS", "Endpoints", "Matched product",
+         "Why it applies and what to verify"],
         vuln_table_rows,
-        [29 * mm, 15 * mm, 17 * mm, 30 * mm, 71 * mm, 20 * mm],
+        [27 * mm, 20 * mm, 15 * mm, 18 * mm, 28 * mm, 74 * mm],
         styles, cell_style="table_cell_small",
     ))
 
@@ -1589,24 +1644,30 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             "Review the findings and matched KEV candidates in this report and assign "
             "owners for validation."
         )
-    if high_cves:
+    if facts["cve_rows"]:
         short_term = [
-            "Confirm or close every KEV candidate against the vendor advisory; "
+            "Confirm or close every candidate against the vendor advisory; "
             "product- and technology-level matches are not proof that the detected "
             "build is exploitable."
         ]
     else:
         short_term = []
     special_notes = []
-    if "CVE-2017-7269" in facts["cve_by_id"]:
-        special_notes.append("CVE-2017-7269 is IIS 6.0 / Server 2003 R2-specific")
-    if "CVE-2020-0618" in facts["cve_by_id"]:
-        special_notes.append("CVE-2020-0618 requires SQL Server Reporting Services")
-    if special_notes:
-        short_term.append(
-            "Run false-positive checks first for " + "; ".join(special_notes) + "."
+    if "CVE-2017-7269" in excluded_ids:
+        special_notes.append(
+            "CVE-2017-7269 (excluded; IIS 6.0 / Server 2003 R2-only) should be "
+            "re-opened only if that legacy build is actually in production"
         )
+    if "CVE-2020-0618" in excluded_ids:
+        special_notes.append(
+            "CVE-2020-0618 (excluded; requires SQL Server Reporting Services) "
+            "should be re-opened only if SSRS is confirmed present"
+        )
+    if special_notes:
+        short_term.append("Re-check excluded matches only on new version evidence: " + "; ".join(special_notes) + ".")
     short_term.extend([
+        "Review Appendix B for the excluded matches and confirm the detected "
+        "versions are complete enough to trust the exclusions.",
         "Remove software version disclosure (X-Powered-By, X-AspNet-Version, "
         "X-AspNetMvc-Version, verbose Server headers), disable unused HTTP methods, "
         "and add the missing security headers centrally.",
@@ -1668,12 +1729,54 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     story.append(_callout(
         "<b>How to use this report:</b> the executive summary and attack paths "
         "are written for management; the vulnerability table and Appendix A are "
-        "the technical backing. KEV matches without version ranges are candidates "
-        "to validate, not confirmed exploitable vulnerabilities. Findings come from "
-        "single, non-invasive checks; absence of a finding does not prove absence "
-        "of a weakness.",
+        "the technical backing. Only KEV candidates that passed version/component "
+        "gating appear in the vulnerability table, and each still needs the stated "
+        "verification. Ruled-out matches are listed in Appendix B so the decision "
+        "is auditable. Findings come from single, non-invasive checks; absence of a "
+        "finding does not prove absence of a weakness.",
         styles, width=content_width,
     ))
+
+    # Appendix B: matches excluded by version/component gating.
+    story.append(PageBreak())
+    story.append(Paragraph(
+        "Appendix B - Excluded as not applicable to the detected versions", styles["h2"]
+    ))
+    story.append(Paragraph(
+        "These product-level KEV matches were ruled out by the detected version or "
+        "a missing prerequisite. They are not counted as vulnerabilities above, but "
+        "they are kept here so the exclusion decision can be reviewed.",
+        styles["small"],
+    ))
+    excluded_rows = []
+    for row in facts["excluded_cve_rows"]:
+        cve = str(row.get("CVE") or "")
+        severity = _sev(row.get("Severity")) or "Unknown"
+        cvss = str(row.get("CVSS") or "").strip()
+        kev_added = str(row.get("Date_Added") or "").strip()
+        cve_markup = f"<b>{_esc(cve)}</b>"
+        if kev_added:
+            cve_markup += f"<br/><i>KEV {_esc(kev_added)}</i>"
+        products = str(row.get("Products") or "").strip() or "not reported"
+        reason = str(row.get("Applicability_Reason") or "").strip() or _cve_verification(row)
+        excluded_rows.append([
+            _Markup(cve_markup),
+            _Markup(f"{_sev_markup(severity)}<br/>{_esc(cvss) if cvss else 'n/a'}"),
+            f"{row.get('Affected_IP_count', '?')} IPs / {row.get('Affected_endpoint_count', '?')} ports",
+            _esc(products),
+            _esc(reason),
+        ])
+    if excluded_rows:
+        story.append(_table(
+            ["CVE", "Severity / CVSS", "Endpoints", "Matched product", "Why it was excluded"],
+            excluded_rows,
+            [28 * mm, 16 * mm, 17 * mm, 30 * mm, 91 * mm],
+            styles, cell_style="table_cell_small",
+        ))
+    else:
+        story.append(Paragraph(
+            "No matches were excluded in this report.", styles["small"]
+        ))
 
     return story
 

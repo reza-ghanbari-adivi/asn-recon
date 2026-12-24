@@ -28,6 +28,7 @@ MATCH_COLUMNS = [
     "CSV_Product", "Vulnerability_Name", "Severity", "CVSS", "CVSS_Vector",
     "Severity_Source", "Date_Added", "Due_Date", "Published", "Ransomware_Use",
     "CWE", "Affected_Versions", "Version_Check", "Confidence", "Match_Basis",
+    "Applicability", "Applicability_Reason",
     "Required_Action", "Description", "Reference", "Source",
 ]
 PORT_COLUMNS = [
@@ -41,7 +42,8 @@ VULN_COLUMNS = [
     "Description", "Required_Action", "Affected_Versions", "Ransomware_Use",
     "Date_Added", "Due_Date", "Published", "Reference", "Affected_IP_count",
     "Affected_endpoint_count", "Affected_endpoints", "Vendors", "Products",
-    "KEV_Products", "Confidence", "Match_Basis", "Version_Check", "Source",
+    "KEV_Products", "Confidence", "Match_Basis", "Version_Check",
+    "Applicability", "Applicability_Reason", "Source",
 ]
 MAP_COLUMNS = ["Hostname", "IP", "Record_type", "In_ASN_scope", "Source"]
 
@@ -60,6 +62,8 @@ def build_fixture(directory):
          "Product": "Microsoft IIS httpd", "Version": "10.0"},
         {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp", "Service": "http",
          "Product": "Apache Tomcat", "Version": "9.0.91"},
+        {"IP": "192.0.2.12", "Port": "443", "Protocol": "tcp", "Service": "https",
+         "Product": "Microsoft IIS httpd", "Version": "10.0"},
     ]
     finding_rows = [
         {"IP": "192.0.2.10", "Port": "443", "Category": "Information disclosure",
@@ -78,6 +82,8 @@ def build_fixture(directory):
          "Severity": "High", "CVSS": "8.1", "Date_Added": "2026-12-10",
          "Ransomware_Use": "Unknown", "Confidence": "Medium",
          "Match_Basis": "observed IIS/ASP.NET technology matched IIS named in advisory description",
+         "Applicability": "Needs validation",
+         "Applicability_Reason": "the banner does not expose the patch level; verify the installed build and whether an ASP.NET Forms-authenticated endpoint with configuration-based restrictions is present",
          "Products": "Microsoft IIS httpd"},
         {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp", "Service": "http",
          "Product": "Apache Tomcat", "Version": "9.0.91",
@@ -86,7 +92,20 @@ def build_fixture(directory):
          "Severity": "Critical", "CVSS": "9.8", "Date_Added": "2023-05-12",
          "Ransomware_Use": "Unknown", "Confidence": "High",
          "Match_Basis": "product phrase 'Tomcat'; vendor 'Apache'",
+         "Applicability": "Needs validation",
+         "Applicability_Reason": "detected tomcat 9.0.91 is in the affected range; verify that a write-enabled Default Servlet and partial PUT support applies",
          "Products": "Apache Tomcat"},
+        {"IP": "192.0.2.12", "Port": "443", "Protocol": "tcp", "Service": "https",
+         "Product": "Microsoft IIS httpd", "Version": "10.0",
+         "CVE": "CVE-2017-7269", "Vendor": "Microsoft",
+         "CSV_Product": "Internet Information Services (IIS)",
+         "Vulnerability_Name": "Microsoft Windows Server Buffer Overflow Vulnerability",
+         "Severity": "Critical", "CVSS": "9.8", "Date_Added": "2021-11-03",
+         "Ransomware_Use": "Unknown", "Confidence": "High",
+         "Match_Basis": "product token(s) iis; vendor 'Microsoft'",
+         "Applicability": "Not applicable",
+         "Applicability_Reason": "detected iis 10.0 is outside the affected version range for this KEV entry",
+         "Products": "Microsoft IIS httpd"},
     ]
     port_rows = [
         {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp", "Service": "http",
@@ -101,6 +120,12 @@ def build_fixture(directory):
          "CVE_count": "1", "CVE_Highest_severity": "Critical", "Max_CVSS": "9.8",
          "CVEs": "CVE-2016-8735 (Critical 9.8)",
          "Vulnerability_Names": "Apache Tomcat Remote Code Execution Vulnerability"},
+        {"IP": "192.0.2.12", "Port": "443", "Protocol": "tcp", "Service": "https",
+         "Product": "Microsoft IIS httpd", "Version": "10.0", "Severity": "Critical",
+         "Finding_count": "0", "Findings": "",
+         "CVE_count": "1", "CVE_Highest_severity": "Critical", "Max_CVSS": "9.8",
+         "CVEs": "CVE-2017-7269 (Critical 9.8)",
+         "Vulnerability_Names": "Microsoft Windows Server Buffer Overflow Vulnerability"},
     ]
     vuln_rows = [
         {"CVE": "CVE-2026-105519", "Severity": "High", "CVSS": "8.1",
@@ -109,6 +134,8 @@ def build_fixture(directory):
          "Products": "Microsoft IIS httpd", "KEV_Products": "Windows",
          "Confidence": "Medium",
          "Match_Basis": "observed IIS/ASP.NET technology matched IIS named in advisory description",
+         "Applicability": "Needs validation",
+         "Applicability_Reason": "the banner does not expose the patch level; verify the installed build",
          "Date_Added": "2026-12-10", "Ransomware_Use": "Unknown",
          "Description": "Microsoft Windows IIS path equivalence."},
         {"CVE": "CVE-2016-8735", "Severity": "Critical", "CVSS": "9.8",
@@ -117,8 +144,21 @@ def build_fixture(directory):
          "Products": "Apache Tomcat", "KEV_Products": "Apache Tomcat",
          "Confidence": "High",
          "Match_Basis": "product phrase 'Tomcat'; vendor 'Apache'",
+         "Applicability": "Needs validation",
+         "Applicability_Reason": "detected tomcat 9.0.91 is in the affected range",
          "Date_Added": "2023-05-12", "Ransomware_Use": "Unknown",
          "Description": "Apache Tomcat JMX RCE."},
+        {"CVE": "CVE-2017-7269", "Severity": "Critical", "CVSS": "9.8",
+         "Vulnerability_Name": "Microsoft Windows Server Buffer Overflow Vulnerability",
+         "Affected_IP_count": "1", "Affected_endpoint_count": "1",
+         "Products": "Microsoft IIS httpd",
+         "KEV_Products": "Internet Information Services (IIS)",
+         "Confidence": "High",
+         "Match_Basis": "product token(s) iis; vendor 'Microsoft'",
+         "Applicability": "Not applicable",
+         "Applicability_Reason": "detected iis 10.0 is outside the affected version range for this KEV entry",
+         "Date_Added": "2021-11-03", "Ransomware_Use": "Unknown",
+         "Description": "IIS 6.0 WebDAV buffer overflow."},
     ]
     map_rows = [
         {"Hostname": "www.example.test", "IP": "192.0.2.10", "Record_type": "A",
@@ -200,14 +240,23 @@ class ReportBuildTests(unittest.TestCase):
     def test_build_facts_aggregates_fixture(self):
         data = report.load_report_data(self.reports, TAG)
         facts = report.build_facts(data, NETWORKS)
-        self.assertEqual(facts["host_count"], 2)
-        self.assertEqual(facts["endpoint_count"], 2)
+        self.assertEqual(facts["host_count"], 3)
+        self.assertEqual(facts["endpoint_count"], 3)
         self.assertEqual(facts["findings_total"], 2)
         self.assertEqual(facts["unique_cves"], 2)
+        self.assertEqual(facts["excluded_cves"], 1)
+        self.assertEqual(facts["raw_match_rows"], 3)
+        self.assertEqual(facts["match_rows"], 2)
+        self.assertEqual(facts["excluded_match_rows"], 1)
         self.assertEqual(facts["cve_by_sev"]["Critical"], 1)
         self.assertEqual(facts["cve_by_sev"]["High"], 1)
         self.assertEqual(len(facts["exposed_findings"]), 1)
-        self.assertEqual(sorted(facts["hosts"]), ["192.0.2.10", "192.0.2.11"])
+        self.assertEqual(
+            sorted(facts["hosts"]), ["192.0.2.10", "192.0.2.11", "192.0.2.12"]
+        )
+        self.assertEqual(
+            [row["CVE"] for row in facts["excluded_cve_rows"]], ["CVE-2017-7269"]
+        )
         self.assertIn("Tomcat", report._matched_stack_names(facts))
 
     def test_build_report_writes_pdf(self):

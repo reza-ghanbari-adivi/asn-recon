@@ -483,5 +483,66 @@ class IisDotNetMatchingTests(unittest.TestCase):
         self.assertEqual(results, [])
 
 
+class ApplicabilityGatingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.kev = self.dir / "kev.csv"
+        write_csv(self.kev, KEV_HEADER, [
+            ["CVE-2016-8735", "Apache", "Tomcat",
+             "Apache Tomcat Remote Code Execution Vulnerability", "2021-11-03",
+             "Tomcat JMX RCE before 9.0.0.M12", "Apply updates", "2021-11-24",
+             "Unknown", "", "", "CWE-502"],
+            ["CVE-2025-24813", "Apache", "Tomcat", "Apache Tomcat RCE",
+             "2025-03-25", "Tomcat partial PUT RCE", "Apply updates", "2025-04-15",
+             "Known", "", "", "CWE-502"],
+            ["CVE-2017-7269", "Microsoft", "Internet Information Services (IIS)",
+             "IIS WebDAV RCE", "2017-03-27", "IIS 6.0 WebDAV buffer overflow",
+             "Apply updates", "2017-04-17", "Unknown", "", "", "CWE-119"],
+        ])
+        self.records = vuln_match.load_vulnerability_records(self.kev)
+        self.networks = [ipaddress.ip_network("192.0.2.0/24")]
+
+    def test_fixed_tomcat_cve_is_excluded_and_kept_for_audit(self):
+        rows = [{"IP": "192.0.2.10", "Port": 80, "Service": "http",
+                 "Product": "Apache Tomcat", "Version": "9.0.91"}]
+        results = vuln_match.match_vulnerabilities(rows, self.networks, self.records)
+        by_cve = {entry["CVE"]: entry for entry in results}
+        self.assertEqual(by_cve["CVE-2016-8735"]["Applicability"], "Not applicable")
+        self.assertIn(
+            "outside the affected version range",
+            by_cve["CVE-2016-8735"]["Applicability_Reason"],
+        )
+        self.assertEqual(by_cve["CVE-2025-24813"]["Applicability"], "Needs validation")
+        reportable = vuln_match.reportable_matches(results)
+        self.assertEqual([entry["CVE"] for entry in reportable], ["CVE-2025-24813"])
+        self.assertEqual(
+            [entry["CVE"] for entry in vuln_match.excluded_matches(results)],
+            ["CVE-2016-8735"],
+        )
+
+    def test_version_is_inherited_from_another_endpoint_of_same_host(self):
+        rows = [
+            {"IP": "192.0.2.10", "Port": 80, "Service": "http",
+             "Product": "Apache Tomcat", "Version": ""},
+            {"IP": "192.0.2.10", "Port": 443, "Service": "http",
+             "Product": "Apache Tomcat", "Version": "9.0.91"},
+        ]
+        results = vuln_match.match_vulnerabilities(rows, self.networks, self.records)
+        fixed = [entry for entry in results if entry["CVE"] == "CVE-2016-8735"]
+        self.assertEqual(len(fixed), 2)
+        for entry in fixed:
+            self.assertEqual(entry["Applicability"], "Not applicable")
+
+    def test_iis_6_only_cve_is_excluded_on_modern_iis(self):
+        rows = [{"IP": "192.0.2.20", "Port": 443, "Service": "https",
+                 "Product": "Microsoft IIS httpd", "Version": "10.0"}]
+        results = vuln_match.match_vulnerabilities(rows, self.networks, self.records)
+        entry = next(item for item in results if item["CVE"] == "CVE-2017-7269")
+        self.assertEqual(entry["Applicability"], "Not applicable")
+        self.assertEqual(vuln_match.reportable_matches(results), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,11 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from src import cve_rules
+except ImportError:  # executed directly as src/vuln_match.py
+    import cve_rules
+
 KEV_URL = (
     "https://www.cisa.gov/sites/default/files/csv/"
     "known_exploited_vulnerabilities.csv"
@@ -35,6 +40,7 @@ MATCH_COLUMNS = [
     "Severity", "CVSS", "CVSS_Vector", "Severity_Source",
     "Date_Added", "Due_Date", "Published", "Ransomware_Use", "CWE",
     "Affected_Versions", "Version_Check", "Confidence", "Match_Basis",
+    "Applicability", "Applicability_Reason",
     "Required_Action", "Description", "Reference", "Source",
 ]
 
@@ -490,6 +496,7 @@ def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
     results = {}
     product_cache = {}
     tech_records = [record for record in records if _record_family(record)]
+    observations = cve_rules.build_observations(rows, tech_hints)
 
     for row in rows:
         ip = str(row.get("IP") or "")
@@ -499,6 +506,7 @@ def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
 
         product = str(row.get("Product") or "").strip()
         tech = _row_tech_tokens(row, tech_hints)
+        observation = observations.get(ip)
 
         if not product and not tech:
             continue
@@ -581,6 +589,10 @@ def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
             if key in results:
                 continue
 
+            applicability, applicability_reason = cve_rules.evaluate(
+                record["cve"], observation
+            )
+
             results[key] = {
                 "IP": ip,
                 "Port": port,
@@ -605,6 +617,8 @@ def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
                 "Version_Check": version_check,
                 "Confidence": confidence,
                 "Match_Basis": match["basis"],
+                "Applicability": applicability,
+                "Applicability_Reason": applicability_reason,
                 "Required_Action": record["required_action"],
                 "Description": record["description"],
                 "Reference": record["reference"] or (
@@ -623,6 +637,22 @@ def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
             row["CVE"],
         ),
     )
+
+
+def reportable_matches(matches):
+    """Matches that are not provably inapplicable (kept for the report)."""
+    return [
+        match for match in matches or []
+        if cve_rules.is_reportable(match.get("Applicability", cve_rules.NEEDS_VALIDATION))
+    ]
+
+
+def excluded_matches(matches):
+    """Matches excluded because the detected version or component rules them out."""
+    return [
+        match for match in matches or []
+        if match.get("Applicability") == cve_rules.NOT_APPLICABLE
+    ]
 
 
 def severity_from_score(score):
