@@ -12,10 +12,14 @@ advisory; they are not proof that the detected version is vulnerable.
 
 import csv
 import ipaddress
+import json
 import os
 import re
 import shutil
+import time
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 KEV_URL = (
@@ -23,10 +27,13 @@ KEV_URL = (
     "known_exploited_vulnerabilities.csv"
 )
 
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+
 MATCH_COLUMNS = [
     "IP", "Port", "Protocol", "Service", "Product", "Version",
     "CVE", "Vendor", "CSV_Product", "Vulnerability_Name",
-    "Severity", "CVSS", "Date_Added", "Ransomware_Use", "CWE",
+    "Severity", "CVSS", "CVSS_Vector", "Severity_Source",
+    "Date_Added", "Ransomware_Use", "CWE",
     "Affected_Versions", "Version_Check", "Confidence", "Match_Basis",
     "Required_Action", "Description", "Reference", "Source",
 ]
@@ -63,6 +70,10 @@ STOP_WORDS = {
 }
 
 CONFIDENCE_ORDER = {"High": 0, "Medium": 1, "Low": 2}
+SEVERITY_ORDER = {
+    "Critical": 0, "High": 1, "Medium": 2, "Low": 3, "None": 4, "Info": 5,
+}
+NVD_METRIC_KEYS = ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2")
 
 
 def normalize(text):
@@ -415,6 +426,16 @@ def match_vulnerabilities(rows, networks, records, source=""):
             spec = record.get("affected_versions", "")
             version_check = "not_in_csv"
             confidence = match["confidence"]
+            severity = record["severity"]
+            cvss = record["cvss"]
+            severity_source = "CSV" if (severity or cvss) else ""
+
+            if cvss and not severity:
+                severity = severity_from_score(cvss)
+            elif severity:
+                severity = str(severity).strip().capitalize()
+                if severity == "Moderate":
+                    severity = "Medium"
 
             if spec:
                 if not version:
@@ -447,8 +468,10 @@ def match_vulnerabilities(rows, networks, records, source=""):
                 "Vendor": record["vendor"],
                 "CSV_Product": record["product"],
                 "Vulnerability_Name": record["name"],
-                "Severity": record["severity"],
-                "CVSS": record["cvss"],
+                "Severity": severity,
+                "CVSS": cvss,
+                "CVSS_Vector": "",
+                "Severity_Source": severity_source,
                 "Date_Added": record["date_added"],
                 "Ransomware_Use": record["ransomware"],
                 "CWE": record["cwes"],
@@ -469,5 +492,173 @@ def match_vulnerabilities(rows, networks, records, source=""):
             str(row["Port"]),
             CONFIDENCE_ORDER.get(row["Confidence"], 9),
             row["CVE"],
+        ),
+    )
+
+
+def severity_from_score(score):
+    """Map a CVSS base score to a severity label."""
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return ""
+
+    if value >= 9.0:
+        return "Critical"
+    if value >= 7.0:
+        return "High"
+    if value >= 4.0:
+        return "Medium"
+    if value > 0.0:
+        return "Low"
+    return "None"
+
+
+def parse_nvd_cve(payload):
+    """Extract CVSS base score/severity/vector from an NVD API 2.0 response."""
+    vulnerabilities = payload.get("vulnerabilities") if isinstance(payload, dict) else None
+
+    if not vulnerabilities:
+        return None
+
+    cve = vulnerabilities[0].get("cve") or {}
+    metrics = cve.get("metrics") or {}
+
+    for key in NVD_METRIC_KEYS:
+        entries = metrics.get(key) or []
+
+        if not entries:
+            continue
+
+        chosen = next(
+            (entry for entry in entries if str(entry.get("type", "")).lower() == "primary"),
+            entries[0],
+        )
+        data = chosen.get("cvssData") or {}
+        score = data.get("baseScore")
+        severity = data.get("baseSeverity") or chosen.get("baseSeverity") or severity_from_score(score)
+        severity = str(severity or "").strip().capitalize()
+        if severity == "Moderate":
+            severity = "Medium"
+
+        return {
+            "cvss": score if score is not None else "",
+            "cvss_vector": data.get("vectorString", ""),
+            "severity": severity,
+            "source": "NVD",
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    return None
+
+
+def _load_nvd_cache(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_nvd_cache(path, cache):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".tmp")
+    partial.write_text(json.dumps(cache, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(partial, path)
+
+
+def fetch_nvd_cve(cve_id, timeout=25, api_key=None):
+    """Fetch one CVE's CVSS metrics from the NVD API."""
+    query = urllib.parse.urlencode({"cveId": cve_id})
+    request = urllib.request.Request(
+        f"{NVD_URL}?{query}",
+        headers={"User-Agent": "asn-recon/1.0 (NVD severity cache)"},
+    )
+
+    if api_key:
+        request.add_header("apiKey", api_key)
+
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8", errors="replace"))
+
+    return parse_nvd_cve(payload)
+
+
+def enrich_matches_with_nvd(
+    matches, cache_path=None, api_key=None, timeout=25,
+    min_interval=None, max_fetch=500, sleep=time.sleep,
+):
+    """Fill missing Severity/CVSS columns from NVD (cached, rate-limited)."""
+    if not matches:
+        return matches
+
+    cache = _load_nvd_cache(cache_path) if cache_path else {}
+    needed = []
+
+    for match in matches:
+        if str(match.get("Severity") or "").strip() and str(match.get("CVSS") or "").strip():
+            continue
+
+        cve = match.get("CVE", "")
+
+        if cve and cve not in cache and cve not in needed:
+            needed.append(cve)
+
+    if needed:
+        interval = min_interval if min_interval is not None else (0.7 if api_key else 6.2)
+        fetched = 0
+
+        for index, cve in enumerate(needed[:max_fetch]):
+            if index and interval > 0:
+                sleep(interval)
+
+            try:
+                metrics = fetch_nvd_cve(cve, timeout=timeout, api_key=api_key)
+            except Exception:
+                continue
+
+            if metrics:
+                cache[cve] = metrics
+                fetched += 1
+
+                if cache_path:
+                    _save_nvd_cache(cache_path, cache)
+
+        if cache_path and fetched:
+            _save_nvd_cache(cache_path, cache)
+
+    for match in matches:
+        data = cache.get(match.get("CVE", ""))
+
+        if not data:
+            continue
+
+        if not str(match.get("Severity") or "").strip():
+            match["Severity"] = str(data.get("severity") or "").strip().capitalize()
+            if match["Severity"]:
+                match["Severity_Source"] = "NVD"
+
+        if not str(match.get("CVSS") or "").strip() and data.get("cvss") not in ("", None):
+            match["CVSS"] = data["cvss"]
+            if not match.get("Severity_Source"):
+                match["Severity_Source"] = "NVD"
+
+        if not match.get("CVSS_Vector"):
+            match["CVSS_Vector"] = data.get("cvss_vector", "")
+
+    return matches
+
+
+def sort_matches(matches):
+    """Sort matches by IP, port, severity (Critical first), confidence and CVE."""
+    return sorted(
+        matches,
+        key=lambda row: (
+            _sort_ip(row["IP"]),
+            str(row.get("Port", "")),
+            SEVERITY_ORDER.get(str(row.get("Severity") or "").strip().capitalize(), 9),
+            CONFIDENCE_ORDER.get(row.get("Confidence"), 9),
+            row.get("CVE", ""),
         ),
     )

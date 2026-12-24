@@ -4,7 +4,10 @@ These checks only read what a service publicly presents:
 
 * open-port / service classification from the inventory
 * TLS certificate metadata and a legacy-protocol handshake test
-* one HTTP GET / for response headers, banners and default pages
+* one HTTP GET / for response headers, banners, default pages and anonymous
+  access to Elasticsearch/CouchDB/Docker/etcd/Kubelet/Kubernetes APIs
+* one read-only protocol request to Redis (INFO server) and Memcached
+  (version) to confirm unauthenticated access
 
 They never authenticate, brute-force, submit forms, or send exploit payloads.
 A finding is a review lead, not proof that a service is vulnerable.
@@ -12,6 +15,7 @@ A finding is a review lead, not proof that a service is vulnerable.
 
 import http.client
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -34,12 +38,14 @@ FINDING_COLUMNS = [
 PORT_TO_RISKY = {
     21: "ftp", 23: "telnet", 111: "rpcbind", 139: "smb", 445: "smb",
     389: "ldap", 636: "ldaps", 873: "rsync", 1433: "mssql",
-    1521: "oracle", 2049: "nfs", 2375: "docker", 2376: "docker",
-    2379: "etcd", 2380: "etcd", 3306: "mysql", 3389: "rdp",
-    5432: "postgresql", 5900: "vnc", 5985: "winrm", 5986: "winrm",
-    6379: "redis", 6443: "kubernetes", 8009: "ajp", 9200: "elasticsearch",
-    9300: "elasticsearch", 10250: "kubelet", 11211: "memcached",
-    27017: "mongodb",
+    1521: "oracle", 2049: "nfs", 2181: "zookeeper", 2375: "docker",
+    2376: "docker", 2379: "etcd", 2380: "etcd", 3306: "mysql",
+    3389: "rdp", 5432: "postgresql", 5900: "vnc", 5984: "couchdb",
+    5985: "winrm", 5986: "winrm", 6379: "redis", 6443: "kubernetes",
+    8009: "ajp", 8200: "vault", 8500: "consul", 9042: "cassandra",
+    9092: "kafka", 9200: "elasticsearch", 9300: "elasticsearch",
+    10250: "kubelet", 10255: "kubelet", 11211: "memcached",
+    15672: "rabbitmq", 27017: "mongodb",
 }
 
 # Nmap service names mapped to the same tokens.
@@ -52,7 +58,10 @@ SERVICE_ALIASES = {
     "postgresql": "postgresql", "vnc": "vnc", "wsman": "winrm",
     "winrm": "winrm", "redis": "redis", "kubernetes": "kubernetes",
     "kubelet": "kubelet", "ajp13": "ajp", "elasticsearch": "elasticsearch",
-    "memcached": "memcached", "mongodb": "mongodb",
+    "memcached": "memcached", "mongodb": "mongodb", "zookeeper": "zookeeper",
+    "couchdb": "couchdb", "consul": "consul", "vault": "vault",
+    "cassandra": "cassandra", "kafka": "kafka", "rabbitmq": "rabbitmq",
+    "amqp": "rabbitmq",
 }
 
 # token -> (severity, finding, why it matters, recommendation)
@@ -177,10 +186,53 @@ RISK_INFO = {
         "The AJP connector is reachable; AJP should not be exposed directly.",
         "Bind AJP to localhost or restrict access to the web server.",
     ),
+    "couchdb": (
+        "High", "CouchDB HTTP API exposed",
+        "CouchDB is reachable; open instances can expose or modify databases.",
+        "Require authentication, bind to internal interfaces, and restrict access.",
+    ),
+    "consul": (
+        "Medium", "Consul service exposed",
+        "The Consul HTTP/API interface is reachable from the scanned address range.",
+        "Restrict Consul to trusted networks and enable ACL tokens.",
+    ),
+    "vault": (
+        "Medium", "Vault service exposed",
+        "The HashiCorp Vault API is reachable from the scanned address range.",
+        "Restrict Vault to trusted networks and keep it behind an authenticated proxy.",
+    ),
+    "cassandra": (
+        "Medium", "Cassandra service exposed",
+        "The Cassandra native protocol is reachable from the scanned address range.",
+        "Restrict Cassandra to application hosts and enable authentication.",
+    ),
+    "zookeeper": (
+        "Medium", "ZooKeeper service exposed",
+        "ZooKeeper is reachable; unauthenticated clients may read or modify cluster state.",
+        "Restrict ZooKeeper to trusted hosts and enable authentication.",
+    ),
+    "kafka": (
+        "Medium", "Kafka service exposed",
+        "Kafka is reachable from the scanned address range.",
+        "Restrict Kafka to trusted clients and enable authentication/TLS.",
+    ),
+    "rabbitmq": (
+        "Medium", "RabbitMQ management/AMQP exposed",
+        "RabbitMQ management or AMQP is reachable from the scanned address range.",
+        "Restrict access to trusted networks and replace default credentials.",
+    ),
 }
 
-TLS_PORTS = {443, 465, 636, 853, 990, 993, 995, 8443, 9443}
+TLS_PORTS = {443, 465, 636, 853, 990, 993, 995, 2376, 6443, 8443, 9443, 10250}
 HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8088, 8443, 8888}
+
+# Services given a single read-only, unauthenticated protocol probe. These
+# checks only report what the service freely answers (never credentials or
+# write operations). Result: "Anonymous access" findings when it answers.
+SPECIAL_PROBE_TOKENS = (
+    "redis", "memcached", "docker", "elasticsearch", "couchdb",
+    "kubelet", "etcd", "kubernetes",
+)
 
 SECURITY_HEADERS = [
     ("content-security-policy", "Content-Security-Policy"),
@@ -249,8 +301,8 @@ def item(severity, category, finding, evidence, recommendation):
     }
 
 
-def risky_service_findings(row):
-    """Flag open ports or detected services that deserve exposure review."""
+def service_tokens(row):
+    """Return the exposure tokens for one inventory row (port and service)."""
     port = int(row.get("Port") or 0)
     service = str(row.get("Service") or "").strip()
     tokens = []
@@ -262,6 +314,15 @@ def risky_service_findings(row):
     alias = SERVICE_ALIASES.get(service.lower())
     if alias and alias not in tokens:
         tokens.append(alias)
+
+    return tokens
+
+
+def risky_service_findings(row):
+    """Flag open ports or detected services that deserve exposure review."""
+    port = int(row.get("Port") or 0)
+    service = str(row.get("Service") or "").strip()
+    tokens = service_tokens(row)
 
     results = []
 
@@ -421,7 +482,11 @@ def fetch_certificate(ip, port, sni=None, timeout=6):
         return None
 
     try:
-        certificate = x509.load_der_x509_certificate(der)
+        with warnings.catch_warnings():
+            # Some appliances ship certificates with non-positive serial
+            # numbers; parsing them still works, the warning is just noise.
+            warnings.simplefilter("ignore")
+            certificate = x509.load_der_x509_certificate(der)
         not_after = getattr(certificate, "not_valid_after_utc", None)
         if not_after is None:
             not_after = certificate.not_valid_after.replace(tzinfo=timezone.utc)
@@ -552,6 +617,237 @@ def fetch_http(ip, port, tls, host_name=None, timeout=8):
                 pass
 
 
+def _tcp_probe(ip, port, payload, timeout=4, limit=16384, settle=0.25):
+    """Send one short read-only request and return the reply text, or ''."""
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except (OSError, ValueError):
+        return ""
+
+    data = b""
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        while len(data) < limit:
+            try:
+                chunk = sock.recv(min(4096, limit - len(data)))
+            except (socket.timeout, OSError):
+                break
+            if not chunk:
+                break
+            data += chunk
+            # After the first reply chunk, only briefly wait for more.
+            sock.settimeout(settle)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    return data.decode("utf-8", errors="replace")
+
+
+def _http_json_probe(ip, port, path, tls=False, timeout=5, limit=65536):
+    """One GET request returning (status, parsed JSON or None, text)."""
+    headers = {
+        "Host": ip,
+        "User-Agent": "asn-recon/1.0 (authorized exposure checks)",
+        "Accept": "application/json, */*",
+        "Connection": "close",
+    }
+    connection = None
+
+    try:
+        if tls:
+            connection = _SNIHTTPSConnection(
+                ip, port, sni=None,
+                context=ssl._create_unverified_context(), timeout=timeout,
+            )
+        else:
+            connection = http.client.HTTPConnection(ip, port, timeout=timeout)
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        body = response.read(limit).decode("utf-8", errors="replace")
+        status = response.status
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+        return None, None, ""
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = None
+
+    return status, parsed, body
+
+
+def _probe_redis(ip, port, timeout):
+    text = _tcp_probe(ip, port, b"INFO server\r\n", timeout=timeout)
+    if "redis_version:" not in text.lower():
+        return []
+
+    version = re.search(r"redis_version:([^\r\n]+)", text, re.IGNORECASE)
+    label = f" (Redis {version.group(1).strip()})" if version else ""
+    return [item(
+        "High", "Anonymous access", "Redis allows unauthenticated access",
+        f"INFO server succeeded without authentication{label}.",
+        "Require authentication, bind Redis to internal interfaces, and restrict network access.",
+    )]
+
+
+def _probe_memcached(ip, port, timeout):
+    text = _tcp_probe(ip, port, b"version\r\n", timeout=timeout)
+    match = re.search(r"(?im)^VERSION\s+(\S+)", text)
+    if not match:
+        return []
+
+    return [item(
+        "High", "Anonymous access", "Memcached allows unauthenticated access",
+        f"version returned VERSION {match.group(1)} without authentication.",
+        "Bind Memcached to loopback/internal interfaces and filter network access.",
+    )]
+
+
+def _probe_docker(ip, port, timeout):
+    status, data, _ = _http_json_probe(ip, port, "/version", tls=port == 2376, timeout=timeout)
+    if status != 200 or not isinstance(data, dict):
+        return []
+    if "Version" not in data and "ApiVersion" not in data:
+        return []
+
+    evidence = (
+        f"GET /version returned 200: Docker {data.get('Version', '?')} "
+        f"(API {data.get('ApiVersion', '?')})."
+    )
+    return [item(
+        "High", "Anonymous access", "Docker Engine API accessible without authentication",
+        evidence,
+        "Disable remote Docker API access or protect it with mutual TLS and network controls.",
+    )]
+
+
+def _probe_elasticsearch(ip, port, timeout):
+    status, data, _ = _http_json_probe(ip, port, "/", timeout=timeout)
+    if status != 200 or not isinstance(data, dict) or not data.get("version"):
+        return []
+
+    version = data.get("version")
+    number = version.get("number", "") if isinstance(version, dict) else str(version)
+    evidence = (
+        f"GET / returned 200: cluster_name={data.get('cluster_name', '')}, "
+        f"version={number}."
+    )
+    return [item(
+        "High", "Anonymous access", "Elasticsearch HTTP API accessible without authentication",
+        evidence,
+        "Enable Elasticsearch security features, require authentication, and restrict network access.",
+    )]
+
+
+def _probe_couchdb(ip, port, timeout):
+    status, data, _ = _http_json_probe(ip, port, "/", timeout=timeout)
+    if status != 200 or not isinstance(data, dict):
+        return []
+    if str(data.get("couchdb", "")).lower() != "welcome":
+        return []
+
+    evidence = f"GET / returned 200: CouchDB {data.get('version', '?')}."
+    return [item(
+        "High", "Anonymous access", "CouchDB HTTP API accessible without authentication",
+        evidence,
+        "Require authentication, bind CouchDB to internal interfaces, and restrict access.",
+    )]
+
+
+def _probe_kubelet(ip, port, timeout):
+    tls = port == 10250
+    status, data, _ = _http_json_probe(ip, port, "/pods", tls=tls, timeout=timeout)
+    if status != 200 or not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return []
+
+    evidence = f"GET /pods returned 200 with {len(data['items'])} pod(s)."
+    return [item(
+        "High", "Anonymous access", "Kubelet API allows anonymous pod listing",
+        evidence,
+        "Disable anonymous authentication/authorization in Kubelet and restrict access to the control plane.",
+    )]
+
+
+def _probe_etcd(ip, port, timeout):
+    status, data, _ = _http_json_probe(ip, port, "/version", timeout=timeout)
+    if status is None:
+        status, data, _ = _http_json_probe(ip, port, "/version", tls=True, timeout=timeout)
+    if status != 200 or not isinstance(data, dict) or "etcdserver" not in data:
+        return []
+
+    evidence = (
+        f"GET /version returned 200: etcdserver {data.get('etcdserver', '?')}, "
+        f"etcdcluster {data.get('etcdcluster', '?')}."
+    )
+    return [item(
+        "High", "Anonymous access", "etcd API accessible without authentication",
+        evidence,
+        "Restrict etcd to control-plane networks and enable client certificate authentication.",
+    )]
+
+
+def _probe_kubernetes(ip, port, timeout):
+    status, data, _ = _http_json_probe(ip, port, "/version", tls=True, timeout=timeout)
+    if status is None:
+        status, data, _ = _http_json_probe(ip, port, "/version", tls=False, timeout=timeout)
+    if status != 200 or not isinstance(data, dict):
+        return []
+    if "gitVersion" not in data or "major" not in data:
+        return []
+
+    evidence = (
+        f"GET /version returned 200: Kubernetes {data.get('gitVersion', '?')} "
+        "(version endpoint answered anonymously)."
+    )
+    return [item(
+        "Medium", "Anonymous access", "Kubernetes API version endpoint accessible anonymously",
+        evidence,
+        "Restrict the API server to trusted networks and review anonymous authorization bindings.",
+    )]
+
+
+SPECIAL_PROBES = {
+    "redis": _probe_redis,
+    "memcached": _probe_memcached,
+    "docker": _probe_docker,
+    "elasticsearch": _probe_elasticsearch,
+    "couchdb": _probe_couchdb,
+    "kubelet": _probe_kubelet,
+    "etcd": _probe_etcd,
+    "kubernetes": _probe_kubernetes,
+}
+
+
+def probe_service(ip, port, tokens, timeout=4):
+    """Run read-only anonymous-access probes for the given service tokens."""
+    results = []
+
+    for token in tokens:
+        probe = SPECIAL_PROBES.get(token)
+        if not probe:
+            continue
+        try:
+            for entry in probe(ip, port, timeout):
+                if entry not in results:
+                    results.append(entry)
+        except (OSError, ValueError, re.error):
+            continue
+
+    return results
+
+
 def _wrap(ip, port, protocol, service, entry):
     return {
         "IP": ip,
@@ -562,9 +858,12 @@ def _wrap(ip, port, protocol, service, entry):
     }
 
 
-def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, http):
+def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, http, tokens=()):
     results = []
     sni = (confirmed or ptr_names or [None])[0]
+
+    for entry in probe_service(ip, port, tokens):
+        results.append(_wrap(ip, port, protocol, service, entry))
 
     if tls:
         certificate = fetch_certificate(ip, port, sni)
@@ -599,7 +898,7 @@ def _inside(ip, networks):
     return any(address.version == network.version and address in network for network in networks)
 
 
-def collect_findings(rows, networks, dns_info=None, workers=16):
+def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=True):
     """Run exposure checks on in-scope inventory rows only."""
     results = []
     endpoints = {}
@@ -616,6 +915,11 @@ def collect_findings(rows, networks, dns_info=None, workers=16):
 
         for entry in risky_service_findings(row):
             results.append(_wrap(ip, port, protocol, service, entry))
+
+        row_tokens = [
+            token for token in service_tokens(row)
+            if token in SPECIAL_PROBE_TOKENS
+        ] if service_probes else []
 
         dns = dns_info.get(ip, {})
         ptr_names = list(dns.get("ptr_names") or [])
@@ -634,7 +938,7 @@ def collect_findings(rows, networks, dns_info=None, workers=16):
             endpoints[key] = {
                 "ip": ip, "port": port, "protocol": protocol, "service": service,
                 "ptr": set(ptr_names), "confirmed": set(confirmed),
-                "tls": tls, "http": http,
+                "tls": tls, "http": http, "tokens": set(row_tokens),
             }
         else:
             current = endpoints[key]
@@ -642,10 +946,11 @@ def collect_findings(rows, networks, dns_info=None, workers=16):
             current["confirmed"].update(confirmed)
             current["tls"] = current["tls"] or tls
             current["http"] = current["http"] or http
+            current["tokens"].update(row_tokens)
 
     probes = [
         endpoint for endpoint in endpoints.values()
-        if endpoint["tls"] or endpoint["http"]
+        if endpoint["tls"] or endpoint["http"] or endpoint["tokens"]
     ]
 
     if probes:
@@ -656,6 +961,7 @@ def collect_findings(rows, networks, dns_info=None, workers=16):
                     endpoint["ip"], endpoint["port"], endpoint["protocol"],
                     endpoint["service"], sorted(endpoint["ptr"]),
                     sorted(endpoint["confirmed"]), endpoint["tls"], endpoint["http"],
+                    sorted(endpoint["tokens"]),
                 )
                 for endpoint in probes
             ]

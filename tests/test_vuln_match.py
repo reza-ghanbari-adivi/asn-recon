@@ -1,5 +1,6 @@
 import csv
 import ipaddress
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -219,6 +220,102 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(by_ip["192.0.2.22"][0]["Version_Check"], "unknown_version")
         self.assertEqual(by_ip["192.0.2.22"][0]["Confidence"], "Medium")
         self.assertEqual([e["CVE"] for e in by_ip["192.0.2.23"]], ["CVE-9000-0001"])
+
+
+def blank_match(cve, port=80):
+    return {
+        "IP": "192.0.2.10", "Port": port, "CVE": cve,
+        "Severity": "", "CVSS": "", "CVSS_Vector": "", "Severity_Source": "",
+    }
+
+
+class SeverityEnrichmentTests(unittest.TestCase):
+    def test_severity_from_score(self):
+        self.assertEqual(vuln_match.severity_from_score("9.8"), "Critical")
+        self.assertEqual(vuln_match.severity_from_score(7.0), "High")
+        self.assertEqual(vuln_match.severity_from_score(4.0), "Medium")
+        self.assertEqual(vuln_match.severity_from_score("0.1"), "Low")
+        self.assertEqual(vuln_match.severity_from_score(""), "")
+
+    def test_parse_nvd_cve_prefers_primary_v31(self):
+        payload = {"vulnerabilities": [{"cve": {"id": "CVE-2025-24813", "metrics": {
+            "cvssMetricV31": [
+                {"type": "Secondary", "cvssData": {"baseScore": 8.0, "baseSeverity": "HIGH"}},
+                {"type": "Primary", "cvssData": {
+                    "baseScore": 9.8, "baseSeverity": "CRITICAL",
+                    "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                }},
+            ]
+        }}}]}
+        metrics = vuln_match.parse_nvd_cve(payload)
+        self.assertEqual(metrics["cvss"], 9.8)
+        self.assertEqual(metrics["severity"], "Critical")
+        self.assertEqual(metrics["source"], "NVD")
+        self.assertIn("CVSS:3.1", metrics["cvss_vector"])
+
+    def test_parse_nvd_cve_without_metrics(self):
+        self.assertIsNone(vuln_match.parse_nvd_cve({}))
+        self.assertIsNone(vuln_match.parse_nvd_cve({"vulnerabilities": [{"cve": {}}]}))
+
+    def test_enrich_uses_cache_fetches_missing_and_saves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "nvd.json"
+            cache_path.write_text(
+                json.dumps({"CVE-1": {
+                    "cvss": 9.8, "cvss_vector": "CVSS:3.1/X",
+                    "severity": "Critical", "source": "NVD",
+                }}),
+                encoding="utf-8",
+            )
+            matches = [blank_match("CVE-1"), blank_match("CVE-1", 443), blank_match("CVE-2")]
+            fetched = []
+
+            def fake_fetch(cve, timeout=25, api_key=None):
+                fetched.append((cve, api_key))
+                return {
+                    "cvss": 7.5, "cvss_vector": "CVSS:3.1/Y",
+                    "severity": "High", "source": "NVD",
+                }
+
+            with patch.object(vuln_match, "fetch_nvd_cve", side_effect=fake_fetch):
+                result = vuln_match.enrich_matches_with_nvd(
+                    matches, cache_path=cache_path, api_key="KEY",
+                    min_interval=0, sleep=lambda seconds: None,
+                )
+
+            self.assertEqual(fetched, [("CVE-2", "KEY")])
+            self.assertEqual([m["Severity"] for m in result], ["Critical", "Critical", "High"])
+            self.assertEqual([m["CVSS"] for m in result], [9.8, 9.8, 7.5])
+            self.assertEqual(result[0]["Severity_Source"], "NVD")
+            self.assertEqual(result[2]["CVSS_Vector"], "CVSS:3.1/Y")
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertIn("CVE-2", saved)
+
+    def test_enrich_skips_fetch_when_csv_has_cvss_and_severity(self):
+        matches = [blank_match("CVE-1")]
+        matches[0].update({"Severity": "High", "CVSS": "8.1", "Severity_Source": "CSV"})
+        with patch.object(vuln_match, "fetch_nvd_cve") as fetch:
+            result = vuln_match.enrich_matches_with_nvd(matches)
+        fetch.assert_not_called()
+        self.assertEqual(result[0]["Severity_Source"], "CSV")
+
+    def test_fetch_failure_keeps_existing_values(self):
+        matches = [blank_match("CVE-1")]
+        with patch.object(vuln_match, "fetch_nvd_cve", side_effect=OSError("offline")):
+            result = vuln_match.enrich_matches_with_nvd(matches, min_interval=0)
+        self.assertEqual(result[0]["Severity"], "")
+        self.assertEqual(result[0]["CVE"], "CVE-1")
+
+    def test_sort_matches_by_severity(self):
+        matches = [
+            {"IP": "192.0.2.10", "Port": 80, "CVE": "CVE-1", "Severity": "High", "Confidence": "High"},
+            {"IP": "192.0.2.10", "Port": 443, "CVE": "CVE-2", "Severity": "Critical", "Confidence": "High"},
+            {"IP": "192.0.2.11", "Port": 80, "CVE": "CVE-3", "Severity": "", "Confidence": "High"},
+        ]
+        ordered = vuln_match.sort_matches(matches)
+        self.assertEqual([(e["CVE"], e["Severity"]) for e in ordered], [
+            ("CVE-2", "Critical"), ("CVE-1", "High"), ("CVE-3", ""),
+        ])
 
 
 if __name__ == "__main__":

@@ -191,7 +191,8 @@ class CollectFindingsTests(unittest.TestCase):
         ))
         http_mock.assert_called_once()
 
-    def test_risky_services_are_reported_in_scope_only(self):
+    @patch.object(findings, "probe_service", return_value=[])
+    def test_risky_services_are_reported_in_scope_only(self, probe_mock):
         networks = [ipaddress.ip_network("192.0.2.0/24")]
         rows = [
             {"IP": "192.0.2.10", "Port": 6379, "Protocol": "tcp", "Service": "redis"},
@@ -201,6 +202,127 @@ class CollectFindingsTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["IP"], "192.0.2.10")
         self.assertEqual(result[0]["Finding"], "Redis service exposed")
+        probe_mock.assert_called_once_with("192.0.2.10", 6379, ["redis"])
+
+    @patch.object(findings, "probe_service", return_value=[findings.item(
+        "High", "Anonymous access", "Redis allows unauthenticated access",
+        "evidence", "fix it",
+    )])
+    def test_service_probe_findings_are_wrapped_and_in_scope_only(self, probe_mock):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [
+            {"IP": "192.0.2.10", "Port": 6379, "Protocol": "tcp", "Service": "redis"},
+            {"IP": "198.51.100.5", "Port": 6379, "Protocol": "tcp", "Service": "redis"},
+        ]
+        result = findings.collect_findings(rows, networks)
+        probe_mock.assert_called_once()
+        anonymous = [entry for entry in result if entry["Category"] == "Anonymous access"]
+        self.assertEqual(len(anonymous), 1)
+        self.assertEqual(anonymous[0]["IP"], "192.0.2.10")
+        self.assertEqual(anonymous[0]["Port"], 6379)
+        self.assertEqual(anonymous[0]["Severity"], "High")
+
+    def test_service_probes_can_be_disabled(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{"IP": "192.0.2.10", "Port": 6379, "Protocol": "tcp", "Service": "redis"}]
+        with patch.object(findings, "probe_service") as probe_mock:
+            result = findings.collect_findings(rows, networks, service_probes=False)
+        probe_mock.assert_not_called()
+        self.assertEqual(len(result), 1)
+
+
+class ServiceProbeTests(unittest.TestCase):
+    @patch.object(findings, "_tcp_probe",
+                  return_value="$88\r\n# Server\r\nredis_version:7.2.4\r\n")
+    def test_redis_unauthenticated(self, _):
+        result = findings.probe_service("192.0.2.10", 6379, ["redis"])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["Finding"], "Redis allows unauthenticated access")
+        self.assertEqual(result[0]["Severity"], "High")
+        self.assertIn("Redis 7.2.4", result[0]["Evidence"])
+
+    @patch.object(findings, "_tcp_probe", return_value="-NOAUTH Authentication required.\r\n")
+    def test_redis_auth_required_is_not_a_finding(self, _):
+        self.assertEqual(findings.probe_service("192.0.2.10", 6379, ["redis"]), [])
+
+    @patch.object(findings, "_tcp_probe", return_value="VERSION 1.6.9\r\n")
+    def test_memcached_version_is_unauthenticated(self, _):
+        result = findings.probe_service("192.0.2.10", 11211, ["memcached"])
+        self.assertEqual(result[0]["Finding"], "Memcached allows unauthenticated access")
+        self.assertIn("1.6.9", result[0]["Evidence"])
+
+    @patch.object(findings, "_http_json_probe",
+                  return_value=(200, {"Version": "24.0.7", "ApiVersion": "1.43"}, ""))
+    def test_docker_api_unauthenticated(self, _):
+        result = findings.probe_service("192.0.2.10", 2375, ["docker"])
+        self.assertEqual(result[0]["Finding"], "Docker Engine API accessible without authentication")
+        self.assertIn("Docker 24.0.7", result[0]["Evidence"])
+
+    @patch.object(findings, "_http_json_probe", return_value=(403, {"message": "forbidden"}, ""))
+    def test_docker_api_denied_is_not_a_finding(self, _):
+        self.assertEqual(findings.probe_service("192.0.2.10", 2375, ["docker"]), [])
+
+    @patch.object(
+        findings, "_http_json_probe",
+        return_value=(200, {"cluster_name": "prod", "version": {"number": "8.11.0"}}, ""),
+    )
+    def test_elasticsearch_unauthenticated(self, _):
+        result = findings.probe_service("192.0.2.10", 9200, ["elasticsearch"])
+        self.assertEqual(
+            result[0]["Finding"], "Elasticsearch HTTP API accessible without authentication"
+        )
+        self.assertIn("version=8.11.0", result[0]["Evidence"])
+
+    @patch.object(
+        findings, "_http_json_probe",
+        return_value=(200, {"couchdb": "Welcome", "version": "3.3.2"}, ""),
+    )
+    def test_couchdb_unauthenticated(self, _):
+        result = findings.probe_service("192.0.2.10", 5984, ["couchdb"])
+        self.assertEqual(
+            result[0]["Finding"], "CouchDB HTTP API accessible without authentication"
+        )
+
+    @patch.object(
+        findings, "_http_json_probe",
+        return_value=(200, {"items": [{"metadata": {"name": "a"}}, {"metadata": {"name": "b"}}]}, ""),
+    )
+    def test_kubelet_anonymous_pods(self, http_mock):
+        result = findings.probe_service("192.0.2.10", 10250, ["kubelet"])
+        self.assertEqual(result[0]["Finding"], "Kubelet API allows anonymous pod listing")
+        self.assertIn("2 pod(s)", result[0]["Evidence"])
+        self.assertTrue(http_mock.call_args.kwargs["tls"])
+
+    @patch.object(findings, "_http_json_probe")
+    def test_etcd_unauthenticated_tries_plain_then_tls(self, http_mock):
+        http_mock.side_effect = [
+            (None, None, ""),
+            (200, {"etcdserver": "3.5.12", "etcdcluster": "3.5.0"}, ""),
+        ]
+        result = findings.probe_service("192.0.2.10", 2379, ["etcd"])
+        self.assertEqual(result[0]["Finding"], "etcd API accessible without authentication")
+        self.assertEqual(http_mock.call_count, 2)
+        self.assertTrue(http_mock.call_args.kwargs["tls"])
+
+    @patch.object(
+        findings, "_http_json_probe",
+        return_value=(200, {"major": "1", "gitVersion": "v1.30.0"}, ""),
+    )
+    def test_kubernetes_version_anonymous(self, _):
+        result = findings.probe_service("192.0.2.10", 6443, ["kubernetes"])
+        self.assertEqual(
+            result[0]["Finding"], "Kubernetes API version endpoint accessible anonymously"
+        )
+        self.assertEqual(result[0]["Severity"], "Medium")
+
+    def test_non_json_docker_response_is_not_a_finding(self):
+        with patch.object(
+            findings, "_http_json_probe", return_value=(200, None, "<html>hi</html>")
+        ):
+            self.assertEqual(findings.probe_service("192.0.2.10", 2375, ["docker"]), [])
+
+    def test_unknown_token_is_ignored(self):
+        self.assertEqual(findings.probe_service("192.0.2.10", 1234, ["unknown"]), [])
 
 
 if __name__ == "__main__":

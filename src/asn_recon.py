@@ -80,6 +80,21 @@ DNS_COLUMNS = [
     "Origin_ASN", "Origin_Prefix", "Origin_Country", "Origin_AS_name",
 ]
 
+SUMMARY_COLUMNS = [
+    "IP", "Observed", "PTR", "Forward_confirmed_PTR",
+    "Origin_ASN", "Origin_AS_name", "Origin_Prefix", "Origin_Country",
+    "Open_ports", "Service_count", "Services", "Technologies",
+    "Finding_count", "Findings_High", "Findings_Medium", "Findings_Low",
+    "Findings_Info", "Highest_finding_severity",
+    "CVE_count", "CVE_Critical", "CVE_High", "CVE_Medium", "CVE_Low",
+    "CVE_Unknown", "Highest_CVE_severity", "Max_CVSS", "CVEs",
+    "Highest_severity",
+]
+
+SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
+FINDING_SEVERITIES = ("High", "Medium", "Low", "Info")
+CVE_SEVERITIES = ("Critical", "High", "Medium", "Low")
+
 
 def fail(message):
     raise RuntimeError(message)
@@ -885,6 +900,198 @@ def build_dns_enrichment(rows, networks, sweep_all=False, workers=16):
     return records, dns_info
 
 
+def severity_label(value):
+    text = str(value or "").strip().capitalize()
+    return "Medium" if text == "Moderate" else text
+
+
+def highest_severity(values):
+    known = [
+        value for value in (severity_label(item) for item in values)
+        if value in SEVERITY_RANK
+    ]
+    if not known:
+        return ""
+    return min(known, key=lambda value: SEVERITY_RANK[value])
+
+
+def build_ip_summary(
+    rows, networks, dns_records=None, findings_rows=None,
+    vuln_matches=None, include_empty=True,
+):
+    """Build one consolidated summary row per in-scope IP address."""
+    entries = {}
+
+    def entry_for(ip):
+        if ip not in entries:
+            entries[ip] = {
+                "ports": set(), "services": set(), "technologies": set(),
+                "findings": Counter(), "cves": {},
+            }
+        return entries[ip]
+
+    def in_scope_ip(value):
+        ip = str(value or "")
+        if not ip:
+            return None
+        try:
+            return ip if inside(ip, networks) else None
+        except ValueError:
+            return None
+
+    for row in rows or []:
+        ip = in_scope_ip(row.get("IP"))
+        if ip is None:
+            continue
+        entry = entry_for(ip)
+        port = str(row.get("Port") or "")
+        protocol = str(row.get("Protocol") or "").strip()
+        service = str(row.get("Service") or "").strip()
+        product = str(row.get("Product") or "").strip()
+        version = str(row.get("Version") or "").strip()
+        entry["ports"].add(port)
+        entry["services"].add(" ".join(part for part in (
+            f"{port}/{protocol}" if protocol else port,
+            service, product, version,
+        ) if part))
+        if product:
+            entry["technologies"].add(f"{product} {version}".strip())
+
+    dns_by_ip = {}
+    for record in dns_records or []:
+        ip = in_scope_ip(record.get("IP"))
+        if ip is None:
+            continue
+        dns_by_ip[ip] = record
+        entry_for(ip)
+
+    for finding in findings_rows or []:
+        ip = in_scope_ip(finding.get("IP"))
+        if ip is None:
+            continue
+        entry_for(ip)["findings"][severity_label(finding.get("Severity"))] += 1
+
+    for match in vuln_matches or []:
+        ip = in_scope_ip(match.get("IP"))
+        if ip is None:
+            continue
+        cve = str(match.get("CVE") or "").strip()
+        if not cve:
+            continue
+        entry = entry_for(ip)
+        severity = severity_label(match.get("Severity")) or "Unknown"
+        cvss = match.get("CVSS", "")
+        try:
+            score = float(cvss)
+        except (TypeError, ValueError):
+            score = None
+        previous = entry["cves"].get(cve)
+        rank = (
+            SEVERITY_RANK.get(severity, 9),
+            -(score if score is not None else -1.0),
+        )
+        if previous is None or rank < previous["rank"]:
+            entry["cves"][cve] = {
+                "severity": severity, "cvss": cvss, "score": score, "rank": rank,
+            }
+
+    if include_empty:
+        for network in networks:
+            if network.version != 4 or network.num_addresses > 65536:
+                continue
+            for address in network.hosts():
+                if str(address) not in entries:
+                    entry_for(str(address))
+
+    summary = []
+
+    for ip in sorted(
+        entries,
+        key=lambda value: (
+            ipaddress.ip_address(value).version,
+            int(ipaddress.ip_address(value)),
+        ),
+    ):
+        entry = entries[ip]
+        dns = dns_by_ip.get(ip, {})
+        ports = sorted(
+            entry["ports"],
+            key=lambda value: int(value) if str(value).isdigit() else 0,
+        )
+        finding_counts = {
+            severity: entry["findings"].get(severity, 0)
+            for severity in FINDING_SEVERITIES
+        }
+        finding_total = sum(entry["findings"].values())
+        finding_severities = [
+            severity for severity, count in finding_counts.items() if count
+        ]
+        cve_severities = Counter(
+            info["severity"] for info in entry["cves"].values()
+        )
+        cve_labels = []
+
+        for cve in sorted(
+            entry["cves"],
+            key=lambda value: (entry["cves"][value]["rank"], value),
+        ):
+            info = entry["cves"][cve]
+            label = info["severity"]
+            if info["score"] is not None:
+                label += f" {info['score']:.1f}"
+            cve_labels.append(f"{cve} ({label})")
+
+        highest_finding = highest_severity(finding_severities)
+        highest_cve = highest_severity(
+            info["severity"] for info in entry["cves"].values()
+        )
+        if entry["cves"] and not highest_cve:
+            highest_cve = "Unknown"
+        highest = highest_severity([highest_finding, highest_cve]) or highest_cve
+
+        if ports:
+            observed = "open_ports"
+        elif dns.get("PTR_names") or dns.get("Forward_confirmed_PTR"):
+            observed = "dns_only"
+        else:
+            observed = "no_open_ports_observed"
+
+        scores = [
+            info["score"] for info in entry["cves"].values()
+            if info["score"] is not None
+        ]
+        summary.append({
+            "IP": ip,
+            "Observed": observed,
+            "PTR": dns.get("PTR_names", ""),
+            "Forward_confirmed_PTR": dns.get("Forward_confirmed_PTR", ""),
+            "Origin_ASN": dns.get("Origin_ASN", ""),
+            "Origin_AS_name": dns.get("Origin_AS_name", ""),
+            "Origin_Prefix": dns.get("Origin_Prefix", ""),
+            "Origin_Country": dns.get("Origin_Country", ""),
+            "Open_ports": "; ".join(ports),
+            "Service_count": len(entry["services"]),
+            "Services": "; ".join(sorted(entry["services"])),
+            "Technologies": "; ".join(sorted(entry["technologies"])),
+            "Finding_count": finding_total,
+            **{f"Findings_{severity}": finding_counts[severity]
+               for severity in FINDING_SEVERITIES},
+            "Highest_finding_severity": highest_finding,
+            "CVE_count": len(entry["cves"]),
+            **{f"CVE_{severity}": cve_severities.get(severity, 0)
+               for severity in CVE_SEVERITIES},
+            "CVE_Unknown": len(entry["cves"]) - sum(
+                cve_severities.get(severity, 0) for severity in CVE_SEVERITIES
+            ),
+            "Highest_CVE_severity": highest_cve,
+            "Max_CVSS": f"{max(scores):.1f}" if scores else "",
+            "CVEs": "; ".join(cve_labels),
+            "Highest_severity": highest,
+        })
+
+    return summary
+
+
 def other_asn_rows(mapped, target_asn, discovered_networks):
     result = []
     origins = {}
@@ -1046,7 +1253,12 @@ def main():
     parser.add_argument(
         "--skip-checks",
         action="store_true",
-        help="Skip the TLS/HTTP exposure checks",
+        help="Skip the TLS/HTTP exposure checks and service probes",
+    )
+    parser.add_argument(
+        "--skip-service-probes",
+        action="store_true",
+        help="Skip the read-only anonymous-access probes for Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet and Kubernetes",
     )
     parser.add_argument(
         "--vuln-csv",
@@ -1061,6 +1273,11 @@ def main():
         "--skip-vuln-match",
         action="store_true",
         help="Skip matching services against the vulnerability CSV",
+    )
+    parser.add_argument(
+        "--skip-cvss",
+        action="store_true",
+        help="Skip the NVD CVSS severity lookup for matched CVEs",
     )
 
     args = parser.parse_args()
@@ -1135,7 +1352,10 @@ def main():
         print("[+] Exposure checks skipped (--skip-checks).")
     else:
         print("\n[+] Running TLS/HTTP exposure checks on in-scope endpoints...")
-        findings_rows = exposure.collect_findings(rows, networks, dns_info)
+        findings_rows = exposure.collect_findings(
+            rows, networks, dns_info,
+            service_probes=not args.skip_service_probes,
+        )
         counts = Counter(row["Severity"] for row in findings_rows)
         summary = ", ".join(
             f"{severity}={counts.get(severity, 0)}"
@@ -1165,8 +1385,36 @@ def main():
                 f"{len(vuln_matches)} row(s), {unique_cves} CVE(s), "
                 f"{affected} service(s) ({csv_path.name})"
             )
+
+            if vuln_matches and not args.skip_cvss:
+                cve_ids = sorted({entry["CVE"] for entry in vuln_matches})
+                print(f"[+] Looking up CVSS severity on NVD for {len(cve_ids)} CVE(s)...")
+                try:
+                    vuln_match.enrich_matches_with_nvd(
+                        vuln_matches,
+                        cache_path=STATE / "nvd_cvss_cache.json",
+                        api_key=os.getenv("NVD_API_KEY") or None,
+                    )
+                except OSError as exc:
+                    print(f"[!] NVD severity lookup incomplete: {exc}")
+
+                cve_severity = {}
+                for entry in vuln_matches:
+                    cve_severity.setdefault(
+                        entry["CVE"], entry.get("Severity") or "Unknown"
+                    )
+                counts = Counter(cve_severity.values())
+                print(
+                    "[+] Matched CVEs by severity: " + ", ".join(
+                        f"{label}={counts[label]}"
+                        for label in ("Critical", "High", "Medium", "Low", "Unknown")
+                        if counts.get(label)
+                    )
+                )
         except (RuntimeError, OSError, csv.Error, ValueError) as exc:
             print(f"[!] Vulnerability CSV matching skipped: {exc}")
+
+    vuln_matches = vuln_match.sort_matches(vuln_matches)
 
     candidates = candidate_apexes(rows)
 
@@ -1226,6 +1474,16 @@ def main():
         vuln_match.MATCH_COLUMNS,
         vuln_matches,
     )
+
+    summary_rows = build_ip_summary(
+        rows, networks, dns_records, findings_rows, vuln_matches
+    )
+    write_csv(
+        REPORTS / f"ip_summary_{tag}.csv",
+        SUMMARY_COLUMNS,
+        summary_rows,
+    )
+    print(f"[+] IP summary rows: {len(summary_rows)}")
 
     print("\n[+] Initial inventory and hostname enumeration finished. Primary reports saved.")
     review_other_origins(mappings, asn, networks, tag, auto_save=args.yes)
