@@ -89,6 +89,52 @@ SERVICE_RISK_TEXT = {
     "https": "HTTPS is reachable over TLS",
 }
 
+# Plain-language issue titles so the unified issue list reads without jargon.
+FINDING_PLAIN = {
+    "Missing HTTP security headers": "Web responses lack security headers",
+    "Server banner discloses software": "Server reveals software name and version",
+    "Legacy TLS protocol enabled": "Old TLS versions (1.0/1.1) still accepted",
+    "Risky HTTP methods advertised": "Risky HTTP methods (such as TRACE) enabled",
+    "Default IIS page exposed": "Default IIS placeholder page still online",
+    "Default nginx page exposed": "Default nginx placeholder page still online",
+    "VNC requires authentication": "VNC is protected by a single password",
+    "SSH offers legacy algorithms": "SSH allows old, weak algorithms",
+    "Telnet service exposed": "Telnet reachable (passwords sent in clear text)",
+    "FTP service exposed": "FTP reachable (credentials sent in clear text)",
+    "Elasticsearch service exposed": "Elasticsearch API reachable from the internet",
+    "LDAP service exposed": "LDAP service reachable",
+    "SMB service exposed": "SMB file sharing reachable",
+    "MSSQL service exposed": "Microsoft SQL Server reachable",
+    "MySQL service exposed": "MySQL reachable",
+    "Oracle TNS listener exposed": "Oracle database listener reachable",
+    "PostgreSQL service exposed": "PostgreSQL reachable",
+    "VNC service exposed": "VNC remote desktop reachable",
+    "Expired TLS certificate": "TLS certificate has expired",
+    "Self-signed TLS certificate": "Self-signed TLS certificate in use",
+    "SMB signing not required": "SMB signing not required",
+}
+
+CVE_PLAIN = {
+    "CVE-2025-24813": "Tomcat remote code execution (partial PUT)",
+    "CVE-2026-142748": ".NET Framework code injection (ASP.NET)",
+    "CVE-2020-0646": ".NET Framework remote code execution (XML/XAML)",
+    "CVE-2020-1147": ".NET/SharePoint XML remote code execution",
+    "CVE-2017-8759": ".NET Framework remote code execution (SOAP/WSDL)",
+    "CVE-2024-29059": ".NET Framework information disclosure",
+    "CVE-2026-105519": "IIS path-equivalence code execution",
+    "CVE-2019-1068": "SQL Server remote code execution",
+    "CVE-2016-8735": "Tomcat remote code execution (JMX)",
+    "CVE-2020-1938": "Tomcat AJP remote code execution",
+    "CVE-2017-12615": "Tomcat JSP upload via HTTP PUT",
+    "CVE-2017-12617": "Tomcat JSP upload via HTTP PUT",
+    "CVE-2017-7269": "IIS 6.0 WebDAV remote code execution",
+    "CVE-2026-34486": "Tomcat EncryptInterceptor bypass",
+    "CVE-2023-45648": "Tomcat request smuggling",
+    "CVE-2020-0618": "SQL Server Reporting Services remote code execution",
+}
+
+TYPE_COLORS = {"Observed": "#1D4ED8", "Vulnerability": "#B42318"}
+
 MONTH_NAMES = (
     "January", "February", "March", "April", "May", "June", "July",
     "August", "September", "October", "November", "December",
@@ -321,6 +367,77 @@ def build_facts(data, networks=None):
         for row in external if str(row.get("Origin_ASN") or "").strip()
     )
 
+    # Unified issue list: one grouped row per observed problem or software CVE.
+    issue_groups = {}
+    for finding in findings:
+        raw_title = str(finding.get("Finding") or "").strip()
+        if not raw_title:
+            continue
+        severity = _sev(finding.get("Severity")) or "Info"
+        title = FINDING_PLAIN.get(raw_title, raw_title)
+        key = ("Observed", severity, title)
+        group = issue_groups.setdefault(key, {"endpoints": [], "action": "", "detail": ""})
+        endpoint = f"{finding.get('IP')}:{finding.get('Port')}"
+        if endpoint not in group["endpoints"]:
+            group["endpoints"].append(endpoint)
+        recommendation = str(finding.get("Recommendation") or "").strip()
+        if recommendation and not group["action"]:
+            group["action"] = recommendation
+        if not group["detail"]:
+            group["detail"] = str(finding.get("Evidence") or "").strip()
+
+    for row in cve_rows:
+        cve = str(row.get("CVE") or "")
+        severity = _sev(row.get("Severity")) or "Unknown"
+        plain = CVE_PLAIN.get(cve) or str(row.get("Vulnerability_Name") or cve).strip()
+        key = ("Vulnerability", severity, f"{plain} ({cve})")
+        group = issue_groups.setdefault(key, {"endpoints": [], "action": "", "detail": ""})
+        for endpoint in str(row.get("Affected_endpoints") or "").split(";"):
+            endpoint = endpoint.strip()
+            if endpoint and endpoint not in group["endpoints"]:
+                group["endpoints"].append(endpoint)
+        if not group["action"]:
+            group["action"] = (
+                "Apply the vendor update and confirm the exact build and patch level."
+            )
+        if not group["detail"]:
+            detail = str(row.get("Applicability_Reason") or "").strip()
+            if detail.startswith("the banner does not expose the patch level;"):
+                tail = detail.split(";", 1)[1].strip()
+                tail = re.sub(
+                    r"^verify the installed build and whether ", "Confirm whether ", tail
+                )
+                tail = re.sub(r"^verify that ", "Confirm that ", tail)
+                detail = tail
+            if detail:
+                detail = detail[:1].upper() + detail[1:]
+            group["detail"] = detail
+
+    issues = []
+    for (kind, severity, title), group in issue_groups.items():
+        endpoints = sorted(group["endpoints"], key=_endpoint_sort_key)
+        issues.append({
+            "kind": kind,
+            "severity": severity,
+            "title": title,
+            "endpoints": endpoints,
+            "endpoint_count": len(endpoints),
+            "action": group.get("action", ""),
+            "detail": group.get("detail", ""),
+        })
+    issues.sort(key=lambda item: (
+        SEVERITY_RANK.get(item["severity"], 9),
+        0 if item["kind"] == "Vulnerability" else 1,
+        item["title"],
+    ))
+    issues_by_sev = Counter(item["severity"] for item in issues)
+    observed_by_sev = Counter(
+        item["severity"] for item in issues if item["kind"] == "Observed"
+    )
+    software_by_sev = Counter(
+        item["severity"] for item in issues if item["kind"] == "Vulnerability"
+    )
+
     scope_networks = _normalize_networks(networks)
 
     return {
@@ -352,6 +469,12 @@ def build_facts(data, networks=None):
         "external_names": external_names,
         "external_asns": external_asns,
         "scope_networks": scope_networks,
+        "issues": issues,
+        "issues_total": len(issues),
+        "issues_by_sev": issues_by_sev,
+        "observed_by_sev": observed_by_sev,
+        "software_by_sev": software_by_sev,
+        "high_issue_count": issues_by_sev.get("Critical", 0) + issues_by_sev.get("High", 0),
         "services": Counter(
             str(r.get("Service") or "unknown") for r in scan if r.get("Service")
         ),
@@ -1146,12 +1269,11 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     cards = [
         (str(facts["host_count"]), "in-scope hosts with open ports", "#12213F"),
         (str(facts["endpoint_count"]), "open endpoints (ports)", "#12213F"),
-        (str(facts["findings_total"]),
-         f"findings ({high_count} High / {medium_count} Medium)", "#C2410C"),
+        (str(facts["high_issue_count"]),
+         "top issues to fix (Critical/High)", "#B42318"),
+        (str(facts["issues_total"]), "grouped issues in total", "#C2410C"),
         (str(facts["unique_cves"]),
-         f"KEV candidates after gating ({critical_cves} Critical)", "#B42318"),
-        (str(facts["excluded_cves"]),
-         "excluded as not applicable to detected versions", "#166534"),
+         f"software vulnerability candidates ({critical_cves} Critical)", "#B42318"),
     ]
     # Wrap each KPI card in its own bordered table for a clean card look.
     card_gap = 4
@@ -1238,21 +1360,19 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         f"<b>Exposure:</b> {facts['host_count']} in-scope host(s) expose "
         f"{facts['endpoint_count']} open endpoint(s). The highest-risk hosts are "
         f"{primary_text}.",
-        f"<b>Findings:</b> {facts['findings_total']} non-intrusive exposure findings "
-        f"({facts['findings_by_sev'].get('High', 0)} High, "
-        f"{facts['findings_by_sev'].get('Medium', 0)} Medium, "
-        f"{facts['findings_by_sev'].get('Low', 0)} Low, "
-        f"{facts['findings_by_sev'].get('Info', 0)} Info). "
-        f"{len(facts['tls_findings'])} relate to TLS/certificates and "
-        f"{len(facts['exposed_findings'])} to exposed management/database services.",
+        f"<b>Issues:</b> {facts['issues_total']} grouped issues, of which "
+        f"{facts['high_issue_count']} are Critical/High. By severity: "
+        f"{facts['issues_by_sev'].get('Critical', 0)} Critical, "
+        f"{facts['issues_by_sev'].get('High', 0)} High, "
+        f"{facts['issues_by_sev'].get('Medium', 0)} Medium, "
+        f"{facts['issues_by_sev'].get('Low', 0)} Low, "
+        f"{facts['issues_by_sev'].get('Info', 0)} Info. "
+        f"Most are observed configuration/exposure issues; "
+        f"{facts['unique_cves']} are software vulnerability candidates.",
         f"<b>Vulnerabilities:</b> {facts['raw_match_rows']} raw product-level "
-        f"matches were reduced to {facts['match_rows']} reportable match(es) and "
-        f"{facts['unique_cves']} unique candidate CVE(s): "
-        f"{facts['cve_by_sev'].get('Critical', 0)} Critical, "
-        f"{facts['cve_by_sev'].get('High', 0)} High, "
-        f"{facts['cve_by_sev'].get('Medium', 0)} Medium. "
-        "Every candidate still needs a build/patch or configuration check before "
-        "it is treated as exploitable.",
+        f"matches were reduced to {facts['unique_cves']} candidate CVE(s) after "
+        "version/component gating. These are candidates, not confirmed exploits: "
+        "each row in the issue list states what still has to be checked.",
         f"<b>False-positive control:</b> {facts['excluded_cves']} unique CVE(s) "
         f"({facts['excluded_match_rows']} match row(s)) were excluded as not "
         "applicable because the detected version is outside the affected range or "
@@ -1312,103 +1432,84 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     for bullet in method_bullets:
         story.append(Paragraph(bullet, styles["bullet"], bulletText="-"))
 
-    # Findings / severity overview.
-    story.append(Paragraph("Attack surface at a glance", styles["h2"]))
-
-    def overview_rows(counts, severities):
-        rows = []
-        for severity in severities:
-            rows.append([_sev_markup(severity), str(counts.get(severity, 0))])
-        for key in sorted(
-            value for value in counts if value not in severities and counts.get(value)
-        ):
-            rows.append([_sev_markup(key), str(counts.get(key, 0))])
-        rows.append([_Markup("<b>Total</b>"), _Markup(f"<b>{sum(counts.values())}</b>")])
-        return rows
-
-    overview_tables = [
-        _table(
-            ["Findings by severity", "Count"],
-            overview_rows(facts["findings_by_sev"], list(SEVERITIES)),
-            [44 * mm, 14 * mm], styles, repeat=False,
-        ),
-        _table(
-            ["KEV candidates (gated)", "Count"],
-            overview_rows(facts["cve_by_sev"], ["Critical", "High", "Medium", "Low"]),
-            [44 * mm, 14 * mm], styles, repeat=False,
-        ),
-        _table(
-            ["Open endpoints", "Count"],
-            overview_rows(facts["port_sev"], ["Critical", "High", "Medium", "Low", "Info"]),
-            [44 * mm, 14 * mm], styles, repeat=False,
-        ),
-    ]
-    for table in overview_tables:
-        table.setStyle(TableStyle([
-            ("ALIGN", (1, 1), (1, -1), "RIGHT"),
-            ("TOPPADDING", (0, 0), (-1, -1), 1.9),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 1.9),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3.0),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3.0),
-            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
-        ]))
-    overview = Table(
-        [[overview_tables[0], Spacer(4 * mm, 1), overview_tables[1],
-          Spacer(4 * mm, 1), overview_tables[2]]],
-        colWidths=[58 * mm, 4 * mm, 58 * mm, 4 * mm, 58 * mm],
-        hAlign="LEFT",
+    # Unified issue overview.
+    story.append(Paragraph("Issues at a glance", styles["h2"]))
+    story.append(_callout(
+        "<b>One list, two kinds of issue.</b> "
+        "<b>Observed</b> = something the scan saw directly on the system, such as an "
+        "open Telnet port, a missing security header or an expired certificate. "
+        "<b>Vulnerability</b> = a known exploited software flaw matched to the version "
+        "we detected; because the scanner cannot see the installed patch level, these "
+        "are candidates that still need confirmation.",
+        styles, width=content_width,
+    ))
+    story.append(Spacer(1, 4))
+    overview = _table(
+        ["Severity", "Observed issues", "Vulnerability candidates"],
+        [
+            [_sev_markup(severity),
+             str(facts["observed_by_sev"].get(severity, 0)),
+             str(facts["software_by_sev"].get(severity, 0))]
+            for severity in SEVERITIES
+        ] + [[
+            _Markup("<b>Total</b>"),
+            _Markup(f"<b>{sum(facts['observed_by_sev'].values())}</b>"),
+            _Markup(f"<b>{sum(facts['software_by_sev'].values())}</b>"),
+        ]],
+        [30 * mm, 40 * mm, 46 * mm], styles, repeat=False,
     )
-    overview.setStyle(TableStyle([
-        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-        ("TOPPADDING", (0, 0), (-1, -1), 0),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-    ]))
     story.append(overview)
-    story.append(Spacer(1, 2))
+    story.append(Spacer(1, 6))
+
+    # Unified, plain-language issue list.
+    story.append(Paragraph("All issues, highest priority first", styles["h2"]))
     story.append(Paragraph(
-        f"Endpoint ratings cover all {facts['port_count']} open endpoint(s) and inherit "
-        "product- or technology-level CVE candidates; they are review leads, not "
-        "proof of exploitability.",
+        "One row per issue type, grouped across endpoints and sorted by severity. "
+        "'Where' shows the number of affected endpoints with examples. "
+        "'Vulnerability' rows are software flaws that still need the stated "
+        "confirmation; 'Observed' rows were seen directly. Technical details are in "
+        "the appendices.",
         styles["small"],
     ))
-
-    # Exposed services table.
-    if facts["exposed_findings"]:
-        story.append(Paragraph("Exposed services requiring network restriction", styles["h3"]))
-        grouped = defaultdict(list)
-        for finding in facts["exposed_findings"]:
-            grouped[str(finding.get("Finding") or "Exposed service")].append(
-                (str(finding.get("Severity") or ""), f"{finding.get('IP')}:{finding.get('Port')}")
+    issue_rows = []
+    for issue in facts["issues"]:
+        kind_color = TYPE_COLORS.get(issue["kind"], "#475569")
+        kind_cell = _Markup(
+            f'<font color="{kind_color}"><b>{_esc(issue["kind"])}</b></font>'
+        )
+        detail = str(issue.get("detail") or "").strip()
+        if issue["kind"] == "Vulnerability" and detail:
+            title_cell = _Markup(
+                f"{_esc(issue['title'])}<br/><i>{_esc(detail)}</i>"
             )
-        rows = []
-        for name, items in sorted(
-            grouped.items(),
-            key=lambda item: (
-                min(SEVERITY_RANK.get(_sev(sev), 9) for sev, _ in item[1]),
-                item[0],
-            ),
-        ):
-            severity = min((sev for sev, _ in items), key=lambda s: SEVERITY_RANK.get(_sev(s), 9))
-            endpoints = [ep for _, ep in items]
-            rows.append([
-                _esc(name),
-                _sev_markup(severity),
-                str(len(items)),
-                _short_endpoints(endpoints, 6),
-            ])
-        story.append(_table(
-            ["Finding", "Severity", "Endpoints", "Where"],
-            rows, [48 * mm, 18 * mm, 20 * mm, 96 * mm], styles,
-        ))
-        story.append(Spacer(1, 3))
+        else:
+            title_cell = _esc(issue["title"])
+        where = _Markup(
+            f"{issue['endpoint_count']} endpoint(s)"
+            + (
+                f"<br/><i>{_esc(_short_endpoints(issue['endpoints'], 3))}</i>"
+                if issue["endpoints"] else ""
+            )
+        )
+        issue_rows.append([
+            _sev_markup(issue["severity"]),
+            kind_cell,
+            title_cell,
+            where,
+            _esc(issue["action"] or "-"),
+        ])
+    story.append(_table(
+        ["Severity", "Type", "Issue", "Where", "What to do"],
+        issue_rows,
+        [15 * mm, 22 * mm, 42 * mm, 34 * mm, 69 * mm],
+        styles, cell_style="table_cell_small",
+    ))
 
-    # Host tables.
+    # Hosts.
     story.append(Paragraph("Hosts to review first", styles["h3"]))
     story.append(Paragraph(
-        "Top hosts by KEV/finding score, plus the broadest service host and the "
-        "host(s) serving Tomcat.", styles["small"],
+        "Top hosts by issue score, plus the broadest service host and the host(s) "
+        "serving Tomcat.", styles["small"],
     ))
     ranked_hosts = sorted(
         facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
@@ -1438,63 +1539,39 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     host_rows = []
     for host in review_hosts:
         sev_counts = host["finding_counts"]
-        tech = ", ".join(sorted(host["technologies"])[:3]) or "-"
-        if len(host["technologies"]) > 3:
-            tech += " ..."
-        top_issues = []
-        if host["cves"]:
-            top_issues.append(f"{len(host['cves'])} CVE(s): " + ", ".join(
-                sorted(host["cves"], key=lambda c: (
-                    SEVERITY_RANK.get(host["cves"][c], 9), c
-                ))[:3]
-            ))
-        if host["findings"]:
-            top_issue = min(
-                host["findings"],
-                key=lambda f: SEVERITY_RANK.get(_sev(f.get("Severity")), 9),
+        critical_or_high = (
+            sev_counts.get("High", 0) + sev_counts.get("Critical", 0)
+            + sum(
+                1 for severity in host["cves"].values()
+                if severity in ("Critical", "High")
             )
-            top_issues.append(str(top_issue.get("Finding") or ""))
+        )
+        candidates = []
+        for cve, severity in host["cves"].items():
+            label = CVE_PLAIN.get(cve) or cve
+            candidates.append((SEVERITY_RANK.get(severity, 9), f"{label} ({cve})"))
+        for finding in host["findings"]:
+            severity = _sev(finding.get("Severity"))
+            label = FINDING_PLAIN.get(
+                str(finding.get("Finding") or ""), str(finding.get("Finding") or "")
+            )
+            candidates.append((SEVERITY_RANK.get(severity, 9), label))
+        top_problem = min(candidates, key=lambda item: (item[0], item[1]))[1] if candidates else "-"
         host_rows.append([
             _esc(host["ip"]),
             str(len(host["ports"])),
-            _esc(tech),
-            f"{sev_counts.get('High', 0)}H / {sev_counts.get('Medium', 0)}M",
-            _esc("; ".join(top_issues)),
+            f"{critical_or_high} Critical/High",
+            _esc(top_problem),
         ])
     story.append(_table(
-        ["Host", "Ports", "Observed technologies", "Findings", "Why it matters"],
-        host_rows, [24 * mm, 12 * mm, 52 * mm, 17 * mm, 77 * mm], styles,
+        ["Host", "Open ports", "Issues", "Top problem"],
+        host_rows, [26 * mm, 18 * mm, 24 * mm, 114 * mm], styles,
     ))
     story.append(Spacer(1, 3))
 
-    broad_hosts = sorted(
-        facts["hosts"].values(),
-        key=lambda h: (-len(h["ports"]), _ip_key(h["ip"])),
-    )[:5]
-    if broad_hosts and len(broad_hosts[0]["ports"]) > 2:
-        story.append(Paragraph("Broadest service exposure", styles["h3"]))
-        broad_rows = []
-        for host in broad_hosts:
-            ports = ", ".join(
-                f"{row.get('Port')}/{row.get('Service') or '?'}"
-                for row in host["rows"][:14]
-            )
-            if len(host["rows"]) > 14:
-                ports += f" (+{len(host['rows']) - 14} more)"
-            broad_rows.append([
-                _esc(host["ip"]),
-                str(len(host["ports"])),
-                _esc(ports),
-            ])
-        story.append(_table(
-            ["Host", "Ports", "Observed services"],
-            broad_rows, [24 * mm, 12 * mm, 146 * mm], styles,
-        ))
-        story.append(Spacer(1, 3))
-
     # Priority attack paths.
     paths = _build_attack_paths(data, facts)
-    story.append(Paragraph("Where attacks could happen and how", styles["h2"]))
+    story.append(Paragraph("How an attacker could chain these issues", styles["h2"]))
     story.append(Paragraph(
         "The paths below translate the observed exposure into concrete attack "
         "scenarios. They are risk hypotheses derived from banners, findings and "
@@ -1507,15 +1584,16 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             Spacer(1, 4),
         ]))
 
-    # Vulnerability table.
-    story.append(Paragraph("KEV candidates after applicability gating", styles["h2"]))
+    # Technical backing for the vulnerability issues above.
+    story.append(Paragraph("Vulnerability candidates in detail (KEV/NVD)", styles["h2"]))
     story.append(Paragraph(
-        "One row per unique candidate CVE. Candidates that fail version/component "
-        "gating are excluded here and listed in Appendix B with the reason. "
-        "<b>Applicable</b>: detected version is inside the published affected range. "
-        "<b>Needs validation</b>: version is plausible but a patch level or "
-        "configuration prerequisite must be confirmed. No exploitation was "
-        "attempted, so even Applicable rows still need the stated verification.",
+        "Technical backing for the 'Vulnerability' rows above. One row per unique "
+        "candidate CVE; candidates that fail version/component gating are in "
+        "Appendix B with the reason. <b>Applicable</b>: detected version is inside "
+        "the published affected range. <b>Needs validation</b>: version is plausible "
+        "but a patch level or configuration prerequisite must be confirmed. No "
+        "exploitation was attempted, so even Applicable rows still need the stated "
+        "verification.",
         styles["small"],
     ))
     vuln_table_rows = []
@@ -1564,37 +1642,19 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         styles, cell_style="table_cell_small",
     ))
 
-    # Findings by category.
-    story.append(Paragraph("Findings by category", styles["h2"]))
-    category_rows = []
-    for category, count in sorted(
-        facts["findings_by_cat"].items(), key=lambda item: (-item[1], item[0])
-    ):
-        sev_counts = facts["cat_sev"][category]
-        examples = []
-        for finding in data["findings"]:
-            if str(finding.get("Category") or "Unclassified") == category:
-                text = str(finding.get("Finding") or "")
-                if text and text not in examples:
-                    examples.append(text)
-            if len(examples) >= 2:
-                break
-        category_rows.append([
-            _esc(category), str(count),
-            str(sev_counts.get("High", 0)), str(sev_counts.get("Medium", 0)),
-            str(sev_counts.get("Low", 0)), str(sev_counts.get("Info", 0)),
-            _esc("; ".join(examples)),
-        ])
-    story.append(_table(
-        ["Category", "Total", "High", "Medium", "Low", "Info", "Example findings"],
-        category_rows,
-        [32 * mm, 10 * mm, 10 * mm, 14 * mm, 10 * mm, 10 * mm, 96 * mm],
-        styles,
-    ))
-
     # Recommendations.
     story.append(Paragraph("Recommended remediation plan", styles["h2"]))
     immediate = []
+    top_issue_titles = [
+        f"{issue['title']} ({issue['endpoint_count']} endpoint(s))"
+        for issue in facts["issues"]
+        if issue["severity"] in ("Critical", "High")
+    ][:5]
+    if top_issue_titles:
+        immediate.append(
+            f"Fix the {facts['high_issue_count']} Critical/High issue type(s) first: "
+            + "; ".join(top_issue_titles) + "."
+        )
     if high_cves:
         top_ids = [str(row.get("CVE") or "") for row in high_cves[:6]]
         stack_text = _join_words(matched_stacks) if matched_stacks else "affected software"
@@ -1727,12 +1787,12 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     ))
     story.append(Spacer(1, 6))
     story.append(_callout(
-        "<b>How to use this report:</b> the executive summary and attack paths "
-        "are written for management; the vulnerability table and Appendix A are "
-        "the technical backing. Only KEV candidates that passed version/component "
-        "gating appear in the vulnerability table, and each still needs the stated "
-        "verification. Ruled-out matches are listed in Appendix B so the decision "
-        "is auditable. Findings come from single, non-invasive checks; absence of a "
+        "<b>How to use this report:</b> the executive summary and the issue list are "
+        "written for management; the vulnerability detail section and Appendix A are "
+        "the technical backing. 'Observed' issues were seen directly, while "
+        "'Vulnerability' rows are software candidates that still need the stated "
+        "verification. Ruled-out matches are listed in Appendix B so the decision is "
+        "auditable. Findings come from single, non-invasive checks; absence of a "
         "finding does not prove absence of a weakness.",
         styles, width=content_width,
     ))

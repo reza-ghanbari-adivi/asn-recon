@@ -257,6 +257,11 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(
             [row["CVE"] for row in facts["excluded_cve_rows"]], ["CVE-2017-7269"]
         )
+        self.assertEqual(facts["issues_total"], 4)
+        self.assertEqual(facts["high_issue_count"], 4)
+        self.assertEqual(facts["observed_by_sev"]["High"], 2)
+        self.assertEqual(facts["software_by_sev"]["Critical"], 1)
+        self.assertEqual(facts["software_by_sev"]["High"], 1)
         self.assertIn("Tomcat", report._matched_stack_names(facts))
 
     def test_build_report_writes_pdf(self):

@@ -122,6 +122,15 @@ On Windows you can instead use Task Scheduler to run:
 
     wsl.exe -d kali-linux -- bash -lc "cd ~/asn-recon-github && REPORT_EXPORT_DIR=/mnt/c/PHD/asn-recon-AS62367 ./monthly_report.sh"
 
+## Findings vs vulnerability candidates
+
+The PDF merges both into one issue list so you do not need to know the difference:
+
+- **Observed issue (finding)** - something the scan saw directly on the system, such as an open Telnet port, a missing security header or an expired certificate. It is a fact about configuration/exposure, already visible without matching any software.
+- **Vulnerability candidate (KEV/CVE)** - a known exploited software flaw matched to the version we detected. CISA KEV lists these without version ranges, so the tool gates each match against the detected version and required components. A candidate is `Applicable` (detected version is inside the published affected range) or `Needs validation` (patch level or configuration cannot be seen from outside). Provably-inapplicable matches are excluded and listed in Appendix B with the reason.
+
+Both kinds appear as one row per problem type in "All issues, highest priority first", sorted by severity, with the affected endpoints and the action. The gating rules live in `src/cve_rules.py`.
+
 ## Reports
 
 | File under `reports/` | Contents |
