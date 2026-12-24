@@ -2,7 +2,7 @@
 
 ASN Recon inventories services on the announced IPv4 ranges of **one ASN** and maps hostnames observed during that inventory. Enter the ASN, review its prefixes, and confirm once for the current run. **No scope files are required.**
 
-After the initial scan and hostname enumeration finish, the CLI saves its primary reports. If any mapped public IP has a confirmed different routing ASN, it then offers to save those findings for review. **The final prompt saves a report; it never scans the other IP or ASN.**
+After the initial scan, hostname enumeration, DNS enrichment, non-intrusive exposure checks and in-scope vulnerability CSV matching finish, the CLI saves its primary reports. If any mapped public IP has a confirmed different routing ASN, it then offers to save those findings for review. **The final prompt saves a report; it never scans the other IP or ASN.**
 
 ## Try the offline example first
 
@@ -45,10 +45,37 @@ The CLI also supports a private project-root `.env`. `CHAOS_API_KEY` is optional
 
 Enter the ASN number, with or without `AS`. Alternatively, supply it with `--asn` to skip the ASN question. Both forms still display the initial scope and ask for confirmation.
 
+Useful options:
+
+| Option | Effect |
+| --- | --- |
+| `--asn AS62367` | Skip the ASN entry prompt. |
+| `--rate N` | Naabu packets per second (1-10000). Overrides `NAABU_RATE`; without either, 1000 is used. |
+| `--yes` | Answer the scope confirmation and the final save-review prompt with `y`. Use only for authorized, non-interactive runs. |
+| `--ptr-all` | Also reverse-resolve every address in the confirmed scope (more DNS queries). |
+| `--skip-checks` | Skip the TLS/HTTP exposure checks but keep the inventory and DNS reports. |
+| `--vuln-csv PATH` | Match services against a local vulnerability CSV instead of the cached CISA KEV feed. |
+| `--refresh-vuln-csv` | Re-download the CISA KEV CSV before matching. |
+| `--skip-vuln-match` | Skip the vulnerability CSV matching report. |
+
 1. **Review the initial scope.** The CLI lists the announced IPv4 prefixes and address count. Answer `y` only if authorized to inventory **every listed prefix**. Enter or `n` cancels before port scanning. If your permission covers only a subset, do not use this whole-ASN mode. The default initial size limit is 9,999 addresses.
+
 2. **Wait for inventory and enumeration.** Naabu checks its top 1,000 ports profile; Nmap identifies services on discovered endpoints. The CLI extracts candidate domains from observed names, enumerates names through passive sources, and resolves DNS records. It does not port-scan those DNS answers.
-3. **Read the primary reports.** The service inventory and hostname/IP map are written before the final review. An outside-range flag alone is not evidence of another ASN.
-4. **Decide at the end.** For mapped public IPs outside the initial ranges, the CLI queries routing origin using Team Cymru DNS. This discloses candidate IPs to the resolver/service. Same-ASN, unknown, ambiguous, and failed results do not trigger a prompt. If confirmed different-origin mappings remain, the CLI shows them together and asks **once** whether to save a separate review CSV. Enter or `n` skips; `y` saves. Neither answer starts another scan.
+
+3. **DNS enrichment of discovered IPs.** For every in-scope IP with an open port, the CLI records PTR names, forward-confirms each PTR name (A/AAAA), and adds routing origin ASN, prefix, country and AS name through Team Cymru DNS. With `--ptr-all`, it also reverse-resolves every address in the approved prefixes and reports any PTR names found. This is written to `dns_enrichment_<tag>.csv`.
+
+4. **Non-intrusive exposure checks.** For in-scope endpoints only, the CLI performs safe checks that never authenticate, brute-force, or send exploit payloads:
+   - flags open ports/services that deserve review (Telnet, FTP, SMB, RDP, databases, Redis, MongoDB, Elasticsearch, Docker/Kubernetes APIs, etc.);
+   - reads TLS certificate metadata (expiry, self-signed, PTR-hostname mismatch) and tests whether legacy TLS 1.0/1.1 still negotiates;
+   - makes one HTTP `GET /` to check security headers, server version banners, directory listing, and default/phpinfo pages.
+
+   Findings are review leads, not proof of a vulnerability. Authentication is not tested. Results go to `findings_<tag>.csv`. Disable with `--skip-checks`.
+
+5. **Match services to a vulnerability CSV (in-scope IPs only).** Each in-scope service `Product`/`Version` is matched against the CISA Known Exploited Vulnerabilities (KEV) CSV by vendor and product name. The feed is downloaded once to `state/cisa_kev.csv` and reused; pass `--vuln-csv PATH` to use another CSV or `--refresh-vuln-csv` to re-download. Services outside the confirmed ASN prefixes are never matched, and rows are written only for in-scope endpoints. KEV has no version ranges, so those matches are product-level candidates to verify against the vendor advisory. If the CSV has an `affected_versions` column, version constraints are applied and failures are excluded. Results go to `vuln_matches_<tag>.csv`. Disable with `--skip-vuln-match`.
+
+6. **Read the primary reports.** The service inventory and hostname/IP map are written before the final review. An outside-range flag alone is not evidence of another ASN.
+
+7. **Decide at the end.** For mapped public IPs outside the initial ranges, the CLI queries routing origin using Team Cymru DNS. This discloses candidate IPs to the resolver/service. Same-ASN, unknown, ambiguous, and failed results do not trigger a prompt. If confirmed different-origin mappings remain, the CLI shows them together and asks **once** whether to save a separate review CSV. Enter or `n` skips; `y` saves. Neither answer starts another scan.
 
 ## Reports
 
@@ -56,6 +83,9 @@ Enter the ASN number, with or without `AS`. Alternatively, supply it with `--asn
 | --- | --- |
 | `scan_report_<tag>.csv` | Services and observed names from the initial ASN inventory |
 | `subdomain_ip_map_<tag>.csv` | Hostname/IP pairs, DNS record types, sources, and initial-range membership |
+| `dns_enrichment_<tag>.csv` | Per-IP PTR, forward-confirmed PTR, routing origin ASN/prefix/country/name |
+| `findings_<tag>.csv` | Non-intrusive exposure findings with severity, evidence and recommendation |
+| `vuln_matches_<tag>.csv` | In-scope services matched to vulnerability CSV rows (CISA KEV by default) |
 | `external_origin_review_<tag>.csv` | Hostname, IP, and different origin ASN; written only if you answer `y` at the end |
 
 The tag includes the ASN and a UTC timestamp. The initial inventory is IPv4-only; DNS mappings can include IPv6. Routing origin is not proof of ownership. Results are observations, not a complete list of every service or subdomain.
@@ -65,7 +95,10 @@ The tag includes the ASN and a UTC timestamp. The initial inventory is IPv4-only
 - **No IPv4 prefixes:** Check the ASN, API key, connectivity, and whether the ASN announces IPv4 space.
 - **Size limit reached:** The inventory stops before scanning. Check the displayed scope against your authorization rather than assuming a larger run is appropriate.
 - **No final question:** Expected if no confirmed different-origin mappings were found. The primary reports are still available after a completed inventory.
-- **Rate setting:** The scan function reads `NAABU_RATE` directly. Do not rely on `--rate` to override it.
+- **Non-interactive runs:** Use `--yes` with `--asn`. Child tools (`asnmap`, `naabu`, `nmap`, `subfinder`) are run with stdin closed, so piped input is not consumed by them.
+- **Vulnerability CSV format:** any CSV with CVE and product columns works (aliases include `cveID`/`cve`, `product`/`component`, `vendorProject`/`vendor`). Optional columns: `affected_versions`, `severity`, `cvss`, `description`, `dateAdded`, `requiredAction`, `reference`. Version specs accept `<=9.0.90`, `>=9.0,<9.1`, `9.0.0-9.0.90`, `9.0.x`, and `9.0` (prefix); separate alternatives with `;`.
+- **Vulnerability CSV download fails:** pass `--vuln-csv PATH` to use a local CSV (the tool falls back to the cached `state/cisa_kev.csv` when available).
+- **Rate setting:** Use `--rate` or `NAABU_RATE`; `--rate` wins when both are set.
 - **Privacy:** Keep `.env`, `reports/`, and intermediate files under `state/` private. Use synthetic fixtures for demos.
 
 Run the offline tests from the project root:

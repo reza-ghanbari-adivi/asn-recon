@@ -4,6 +4,9 @@ __pycache__/
 .venv/
 venv/
 
+# Local run logs and helper scripts
+logs/
+
 # Secrets
 .env
 .env.*

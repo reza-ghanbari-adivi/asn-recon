@@ -1,0 +1,681 @@
+"""Non-intrusive exposure checks for in-scope ASN inventory rows.
+
+These checks only read what a service publicly presents:
+
+* open-port / service classification from the inventory
+* TLS certificate metadata and a legacy-protocol handshake test
+* one HTTP GET / for response headers, banners and default pages
+
+They never authenticate, brute-force, submit forms, or send exploit payloads.
+A finding is a review lead, not proof that a service is vulnerable.
+"""
+
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+import warnings
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+
+
+SEVERITY_ORDER = {"High": 0, "Medium": 1, "Low": 2, "Info": 3}
+
+FINDING_COLUMNS = [
+    "IP", "Port", "Protocol", "Service", "Severity",
+    "Category", "Finding", "Evidence", "Recommendation",
+]
+
+# Ports mapped to the service token used for the exposure review.
+PORT_TO_RISKY = {
+    21: "ftp", 23: "telnet", 111: "rpcbind", 139: "smb", 445: "smb",
+    389: "ldap", 636: "ldaps", 873: "rsync", 1433: "mssql",
+    1521: "oracle", 2049: "nfs", 2375: "docker", 2376: "docker",
+    2379: "etcd", 2380: "etcd", 3306: "mysql", 3389: "rdp",
+    5432: "postgresql", 5900: "vnc", 5985: "winrm", 5986: "winrm",
+    6379: "redis", 6443: "kubernetes", 8009: "ajp", 9200: "elasticsearch",
+    9300: "elasticsearch", 10250: "kubelet", 11211: "memcached",
+    27017: "mongodb",
+}
+
+# Nmap service names mapped to the same tokens.
+SERVICE_ALIASES = {
+    "ftp": "ftp", "telnet": "telnet", "rpcbind": "rpcbind", "nfs": "nfs",
+    "microsoft-ds": "smb", "netbios-ssn": "smb", "smb": "smb",
+    "ldap": "ldap", "ldaps": "ldaps", "rsync": "rsync", "ms-sql-s": "mssql",
+    "oracle-tns": "oracle", "docker": "docker", "etcd": "etcd",
+    "mysql": "mysql", "ms-wbt-server": "rdp", "rdp": "rdp",
+    "postgresql": "postgresql", "vnc": "vnc", "wsman": "winrm",
+    "winrm": "winrm", "redis": "redis", "kubernetes": "kubernetes",
+    "kubelet": "kubelet", "ajp13": "ajp", "elasticsearch": "elasticsearch",
+    "memcached": "memcached", "mongodb": "mongodb",
+}
+
+# token -> (severity, finding, why it matters, recommendation)
+RISK_INFO = {
+    "ftp": (
+        "Medium", "FTP service exposed",
+        "FTP sends credentials and data in clear text.",
+        "Use SFTP/FTPS or restrict FTP to trusted management networks; disable if unused.",
+    ),
+    "telnet": (
+        "High", "Telnet service exposed",
+        "Telnet provides unencrypted remote administration.",
+        "Disable Telnet and use SSH from trusted networks.",
+    ),
+    "smb": (
+        "Medium", "SMB service exposed",
+        "SMB file sharing is reachable from the scanned address space.",
+        "Restrict SMB to trusted networks, require signing, and disable if unused.",
+    ),
+    "rdp": (
+        "Medium", "RDP service exposed",
+        "Remote Desktop is reachable from the scanned address space.",
+        "Restrict RDP to VPN/bastion hosts and enforce MFA and account lockout.",
+    ),
+    "vnc": (
+        "Medium", "VNC service exposed",
+        "VNC remote desktop is reachable from the scanned address space.",
+        "Restrict VNC to trusted networks and require strong authentication.",
+    ),
+    "winrm": (
+        "Medium", "WinRM service exposed",
+        "Windows Remote Management is reachable from the scanned address space.",
+        "Restrict WinRM to trusted management networks.",
+    ),
+    "docker": (
+        "High", "Docker Engine API exposed",
+        "The Docker API is reachable; unauthenticated access can allow container and host control.",
+        "Disable remote Docker API access or protect it with mutual TLS and network controls.",
+    ),
+    "kubelet": (
+        "High", "Kubelet API exposed",
+        "The Kubelet API is reachable; anonymous access can expose pod and node information.",
+        "Restrict Kubelet API access to the control plane and disable anonymous authentication.",
+    ),
+    "kubernetes": (
+        "Medium", "Kubernetes API exposed",
+        "The Kubernetes API server is reachable from the scanned address space.",
+        "Restrict API server access to trusted networks and require strong authentication.",
+    ),
+    "etcd": (
+        "High", "etcd service exposed",
+        "etcd is reachable; unauthenticated clients could read or modify cluster data.",
+        "Restrict etcd to control-plane networks and enable client TLS.",
+    ),
+    "redis": (
+        "High", "Redis service exposed",
+        "Redis is reachable; unauthenticated instances can expose or modify data.",
+        "Require authentication, bind to internal interfaces, and restrict network access.",
+    ),
+    "mongodb": (
+        "High", "MongoDB service exposed",
+        "MongoDB is reachable; unauthenticated databases expose data.",
+        "Enable authentication, bind to internal interfaces, and restrict access.",
+    ),
+    "elasticsearch": (
+        "High", "Elasticsearch service exposed",
+        "Elasticsearch is reachable; open instances can expose or allow modification of data.",
+        "Enable security features and restrict access to trusted networks.",
+    ),
+    "memcached": (
+        "High", "Memcached service exposed",
+        "Memcached is reachable; it has no authentication by design and can leak cached data.",
+        "Bind to loopback/internal interfaces and filter access.",
+    ),
+    "mysql": (
+        "Medium", "MySQL service exposed",
+        "MySQL is reachable from the scanned address range.",
+        "Restrict MySQL to application hosts and require strong credentials and TLS.",
+    ),
+    "postgresql": (
+        "Medium", "PostgreSQL service exposed",
+        "PostgreSQL is reachable from the scanned address range.",
+        "Restrict PostgreSQL to application hosts and require strong authentication.",
+    ),
+    "mssql": (
+        "Medium", "MSSQL service exposed",
+        "Microsoft SQL Server is reachable from the scanned address range.",
+        "Restrict SQL Server to trusted hosts and enforce strong authentication.",
+    ),
+    "oracle": (
+        "Medium", "Oracle TNS listener exposed",
+        "The Oracle database listener is reachable from the scanned address range.",
+        "Restrict the listener, enforce strong authentication, and keep it patched.",
+    ),
+    "ldap": (
+        "Medium", "LDAP service exposed",
+        "LDAP directory service is reachable; simple binds may traverse the network unprotected.",
+        "Restrict LDAP, require TLS/LDAPS, and enforce strong authentication.",
+    ),
+    "ldaps": (
+        "Medium", "LDAPS service exposed",
+        "LDAPS directory service is reachable from the scanned address range.",
+        "Restrict LDAPS to trusted networks.",
+    ),
+    "rsync": (
+        "Medium", "rsync service exposed",
+        "The rsync daemon is reachable from the scanned address range.",
+        "Restrict rsync to trusted hosts or require authentication over SSH.",
+    ),
+    "nfs": (
+        "Medium", "NFS service exposed",
+        "NFS exports may be reachable from the scanned address range.",
+        "Restrict NFS exports by host and use strong authentication/Kerberos.",
+    ),
+    "rpcbind": (
+        "Medium", "rpcbind service exposed",
+        "rpcbind is reachable and advertises RPC services.",
+        "Restrict rpcbind to trusted networks or disable unused RPC services.",
+    ),
+    "ajp": (
+        "Medium", "AJP connector exposed",
+        "The AJP connector is reachable; AJP should not be exposed directly.",
+        "Bind AJP to localhost or restrict access to the web server.",
+    ),
+}
+
+TLS_PORTS = {443, 465, 636, 853, 990, 993, 995, 8443, 9443}
+HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8088, 8443, 8888}
+
+SECURITY_HEADERS = [
+    ("content-security-policy", "Content-Security-Policy"),
+    ("x-content-type-options", "X-Content-Type-Options"),
+    ("x-frame-options", "X-Frame-Options"),
+    ("referrer-policy", "Referrer-Policy"),
+]
+
+# needle in body/title -> (severity, category, finding, recommendation)
+PAGE_CHECKS = [
+    (
+        "phpinfo()", "High", "Information disclosure", "phpinfo() page exposed",
+        "Remove phpinfo() from reachable code; it can expose configuration, paths and secrets.",
+    ),
+    (
+        "tomcat manager", "High", "Information disclosure", "Tomcat manager interface exposed",
+        "Restrict the Tomcat manager to trusted networks and require strong authentication.",
+    ),
+    (
+        "apache tomcat", "Medium", "Default page", "Apache Tomcat default page exposed",
+        "Remove default/example applications and conceal version banners.",
+    ),
+    (
+        "welcome to nginx!", "Low", "Default page", "Default nginx page exposed",
+        "Replace the default page with the intended site or return 404.",
+    ),
+    (
+        "iis windows server", "Low", "Default page", "Default IIS page exposed",
+        "Replace the IIS default page and remove unused default bindings.",
+    ),
+    (
+        "test page for the apache http server", "Low", "Default page", "Apache default test page exposed",
+        "Replace the Apache test page and remove unused default vhosts.",
+    ),
+    (
+        "it works!", "Low", "Default page", "Apache default page exposed",
+        "Replace the default page with the intended site or return 404.",
+    ),
+]
+
+HTML_HINTS = ("<html", "<!doctype html", "<head", "<body")
+
+
+def hostname_matches(pattern, hostname):
+    """Return True if a certificate DNS name matches a hostname."""
+    pattern = str(pattern or "").strip().lower().rstrip(".")
+    hostname = str(hostname or "").strip().lower().rstrip(".")
+
+    if not pattern or not hostname:
+        return False
+
+    if pattern.startswith("*."):
+        suffix = pattern[1:]
+        return hostname.endswith(suffix) and hostname.count(".") == pattern.count(".")
+
+    return pattern == hostname
+
+
+def item(severity, category, finding, evidence, recommendation):
+    return {
+        "Severity": severity,
+        "Category": category,
+        "Finding": finding,
+        "Evidence": evidence,
+        "Recommendation": recommendation,
+    }
+
+
+def risky_service_findings(row):
+    """Flag open ports or detected services that deserve exposure review."""
+    port = int(row.get("Port") or 0)
+    service = str(row.get("Service") or "").strip()
+    tokens = []
+
+    token = PORT_TO_RISKY.get(port)
+    if token:
+        tokens.append(token)
+
+    alias = SERVICE_ALIASES.get(service.lower())
+    if alias and alias not in tokens:
+        tokens.append(alias)
+
+    results = []
+
+    for token in tokens:
+        severity, finding, reason, recommendation = RISK_INFO[token]
+        results.append(item(
+            severity,
+            "Exposed service",
+            finding,
+            f"Open TCP port {port} observed as '{service or 'unknown'}': {reason} Authentication was not tested.",
+            recommendation,
+        ))
+
+    return results
+
+
+def analyze_certificate(cert, ptr_names=None, now=None):
+    """Return findings for one parsed certificate dict."""
+    now = now or datetime.now(timezone.utc)
+    results = []
+    not_after = cert.get("not_after")
+
+    if not_after is not None:
+        if not_after.tzinfo is None:
+            not_after = not_after.replace(tzinfo=timezone.utc)
+
+        days = (not_after - now).days
+
+        if not_after <= now:
+            results.append(item(
+                "High", "TLS certificate", "Expired TLS certificate",
+                f"Certificate expired on {not_after:%Y-%m-%d} ({abs(days)} day(s) ago).",
+                "Renew or replace the certificate.",
+            ))
+        elif days <= 30:
+            results.append(item(
+                "Medium", "TLS certificate", "TLS certificate expires soon",
+                f"Certificate expires on {not_after:%Y-%m-%d} ({days} day(s) remaining).",
+                "Renew the certificate before expiration.",
+            ))
+
+    if cert.get("self_signed"):
+        results.append(item(
+            "Medium", "TLS certificate", "Self-signed TLS certificate",
+            f"Subject and issuer are both '{cert.get('subject', '')}'.",
+            "Use a certificate issued by a trusted certificate authority.",
+        ))
+
+    names = [str(name) for name in cert.get("names", []) if name]
+    hosts = [str(host) for host in (ptr_names or []) if host]
+
+    if names and hosts and not any(
+        hostname_matches(name, host) for name in names for host in hosts
+    ):
+        results.append(item(
+            "Medium", "TLS certificate", "Certificate does not match PTR hostname",
+            f"Certificate names: {', '.join(names)}; PTR: {', '.join(hosts)}.",
+            "Install a certificate whose names include the service hostname.",
+        ))
+
+    return results
+
+
+def looks_html(headers, body):
+    content_type = str(headers.get("content-type", "")).lower()
+    if "html" in content_type:
+        return True
+    snippet = (body or "")[:2000].lower()
+    return any(hint in snippet for hint in HTML_HINTS)
+
+
+def analyze_http(status, headers, body, tls):
+    """Return findings for a single harmless GET / response."""
+    headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    body = body or ""
+    low = body[:65536].lower()
+    results = []
+
+    if looks_html(headers, body):
+        missing = [
+            pretty for key, pretty in SECURITY_HEADERS
+            if not headers.get(key)
+        ]
+        if tls and not headers.get("strict-transport-security"):
+            missing.append("Strict-Transport-Security")
+        if missing:
+            results.append(item(
+                "Low", "HTTP hardening", "Missing HTTP security headers",
+                "Missing: " + ", ".join(missing) + ".",
+                "Add the listed security headers to responses.",
+            ))
+
+    banners = []
+    for key in ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"):
+        value = headers.get(key, "").strip()
+        if value:
+            banners.append(f"{key}: {value}")
+
+    if banners:
+        evidence = "; ".join(banners)
+        has_version = bool(re.search(r"\d", evidence))
+        results.append(item(
+            "Low" if has_version else "Info",
+            "Information disclosure", "Server banner discloses software",
+            evidence + ".",
+            "Suppress or genericize version banners where practical.",
+        ))
+
+    if re.search(r"<title>\s*(index of|directory listing for)", low) or "index of /" in low[:2000]:
+        results.append(item(
+            "Medium", "Information exposure", "Directory listing enabled",
+            "The HTTP response contains a directory index listing.",
+            "Disable automatic directory indexes and remove sensitive files.",
+        ))
+
+    for needle, severity, category, finding, recommendation in PAGE_CHECKS:
+        if needle in low:
+            results.append(item(
+                severity, category, finding,
+                f"Response body matched '{needle}' (HTTP {status}).",
+                recommendation,
+            ))
+
+    return results
+
+
+def is_tls_endpoint(port, service, cert_names=""):
+    service = str(service or "").lower()
+    if str(cert_names or "").strip():
+        return True
+    if any(token in service for token in ("https", "ssl", "tls")):
+        return True
+    return port in TLS_PORTS
+
+
+def is_http_endpoint(port, service):
+    service = str(service or "").lower()
+    if "http" in service:
+        return True
+    return port in HTTP_PORTS
+
+
+def fetch_certificate(ip, port, sni=None, timeout=6):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=sni or None) as wrapped:
+                der = wrapped.getpeercert(binary_form=True)
+                negotiated = wrapped.version()
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+
+    if not der:
+        return None
+
+    try:
+        certificate = x509.load_der_x509_certificate(der)
+        not_after = getattr(certificate, "not_valid_after_utc", None)
+        if not_after is None:
+            not_after = certificate.not_valid_after.replace(tzinfo=timezone.utc)
+        names = set()
+        for attribute in certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
+            value = str(attribute.value).strip().lower().rstrip(".")
+            if value:
+                names.add(value)
+        try:
+            extension = certificate.extensions.get_extension_for_class(
+                x509.SubjectAlternativeName
+            ).value
+            for value in extension.get_values_for_type(x509.DNSName):
+                value = str(value).strip().lower().rstrip(".")
+                if value:
+                    names.add(value)
+        except x509.ExtensionNotFound:
+            pass
+    except ValueError:
+        return None
+
+    return {
+        "subject": certificate.subject.rfc4514_string(),
+        "issuer": certificate.issuer.rfc4514_string(),
+        "not_after": not_after,
+        "names": sorted(names),
+        "self_signed": certificate.issuer == certificate.subject,
+        "tls_version": negotiated,
+    }
+
+
+def legacy_tls_versions(ip, port, sni=None, timeout=4):
+    """Best-effort check for TLS 1.0/1.1 support; returns enabled labels."""
+    enabled = []
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+
+        for label, version in (
+            ("TLSv1.0", getattr(ssl.TLSVersion, "TLSv1", None)),
+            ("TLSv1.1", getattr(ssl.TLSVersion, "TLSv1_1", None)),
+        ):
+            if version is None:
+                continue
+
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+
+            try:
+                context.minimum_version = version
+                context.maximum_version = version
+                context.set_ciphers("ALL:@SECLEVEL=0")
+            except (ssl.SSLError, ValueError):
+                continue
+
+            try:
+                with socket.create_connection((ip, port), timeout=timeout) as raw:
+                    with context.wrap_socket(raw, server_hostname=sni or None):
+                        enabled.append(label)
+            except (OSError, ssl.SSLError, ValueError):
+                pass
+
+    return enabled
+
+
+class _SNIHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects to IP but sends the given SNI name."""
+
+    def __init__(self, host, port, *, sni=None, context=None, timeout=8):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._sni = sni
+
+    def connect(self):
+        raw = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(
+            raw, server_hostname=self._sni or self.host
+        )
+
+
+def fetch_http(ip, port, tls, host_name=None, timeout=8):
+    """Make one GET / request and return status/headers/body, or None."""
+    default_port = 443 if tls else 80
+    host_header = host_name or ip
+    if port != default_port:
+        host_header = f"{host_header}:{port}"
+
+    headers = {
+        "Host": host_header,
+        "User-Agent": "asn-recon/1.0 (authorized exposure checks)",
+        "Accept": "*/*",
+        "Connection": "close",
+    }
+    connection = None
+
+    try:
+        if tls:
+            connection = _SNIHTTPSConnection(
+                ip, port, sni=host_name,
+                context=ssl._create_unverified_context(),
+                timeout=timeout,
+            )
+        else:
+            connection = http.client.HTTPConnection(ip, port, timeout=timeout)
+
+        connection.request("GET", "/", headers=headers)
+        response = connection.getresponse()
+        body = response.read(65536).decode("utf-8", errors="replace")
+        response_headers = {}
+        for key, value in response.getheaders():
+            key = key.lower()
+            if key in response_headers:
+                response_headers[key] += "; " + value
+            else:
+                response_headers[key] = value
+        return {
+            "status": response.status,
+            "headers": response_headers,
+            "body": body,
+        }
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+
+def _wrap(ip, port, protocol, service, entry):
+    return {
+        "IP": ip,
+        "Port": port,
+        "Protocol": protocol or "tcp",
+        "Service": service or "",
+        **entry,
+    }
+
+
+def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, http):
+    results = []
+    sni = (confirmed or ptr_names or [None])[0]
+
+    if tls:
+        certificate = fetch_certificate(ip, port, sni)
+        if certificate:
+            for entry in analyze_certificate(certificate, ptr_names):
+                results.append(_wrap(ip, port, protocol, service, entry))
+
+            legacy = legacy_tls_versions(ip, port, sni)
+            if legacy:
+                results.append(_wrap(ip, port, protocol, service, item(
+                    "Medium", "TLS configuration", "Legacy TLS protocol enabled",
+                    "Server negotiated: " + ", ".join(legacy) + ".",
+                    "Disable TLS 1.0/1.1 and require TLS 1.2 or newer.",
+                )))
+
+    if http:
+        response = fetch_http(ip, port, tls, sni)
+        if response:
+            for entry in analyze_http(
+                response["status"], response["headers"], response["body"], tls
+            ):
+                results.append(_wrap(ip, port, protocol, service, entry))
+
+    return results
+
+
+def _inside(ip, networks):
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(address.version == network.version and address in network for network in networks)
+
+
+def collect_findings(rows, networks, dns_info=None, workers=16):
+    """Run exposure checks on in-scope inventory rows only."""
+    results = []
+    endpoints = {}
+    dns_info = dns_info or {}
+
+    for row in rows:
+        ip = row.get("IP", "")
+        if not _inside(ip, networks):
+            continue
+
+        port = int(row.get("Port") or 0)
+        service = str(row.get("Service") or "")
+        protocol = row.get("Protocol", "tcp")
+
+        for entry in risky_service_findings(row):
+            results.append(_wrap(ip, port, protocol, service, entry))
+
+        dns = dns_info.get(ip, {})
+        ptr_names = list(dns.get("ptr_names") or [])
+        for value in str(row.get("PTR_names_for_IP") or "").split(";"):
+            value = value.strip()
+            if value and value not in ptr_names:
+                ptr_names.append(value)
+        confirmed = list(dns.get("confirmed") or [])
+
+        cert_names = row.get("TLS_certificate_names_on_this_port") or ""
+        tls = is_tls_endpoint(port, service, cert_names)
+        http = is_http_endpoint(port, service)
+
+        key = (ip, port)
+        if key not in endpoints:
+            endpoints[key] = {
+                "ip": ip, "port": port, "protocol": protocol, "service": service,
+                "ptr": set(ptr_names), "confirmed": set(confirmed),
+                "tls": tls, "http": http,
+            }
+        else:
+            current = endpoints[key]
+            current["ptr"].update(ptr_names)
+            current["confirmed"].update(confirmed)
+            current["tls"] = current["tls"] or tls
+            current["http"] = current["http"] or http
+
+    probes = [
+        endpoint for endpoint in endpoints.values()
+        if endpoint["tls"] or endpoint["http"]
+    ]
+
+    if probes:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _endpoint_findings,
+                    endpoint["ip"], endpoint["port"], endpoint["protocol"],
+                    endpoint["service"], sorted(endpoint["ptr"]),
+                    sorted(endpoint["confirmed"]), endpoint["tls"], endpoint["http"],
+                )
+                for endpoint in probes
+            ]
+            for future in as_completed(futures):
+                try:
+                    results.extend(future.result())
+                except Exception:
+                    continue
+
+    unique = {}
+    for entry in results:
+        key = (entry["IP"], entry["Port"], entry["Category"], entry["Finding"])
+        unique.setdefault(key, entry)
+
+    return sorted(
+        unique.values(),
+        key=lambda entry: (
+            SEVERITY_ORDER.get(entry["Severity"], 9),
+            int(ipaddress.ip_address(entry["IP"])),
+            entry["Port"],
+            entry["Finding"],
+        ),
+    )

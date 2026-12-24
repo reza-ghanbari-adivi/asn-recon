@@ -28,7 +28,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +38,16 @@ import dns.resolver
 import dns.reversename
 import tldextract
 from dotenv import load_dotenv
+
+try:
+    from src import findings as exposure
+except ImportError:  # executed directly as src/asn_recon.py
+    import findings as exposure
+
+try:
+    from src import vuln_match
+except ImportError:  # executed directly as src/asn_recon.py
+    import vuln_match
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +74,12 @@ EXTERNAL_COLUMNS = [
     "Version", "Extra", "Scope",
 ]
 
+DNS_COLUMNS = [
+    "IP", "Source", "Observed_ports", "PTR_names",
+    "Forward_confirmed_PTR", "PTR_forward_IPs",
+    "Origin_ASN", "Origin_Prefix", "Origin_Country", "Origin_AS_name",
+]
+
 
 def fail(message):
     raise RuntimeError(message)
@@ -79,6 +95,7 @@ def run_command(args, *, timeout=600, output=False, env=None):
             timeout=timeout,
             check=False,
             env=env or os.environ.copy(),
+            stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError:
         fail(f"Required executable not found: {args[0]}")
@@ -270,7 +287,7 @@ def choose_ports():
     fail("Invalid port selection.")
 
 
-def naabu_scan(networks, port_options, tag, targets=None):
+def naabu_scan(networks, port_options, tag, targets=None, rate=None):
     """Scan either approved ASN CIDRs or a supplied approved IP list."""
     print("\n[+] Running Naabu...")
 
@@ -287,14 +304,15 @@ def naabu_scan(networks, port_options, tag, targets=None):
     output_file = STATE / f"naabu_{tag}.txt"
 
     try:
-        rate = os.getenv("NAABU_RATE", "1000")
+        if rate is None:
+            rate = os.getenv("NAABU_RATE", "1000")
 
         run_command(
             [
                 "naabu",
                 "-list", target_file,
                 *port_options,
-                "-rate", rate,
+                "-rate", str(rate),
                 "-silent",
                 "-o", output_file,
             ],
@@ -680,6 +698,193 @@ def map_names(names, asn_networks):
     return mapped
 
 
+def parse_origin_txt(text):
+    """Parse a Team Cymru origin TXT answer; only single-origin answers count."""
+    parts = [part.strip() for part in str(text).split("|")]
+
+    if len(parts) < 4:
+        return None
+
+    numbers = parts[0].split()
+
+    if len(numbers) != 1 or not numbers[0].isdecimal():
+        return None
+
+    number = int(numbers[0])
+
+    if number <= 0:
+        return None
+
+    return {
+        "asn": f"AS{number}",
+        "prefix": parts[1],
+        "country": parts[2],
+        "registry": parts[3],
+    }
+
+
+def parse_as_name_txt(text):
+    parts = [part.strip() for part in str(text).split("|")]
+
+    if len(parts) < 5:
+        return ""
+
+    return parts[-1]
+
+
+def _txt_answers(query):
+    try:
+        answers = dns.resolver.resolve(query, "TXT", lifetime=4)
+    except (dns.exception.DNSException, ValueError):
+        return []
+
+    values = []
+
+    for answer in answers:
+        try:
+            values.append(b"".join(answer.strings).decode("ascii"))
+        except (UnicodeError, AttributeError):
+            continue
+
+    return values
+
+
+def team_cymru_origin(ip):
+    """Return origin ASN/prefix/country for a global IP, or None."""
+    addr = ipaddress.ip_address(ip)
+
+    if not addr.is_global:
+        return None
+
+    suffix = "in-addr.arpa" if addr.version == 4 else "ip6.arpa"
+    zone = "origin.asn.cymru.com." if addr.version == 4 else "origin6.asn.cymru.com."
+    query = addr.reverse_pointer[:-len(suffix)] + zone
+
+    for text in _txt_answers(query):
+        origin = parse_origin_txt(text)
+        if origin:
+            return origin
+
+    return None
+
+
+def team_cymru_as_name(asn):
+    """Return the AS name from Team Cymru, or an empty string."""
+    try:
+        number = int(str(asn).upper().replace("AS", ""))
+    except ValueError:
+        return ""
+
+    for text in _txt_answers(f"AS{number}.asn.cymru.com"):
+        name = parse_as_name_txt(text)
+        if name:
+            return name
+
+    return ""
+
+
+def forward_ips(name):
+    found = set()
+
+    for record_type in ("A", "AAAA"):
+        for value in dns_query(name, record_type):
+            try:
+                found.add(str(ipaddress.ip_address(value)))
+            except ValueError:
+                continue
+
+    return sorted(found)
+
+
+def _scope_addresses(networks):
+    addresses = []
+
+    for network in networks:
+        if network.version != 4:
+            continue
+        addresses.extend(str(address) for address in network.hosts())
+
+    return addresses
+
+
+def build_dns_enrichment(rows, networks, sweep_all=False, workers=16):
+    """Map discovered IPs to PTR, forward-confirmed names and routing origin."""
+    entries = {}
+
+    for row in rows:
+        ip = row["IP"]
+
+        if not inside(ip, networks):
+            continue
+
+        entry = entries.setdefault(
+            ip, {"ports": set(), "ptr": set(), "sources": set()}
+        )
+        entry["ports"].add(str(row["Port"]))
+        entry["sources"].add("open_port")
+
+        for name in str(row.get("PTR_names_for_IP") or "").split(";"):
+            name = clean_name(name)
+
+            if name:
+                entry["ptr"].add(name)
+
+    if sweep_all:
+        addresses = _scope_addresses(networks)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            found = dict(zip(addresses, pool.map(ptr_for_ip, addresses)))
+
+        for ip, names in found.items():
+            if not names:
+                continue
+            entry = entries.setdefault(
+                ip, {"ports": set(), "ptr": set(), "sources": set()}
+            )
+            entry["sources"].add("reverse_dns_sweep")
+            entry["ptr"].update(names)
+
+    all_names = sorted({
+        name for entry in entries.values() for name in entry["ptr"]
+    })
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        forward = dict(zip(all_names, pool.map(forward_ips, all_names)))
+
+    asn_names = {}
+    records = []
+    dns_info = {}
+
+    for ip in sorted(entries, key=ipaddress.ip_address):
+        entry = entries[ip]
+        names = sorted(entry["ptr"])
+        confirmed = [name for name in names if ip in forward.get(name, [])]
+        forwarded_ips = sorted({
+            value for name in names for value in forward.get(name, [])
+        })
+        origin = team_cymru_origin(ip) or {}
+        asn = origin.get("asn", "")
+
+        if asn and asn not in asn_names:
+            asn_names[asn] = team_cymru_as_name(asn)
+
+        records.append({
+            "IP": ip,
+            "Source": "; ".join(sorted(entry["sources"])),
+            "Observed_ports": "; ".join(sorted(entry["ports"], key=int)),
+            "PTR_names": "; ".join(names),
+            "Forward_confirmed_PTR": "; ".join(confirmed),
+            "PTR_forward_IPs": "; ".join(forwarded_ips),
+            "Origin_ASN": asn,
+            "Origin_Prefix": origin.get("prefix", ""),
+            "Origin_Country": origin.get("country", ""),
+            "Origin_AS_name": asn_names.get(asn, ""),
+        })
+        dns_info[ip] = {"ptr_names": names, "confirmed": confirmed}
+
+    return records, dns_info
+
+
 def other_asn_rows(mapped, target_asn, discovered_networks):
     result = []
     origins = {}
@@ -689,23 +894,8 @@ def other_asn_rows(mapped, target_asn, discovered_networks):
         if not addr.is_global or inside(ip, discovered_networks):
             continue
         if ip not in origins:
-            origins[ip] = None
-            suffix = "in-addr.arpa" if addr.version == 4 else "ip6.arpa"
-            zone = "origin.asn.cymru.com." if addr.version == 4 else "origin6.asn.cymru.com."
-            query = addr.reverse_pointer[:-len(suffix)] + zone
-            try:
-                answers = dns.resolver.resolve(query, "TXT", lifetime=4)
-                numbers = {
-                    number
-                    for answer in answers
-                    for number in b"".join(answer.strings).decode("ascii").split("|")[0].split()
-                }
-                if len(numbers) == 1:
-                    number = next(iter(numbers))
-                    if number.isdecimal() and int(number) > 0:
-                        origins[ip] = f"AS{int(number)}"
-            except (dns.exception.DNSException, UnicodeError):
-                pass
+            origin = team_cymru_origin(ip)
+            origins[ip] = origin["asn"] if origin else None
         origin = origins[ip]
         if origin is not None and int(origin[2:]) != int(target_asn[2:]):
             result.append({"Hostname": row["Hostname"], "IP": ip, "Origin_ASN": origin})
@@ -806,7 +996,7 @@ def write_csv(path, columns, rows):
     print(f"[+] Saved: {path}")
 
 
-def review_other_origins(mappings, asn, networks, tag):
+def review_other_origins(mappings, asn, networks, tag, auto_save=False):
     findings = other_asn_rows(mappings, asn, networks)
     if not findings:
         print("[+] No confirmed different-origin mappings. No review needed.")
@@ -816,7 +1006,7 @@ def review_other_origins(mappings, asn, networks, tag):
     for row in findings:
         print(f"  {row['Hostname']} -> {row['IP']} ({row['Origin_ASN']})")
     try:
-        answer = input("Save these findings to a separate review CSV? [y/N]: ")
+        answer = "y" if auto_save else input("Save these findings to a separate review CSV? [y/N]: ")
     except EOFError:
         answer = ""
     if answer.strip().lower() != "y":
@@ -840,13 +1030,43 @@ def main():
     parser.add_argument(
         "--rate",
         type=int,
-        default=int(os.getenv("NAABU_RATE", "1000")),
-        help="Naabu packet rate (default: 1000)",
+        default=None,
+        help="Naabu packets per second (default: NAABU_RATE or 1000)",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm the displayed scope and save origin-review findings without prompting; use only when authorized",
+    )
+    parser.add_argument(
+        "--ptr-all",
+        action="store_true",
+        help="Also reverse-resolve every address in the confirmed scope (more DNS queries)",
+    )
+    parser.add_argument(
+        "--skip-checks",
+        action="store_true",
+        help="Skip the TLS/HTTP exposure checks",
+    )
+    parser.add_argument(
+        "--vuln-csv",
+        help="Local vulnerability CSV to match against (default: cached CISA KEV CSV)",
+    )
+    parser.add_argument(
+        "--refresh-vuln-csv",
+        action="store_true",
+        help="Re-download the CISA KEV CSV before matching",
+    )
+    parser.add_argument(
+        "--skip-vuln-match",
+        action="store_true",
+        help="Skip matching services against the vulnerability CSV",
     )
 
     args = parser.parse_args()
+    rate = args.rate if args.rate is not None else int(os.getenv("NAABU_RATE", "1000"))
 
-    if not 1 <= args.rate <= 10000:
+    if not 1 <= rate <= 10000:
         fail("Naabu rate must be between 1 and 10000.")
 
     for directory in (STATE, REPORTS):
@@ -874,10 +1094,14 @@ def main():
     for network in networks:
         print(f"  {network}")
     print(f"Addresses across listed prefixes: {sum(n.num_addresses for n in networks)}")
-    try:
-        answer = input("Authorized to inventory ALL listed prefixes? [y/N]: ")
-    except EOFError:
-        answer = ""
+    if args.yes:
+        answer = "y"
+        print("Authorized to inventory ALL listed prefixes? [y/N]: y (--yes)")
+    else:
+        try:
+            answer = input("Authorized to inventory ALL listed prefixes? [y/N]: ")
+        except EOFError:
+            answer = ""
     if answer.strip().lower() != "y":
         print("Cancelled. No port scan started.")
         return
@@ -888,6 +1112,7 @@ def main():
         networks,
         port_options,
         tag,
+        rate=rate,
     )
 
     rows = nmap_scan(
@@ -897,6 +1122,51 @@ def main():
     )
 
     enrich_ptr(rows)
+
+    print("\n[+] Building DNS enrichment for discovered IPs...")
+    dns_records, dns_info = build_dns_enrichment(
+        rows, networks, sweep_all=args.ptr_all
+    )
+    print(f"[+] DNS enrichment rows: {len(dns_records)}")
+
+    findings_rows = []
+
+    if args.skip_checks:
+        print("[+] Exposure checks skipped (--skip-checks).")
+    else:
+        print("\n[+] Running TLS/HTTP exposure checks on in-scope endpoints...")
+        findings_rows = exposure.collect_findings(rows, networks, dns_info)
+        counts = Counter(row["Severity"] for row in findings_rows)
+        summary = ", ".join(
+            f"{severity}={counts.get(severity, 0)}"
+            for severity in ("High", "Medium", "Low", "Info")
+        )
+        print(f"[+] {len(findings_rows)} finding(s): {summary}")
+
+    vuln_matches = []
+
+    if args.skip_vuln_match:
+        print("[+] Vulnerability CSV matching skipped (--skip-vuln-match).")
+    else:
+        try:
+            csv_path = vuln_match.resolve_vulnerability_csv(
+                args.vuln_csv,
+                state_dir=STATE,
+                refresh=args.refresh_vuln_csv,
+            )
+            records = vuln_match.load_vulnerability_records(csv_path)
+            vuln_matches = vuln_match.match_vulnerabilities(
+                rows, networks, records, source=csv_path.name
+            )
+            unique_cves = len({entry["CVE"] for entry in vuln_matches})
+            affected = len({(entry["IP"], entry["Port"]) for entry in vuln_matches})
+            print(
+                "[+] Vulnerability CSV matches for in-scope services: "
+                f"{len(vuln_matches)} row(s), {unique_cves} CVE(s), "
+                f"{affected} service(s) ({csv_path.name})"
+            )
+        except (RuntimeError, OSError, csv.Error, ValueError) as exc:
+            print(f"[!] Vulnerability CSV matching skipped: {exc}")
 
     candidates = candidate_apexes(rows)
 
@@ -939,9 +1209,26 @@ def main():
         mappings,
     )
 
+    write_csv(
+        REPORTS / f"dns_enrichment_{tag}.csv",
+        DNS_COLUMNS,
+        dns_records,
+    )
+
+    write_csv(
+        REPORTS / f"findings_{tag}.csv",
+        exposure.FINDING_COLUMNS,
+        findings_rows,
+    )
+
+    write_csv(
+        REPORTS / f"vuln_matches_{tag}.csv",
+        vuln_match.MATCH_COLUMNS,
+        vuln_matches,
+    )
 
     print("\n[+] Initial inventory and hostname enumeration finished. Primary reports saved.")
-    review_other_origins(mappings, asn, networks, tag)
+    review_other_origins(mappings, asn, networks, tag, auto_save=args.yes)
     print("[+] Done. No external IP or second ASN was scanned.")
 
 
