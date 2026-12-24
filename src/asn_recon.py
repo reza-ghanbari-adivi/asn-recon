@@ -1535,7 +1535,12 @@ def main():
     parser.add_argument(
         "--skip-service-probes",
         action="store_true",
-        help="Skip the read-only anonymous-access probes for Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet and Kubernetes",
+        help="Skip the read-only protocol probes for Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet, Kubernetes, VNC, SSH and SMB",
+    )
+    parser.add_argument(
+        "--skip-web-probes",
+        action="store_true",
+        help="Skip the extra HTTP surface probes (sensitive paths, admin consoles and OPTIONS method check)",
     )
     parser.add_argument(
         "--vuln-csv",
@@ -1632,6 +1637,7 @@ def main():
         findings_rows = exposure.collect_findings(
             rows, networks, dns_info,
             service_probes=not args.skip_service_probes,
+            web_probes=not args.skip_web_probes,
         )
         counts = Counter(row["Severity"] for row in findings_rows)
         summary = ", ".join(
@@ -1720,6 +1726,14 @@ def main():
             observed[name].update(sources)
 
     mappings = map_names(observed, networks) if observed else []
+
+    in_scope_mapped = sum(1 for row in mappings if inside(row["IP"], networks))
+    outside_mapped = len(mappings) - in_scope_mapped
+    print(
+        f"[+] Hostname map: {in_scope_mapped} in-scope record(s), "
+        f"{outside_mapped} external record(s) recorded for review only. "
+        "Port scans, exposure checks, and vulnerability matching run only on in-scope IPs."
+    )
 
     # Save the ASN reports separately.
     write_csv(

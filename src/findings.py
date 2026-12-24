@@ -6,8 +6,12 @@ These checks only read what a service publicly presents:
 * TLS certificate metadata and a legacy-protocol handshake test
 * one HTTP GET / for response headers, banners, default pages and anonymous
   access to Elasticsearch/CouchDB/Docker/etcd/Kubelet/Kubernetes APIs
-* one read-only protocol request to Redis (INFO server) and Memcached
-  (version) to confirm unauthenticated access
+* one HTTP GET each for sensitive files and admin consoles (/.git/HEAD,
+  /.env, Actuator, Tomcat manager, phpMyAdmin, Solr, Jenkins, Grafana,
+  Swagger), plus OPTIONS / to list advertised HTTP methods
+* one read-only protocol request to Redis (INFO server), Memcached
+  (version), VNC (RFB security-type negotiation only), SSH (KEXINIT
+  algorithm listing) and SMB (SMB2 negotiate for signing requirements)
 
 They never authenticate, brute-force, submit forms, or send exploit payloads.
 A finding is a review lead, not proof that a service is vulnerable.
@@ -61,7 +65,7 @@ SERVICE_ALIASES = {
     "memcached": "memcached", "mongodb": "mongodb", "zookeeper": "zookeeper",
     "couchdb": "couchdb", "consul": "consul", "vault": "vault",
     "cassandra": "cassandra", "kafka": "kafka", "rabbitmq": "rabbitmq",
-    "amqp": "rabbitmq",
+    "amqp": "rabbitmq", "ssh": "ssh",
 }
 
 # token -> (severity, finding, why it matters, recommendation)
@@ -231,7 +235,7 @@ HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8088, 8443, 8888}
 # write operations). Result: "Anonymous access" findings when it answers.
 SPECIAL_PROBE_TOKENS = (
     "redis", "memcached", "docker", "elasticsearch", "couchdb",
-    "kubelet", "etcd", "kubernetes",
+    "kubelet", "etcd", "kubernetes", "vnc", "ssh", "smb",
 )
 
 SECURITY_HEADERS = [
@@ -274,6 +278,62 @@ PAGE_CHECKS = [
 ]
 
 HTML_HINTS = ("<html", "<!doctype html", "<head", "<body")
+
+# Additional single-GET checks for commonly exposed files and admin consoles.
+# Only a positive technology-specific signature becomes a finding; ordinary
+# 404/403 responses or generic login pages are ignored. Credentials are never
+# submitted; a reachable login prompt is reported as attack surface only.
+PATH_PROBES = (
+    "/.git/HEAD",
+    "/.env",
+    "/server-status",
+    "/actuator/env",
+    "/manager/html",
+    "/host-manager/html",
+    "/phpmyadmin/",
+    "/solr/",
+    "/jenkins/",
+    "/grafana/",
+    "/v2/api-docs",
+    "/swagger-ui/index.html",
+)
+
+SENSITIVE_ENV_KEY = re.compile(
+    r"(PASS|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE|APP_KEY|DB_|DATABASE|AWS_|CREDENTIAL)",
+    re.IGNORECASE,
+)
+
+RISKY_HTTP_METHODS = ("PUT", "DELETE", "TRACE", "PROPFIND", "MKCOL", "COPY", "MOVE")
+
+# VNC/RFB security type identifiers (RFB protocol specification).
+VNC_SECURITY_TYPES = {
+    1: "None",
+    2: "VNC Authentication",
+    16: "Tight",
+    18: "TLS",
+    19: "VeNCrypt",
+    20: "SASL",
+    21: "MD5",
+    22: "xvp",
+    30: "Apple Remote Desktop",
+}
+
+SSH_LEGACY_KEX = {
+    "diffie-hellman-group1-sha1",
+    "diffie-hellman-group-exchange-sha1",
+    "diffie-hellman-group14-sha1",
+}
+SSH_LEGACY_HOST_KEYS = {"ssh-dss", "ssh-rsa"}
+SSH_LEGACY_CIPHERS = {
+    "3des-cbc", "aes128-cbc", "aes192-cbc", "aes256-cbc",
+    "blowfish-cbc", "cast128-cbc", "arcfour", "rc4",
+}
+SSH_LEGACY_MACS = {"hmac-md5", "hmac-md5-96", "hmac-sha1-96", "hmac-sha1"}
+
+SMB_DIALECTS = {
+    0x0202: "2.0.2", 0x0210: "2.1", 0x0300: "3.0",
+    0x0302: "3.0.2", 0x0311: "3.1.1",
+}
 
 
 def hostname_matches(pattern, hostname):
@@ -327,6 +387,8 @@ def risky_service_findings(row):
     results = []
 
     for token in tokens:
+        if token not in RISK_INFO:
+            continue
         severity, finding, reason, recommendation = RISK_INFO[token]
         results.append(item(
             severity,
@@ -447,6 +509,216 @@ def analyze_http(status, headers, body, tls):
             ))
 
     return results
+
+
+def _header(headers, name):
+    name = str(name).lower()
+    for key, value in (headers or {}).items():
+        if str(key).lower() == name:
+            return str(value)
+    return ""
+
+
+def analyze_http_methods(status, headers):
+    """Report risky HTTP methods advertised by OPTIONS / (read-only)."""
+    allow = _header(headers, "allow")
+    if not allow:
+        return None
+
+    methods = [part.strip().upper() for part in allow.split(",") if part.strip()]
+    risky = [method for method in methods if method in RISKY_HTTP_METHODS]
+    if not risky:
+        return None
+
+    return item(
+        "Medium", "HTTP configuration", "Risky HTTP methods advertised",
+        f"OPTIONS / returned HTTP {status} with Allow: {allow}.",
+        "Disable unnecessary methods such as PUT/DELETE/PROPFIND/TRACE; restrict write methods to authenticated applications.",
+    )
+
+
+def analyze_path_response(path, status, headers, body):
+    """Return one finding for a sensitive-path GET response, or None."""
+    body = body or ""
+    low = body[:16384].lower()
+    status = int(status or 0)
+    headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+
+    if path == "/.git/HEAD":
+        if status == 200 and re.match(
+            r"^(ref:\s+refs/|[0-9a-f]{40}\s*$)", body.strip()
+        ):
+            return item(
+                "High", "Web exposure", "Git repository metadata exposed",
+                "GET /.git/HEAD returned a Git HEAD reference.",
+                "Block /.git/ at the web server, remove repository metadata from web roots, and rotate secrets committed to history.",
+            )
+        return None
+
+    if path == "/.env":
+        if status != 200 or looks_html(headers, body):
+            return None
+        names = []
+        for line in body.splitlines():
+            match = re.match(
+                r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})\s*=(.*)$", line
+            )
+            if not match:
+                continue
+            name, value = match.group(1), match.group(2).strip()
+            if value and (
+                SENSITIVE_ENV_KEY.search(name)
+                or SENSITIVE_ENV_KEY.search(value[:80])
+            ):
+                names.append(name)
+        if names:
+            unique_names = sorted(set(names))
+            return item(
+                "High", "Web exposure", "Environment file (.env) exposed",
+                f"GET /.env returned 200 with {len(unique_names)} sensitive-looking variable(s): "
+                f"{', '.join(unique_names[:8])} (values redacted).",
+                "Remove .env from the web root, block dotfiles, and rotate every exposed credential.",
+            )
+        return None
+
+    if path == "/actuator/env":
+        if status == 200 and '"propertysources"' in low:
+            return item(
+                "High", "Web exposure", "Spring Boot Actuator env endpoint exposed",
+                "GET /actuator/env returned 200 JSON containing propertySources.",
+                "Restrict Actuator endpoints to an internal management port, require authentication, and rotate exposed secrets.",
+            )
+        return None
+
+    if path == "/server-status":
+        if status == 200 and "apache server status" in low:
+            return item(
+                "Medium", "Web exposure", "Apache server-status page exposed",
+                "GET /server-status returned the Apache status page.",
+                "Restrict /server-status to localhost or trusted admin networks.",
+            )
+        return None
+
+    if path in ("/manager/html", "/host-manager/html"):
+        realm = headers.get("www-authenticate", "").lower()
+        if path == "/manager/html":
+            hit = (
+                status == 200 and "tomcat web application manager" in low
+            ) or (
+                status == 401 and "tomcat" in realm and "manager" in realm
+                and "host" not in realm
+            )
+            label = "Tomcat manager interface reachable"
+        else:
+            hit = (
+                status == 200 and "tomcat web application manager" in low
+                and "host manager" in low
+            ) or (
+                status == 401 and "tomcat" in realm and "host" in realm
+            )
+            label = "Tomcat host-manager interface reachable"
+        if hit:
+            detail = (
+                "HTTP 401 (authentication required; no credentials were attempted)"
+                if status == 401 else "HTTP 200"
+            )
+            return item(
+                "Medium", "Admin interface", label,
+                f"GET {path} returned {detail}.",
+                "Restrict Tomcat management applications to trusted admin networks, remove default users, and require strong authentication.",
+            )
+        return None
+
+    if path == "/phpmyadmin/":
+        if status == 200 and "phpmyadmin" in low:
+            return item(
+                "Medium", "Admin interface", "phpMyAdmin interface reachable",
+                "GET /phpmyadmin/ returned a phpMyAdmin page (HTTP 200).",
+                "Restrict phpMyAdmin to trusted admin networks or disable it when unused.",
+            )
+        return None
+
+    if path == "/solr/":
+        if status == 200 and "solr admin" in low:
+            return item(
+                "Medium", "Admin interface", "Apache Solr admin interface reachable",
+                "GET /solr/ returned the Solr Admin page (HTTP 200).",
+                "Restrict Solr to trusted networks and require authentication.",
+            )
+        return None
+
+    if path == "/jenkins/":
+        if status in (200, 401, 403) and (
+            headers.get("x-jenkins") or "dashboard [jenkins]" in low
+        ):
+            return item(
+                "Medium", "Admin interface", "Jenkins interface reachable",
+                f"GET /jenkins/ returned HTTP {status} with a Jenkins-specific response.",
+                "Restrict Jenkins to trusted networks, require authentication, and keep it patched.",
+            )
+        return None
+
+    if path == "/grafana/":
+        if status == 200 and "grafana" in low and (
+            "login" in low or "grafana labs" in low
+        ):
+            return item(
+                "Medium", "Admin interface", "Grafana interface reachable",
+                "GET /grafana/ returned a Grafana page (HTTP 200).",
+                "Restrict Grafana to trusted networks and require strong authentication.",
+            )
+        return None
+
+    if path in ("/v2/api-docs", "/swagger-ui/index.html"):
+        if status == 200 and (
+            '"swagger"' in low or "swagger-ui" in low or "swagger ui" in low
+        ):
+            return item(
+                "Low", "Information disclosure", "API documentation exposed",
+                f"GET {path} returned HTTP 200 with Swagger/OpenAPI content.",
+                "Restrict API documentation to authenticated or internal users.",
+            )
+        return None
+
+    return None
+
+
+def analyze_vnc_security(info):
+    """Turn a VNC security-type negotiation result into findings."""
+    if not info:
+        return []
+
+    types = [int(value) for value in info.get("types") or []]
+    version = info.get("version", "?")
+
+    if not types:
+        reason = str(info.get("reason") or "").strip()
+        if reason:
+            return [item(
+                "Info", "Exposed service", "VNC refused security-type negotiation",
+                f"RFB {version} server returned no security types: {reason[:200]}.",
+                "Restrict VNC to trusted admin networks and confirm authentication requirements.",
+            )]
+        return []
+
+    labels = [
+        f"{value} ({VNC_SECURITY_TYPES.get(value, 'unknown')})"
+        for value in types
+    ]
+
+    if 1 in types:
+        return [item(
+            "High", "Anonymous access", "VNC allows unauthenticated access",
+            f"RFB {version} server offered security type 1 (None). Offered: "
+            + ", ".join(labels) + ".",
+            "Disable the None security type, require authentication, and restrict VNC to trusted admin networks.",
+        )]
+
+    return [item(
+        "Info", "Exposed service", "VNC requires authentication",
+        f"RFB {version} server requires one of: " + ", ".join(labels) + ".",
+        "Restrict VNC to trusted admin networks and enforce a strong, rate-limited password.",
+    )]
 
 
 def is_tls_endpoint(port, service, cert_names=""):
@@ -688,6 +960,386 @@ def _http_json_probe(ip, port, path, tls=False, timeout=5, limit=65536):
     return status, parsed, body
 
 
+def _http_request(ip, port, tls, method, path, sni=None, timeout=5, limit=16384):
+    """One HTTP request to an in-scope endpoint; returns status/headers/body."""
+    host_header = sni or ip
+    if port != (443 if tls else 80):
+        host_header = f"{host_header}:{port}"
+
+    headers = {
+        "Host": host_header,
+        "User-Agent": "asn-recon/1.0 (authorized exposure checks)",
+        "Accept": "*/*",
+        "Connection": "close",
+    }
+    connection = None
+
+    try:
+        if tls:
+            connection = _SNIHTTPSConnection(
+                ip, port, sni=sni,
+                context=ssl._create_unverified_context(),
+                timeout=timeout,
+            )
+        else:
+            connection = http.client.HTTPConnection(ip, port, timeout=timeout)
+        connection.request(method, path, headers=headers)
+        response = connection.getresponse()
+        body = response.read(limit).decode("utf-8", errors="replace")
+        response_headers = {}
+        for key, value in response.getheaders():
+            key = key.lower()
+            if key in response_headers:
+                response_headers[key] += "; " + value
+            else:
+                response_headers[key] = value
+        return {
+            "status": response.status,
+            "headers": response_headers,
+            "body": body,
+        }
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+
+def probe_web_surface(ip, port, tls, sni=None, timeout=5):
+    """Safe GET checks for sensitive paths/admin consoles plus OPTIONS /."""
+    results = []
+
+    for path in PATH_PROBES:
+        response = _http_request(
+            ip, port, tls, "GET", path, sni=sni, timeout=timeout
+        )
+        if not response:
+            continue
+        entry = analyze_path_response(
+            path, response["status"], response["headers"], response["body"]
+        )
+        if entry:
+            results.append(entry)
+
+    options = _http_request(
+        ip, port, tls, "OPTIONS", "/", sni=sni, timeout=timeout, limit=4096
+    )
+    if options:
+        entry = analyze_http_methods(options["status"], options["headers"])
+        if entry:
+            results.append(entry)
+
+    return results
+
+
+def _recv_exact(sock, size, timeout):
+    sock.settimeout(timeout)
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _vnc_security_info(ip, port, timeout=4):
+    """Read the security types offered by a VNC server (no auth attempt)."""
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except (OSError, ValueError):
+        return None
+
+    try:
+        sock.settimeout(timeout)
+        banner = b""
+        while b"\n" not in banner and len(banner) < 64:
+            chunk = sock.recv(64)
+            if not chunk:
+                break
+            banner += chunk
+
+        match = re.match(rb"RFB\s+(\d{3})\.(\d{3})\s*\n", banner)
+        if not match or int(match.group(1)) != 3:
+            return None
+
+        minor = int(match.group(2))
+        if minor >= 8:
+            sock.sendall(b"RFB 003.008\n")
+        elif minor == 7:
+            sock.sendall(b"RFB 003.007\n")
+        else:
+            sock.sendall(b"RFB 003.003\n")
+
+        types = []
+        reason = ""
+
+        if minor >= 7:
+            count_data = _recv_exact(sock, 1, timeout)
+            if len(count_data) != 1:
+                return {"version": f"3.{minor}", "types": [], "reason": ""}
+            count = count_data[0]
+            if count == 0:
+                length_data = _recv_exact(sock, 4, timeout)
+                if len(length_data) == 4:
+                    length = int.from_bytes(length_data, "big")
+                    reason = _recv_exact(
+                        sock, min(length, 512), timeout
+                    ).decode("utf-8", errors="replace")
+            else:
+                types = list(_recv_exact(sock, count, timeout))
+        else:
+            data = _recv_exact(sock, 4, timeout)
+            if len(data) == 4:
+                value = int.from_bytes(data, "big")
+                if value:
+                    types = [value]
+                else:
+                    length_data = _recv_exact(sock, 4, timeout)
+                    if len(length_data) == 4:
+                        length = int.from_bytes(length_data, "big")
+                        reason = _recv_exact(
+                            sock, min(length, 512), timeout
+                        ).decode("utf-8", errors="replace")
+
+        return {"version": f"3.{minor}", "types": types, "reason": reason}
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def analyze_ssh_algorithms(info):
+    """Report legacy SSH KEX/host-key/cipher/MAC algorithms offered."""
+    if not info:
+        return []
+
+    legacy = {}
+    for key, label, weak in (
+        ("kex", "KEX", SSH_LEGACY_KEX),
+        ("host_keys", "host keys", SSH_LEGACY_HOST_KEYS),
+        ("ciphers", "ciphers", SSH_LEGACY_CIPHERS),
+        ("macs", "MACs", SSH_LEGACY_MACS),
+    ):
+        found = sorted(set(info.get(key) or []) & weak)
+        if found:
+            legacy[label] = found
+
+    if not legacy:
+        return []
+
+    parts = [
+        f"{label}: {', '.join(legacy[label])}"
+        for label in ("KEX", "host keys", "ciphers", "MACs")
+        if label in legacy
+    ]
+    banner = str(info.get("banner") or "").strip()
+    prefix = f"SSH banner '{banner}': " if banner else ""
+    return [item(
+        "Medium", "SSH configuration", "SSH offers legacy algorithms",
+        prefix + "; ".join(parts) + ".",
+        "Disable legacy SHA-1/MD5, CBC and DH group1 algorithms; use modern KEX, AEAD ciphers and SHA-2 MACs.",
+    )]
+
+
+def analyze_smb_signing(info):
+    """Report SMB signing not required or disabled (relay/tampering risk)."""
+    if not info:
+        return []
+
+    dialect = info.get("dialect", "?")
+    enabled = bool(info.get("signing_enabled"))
+    required = bool(info.get("signing_required"))
+
+    if required:
+        return []
+
+    evidence = (
+        f"SMB {dialect} negotiate response: signing enabled={enabled}, "
+        f"required={required}."
+    )
+
+    if not enabled:
+        return [item(
+            "High", "SMB configuration", "SMB signing disabled",
+            evidence,
+            "Require SMB signing on the server and clients to prevent relay and tampering attacks.",
+        )]
+
+    return [item(
+        "Medium", "SMB configuration", "SMB signing not required",
+        evidence,
+        "Configure SMB signing as required on the server and clients to prevent relay and tampering attacks.",
+    )]
+
+
+def _probe_ssh(ip, port, timeout):
+    return analyze_ssh_algorithms(_ssh_kex_info(ip, port, timeout=timeout))
+
+
+def _probe_smb(ip, port, timeout):
+    if port != 445:
+        return []
+    return analyze_smb_signing(_smb2_negotiate_info(ip, port, timeout=timeout))
+
+
+def _probe_vnc(ip, port, timeout):
+    return analyze_vnc_security(
+        _vnc_security_info(ip, port, timeout=timeout)
+    )
+
+
+def _ssh_kex_info(ip, port, timeout=4):
+    """Read the SSH server banner and KEXINIT algorithm name-lists."""
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except (OSError, ValueError):
+        return None
+
+    try:
+        sock.settimeout(timeout)
+        banner = b""
+        while b"\n" not in banner and len(banner) < 256:
+            chunk = sock.recv(256 - len(banner))
+            if not chunk:
+                break
+            banner += chunk
+
+        if not banner.startswith(b"SSH-"):
+            return None
+
+        sock.sendall(b"SSH-2.0-asn-recon_1.0\r\n")
+        length_data = _recv_exact(sock, 4, timeout)
+        if len(length_data) != 4:
+            return None
+
+        packet_length = int.from_bytes(length_data, "big")
+        if packet_length < 6 or packet_length > 35000:
+            return None
+
+        packet = _recv_exact(sock, packet_length, timeout)
+        if len(packet) != packet_length:
+            return None
+
+        padding = packet[0]
+        payload = packet[1:packet_length - padding]
+        if not payload or payload[0] != 20:
+            return None
+
+        position = 17  # message code + 16-byte cookie
+        names = []
+        for _ in range(10):
+            if position + 4 > len(payload):
+                return None
+            size = int.from_bytes(payload[position:position + 4], "big")
+            position += 4
+            if position + size > len(payload):
+                return None
+            value = payload[position:position + size].decode(
+                "ascii", errors="replace"
+            )
+            position += size
+            names.append([entry for entry in value.split(",") if entry])
+
+        return {
+            "banner": banner.decode("utf-8", errors="replace").strip()[:120],
+            "kex": names[0],
+            "host_keys": names[1],
+            "ciphers": sorted(set(names[2]) | set(names[3])),
+            "macs": sorted(set(names[4]) | set(names[5])),
+        }
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _smb2_negotiate_packet():
+    dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311]
+    header = (
+        b"\xfeSMB"
+        + (64).to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+        + (0).to_bytes(4, "little")
+        + (0).to_bytes(2, "little")
+        + (1).to_bytes(2, "little")
+        + (0).to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+        + (0).to_bytes(8, "little")
+        + (0).to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+        + (0).to_bytes(8, "little")
+        + b"\x00" * 16
+    )
+    body = (
+        (36).to_bytes(2, "little")
+        + len(dialects).to_bytes(2, "little")
+        + (1).to_bytes(2, "little")  # SecurityMode: signing enabled
+        + (0).to_bytes(2, "little")
+        + (0).to_bytes(4, "little")
+        + b"\x00" * 16
+        + (0).to_bytes(8, "little")
+        + b"".join(dialect.to_bytes(2, "little") for dialect in dialects)
+    )
+    message = header + body
+    return len(message).to_bytes(4, "big") + message
+
+
+def _smb2_negotiate_info(ip, port, timeout=4):
+    """Read the SMB2 NEGOTIATE response signing requirements."""
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except (OSError, ValueError):
+        return None
+
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(_smb2_negotiate_packet())
+        length_data = _recv_exact(sock, 4, timeout)
+        if len(length_data) != 4:
+            return None
+
+        length = int.from_bytes(length_data, "big")
+        if length < 68 or length > 65536:
+            return None
+
+        data = _recv_exact(sock, length, timeout)
+        if len(data) < 68 or data[:4] != b"\xfeSMB":
+            return None
+
+        if int.from_bytes(data[8:12], "little") != 0:
+            return None
+
+        if int.from_bytes(data[12:14], "little") != 0:
+            return None
+
+        security_mode = int.from_bytes(data[66:68], "little")
+        dialect_value = int.from_bytes(data[68:70], "little")
+        return {
+            "dialect": SMB_DIALECTS.get(dialect_value, hex(dialect_value)),
+            "signing_enabled": bool(security_mode & 0x0001),
+            "signing_required": bool(security_mode & 0x0002),
+        }
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def _probe_redis(ip, port, timeout):
     text = _tcp_probe(ip, port, b"INFO server\r\n", timeout=timeout)
     if "redis_version:" not in text.lower():
@@ -827,6 +1479,9 @@ SPECIAL_PROBES = {
     "kubelet": _probe_kubelet,
     "etcd": _probe_etcd,
     "kubernetes": _probe_kubernetes,
+    "vnc": _probe_vnc,
+    "ssh": _probe_ssh,
+    "smb": _probe_smb,
 }
 
 
@@ -858,7 +1513,7 @@ def _wrap(ip, port, protocol, service, entry):
     }
 
 
-def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, http, tokens=()):
+def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, http, tokens=(), web_probes=True):
     results = []
     sni = (confirmed or ptr_names or [None])[0]
 
@@ -887,6 +1542,10 @@ def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, h
             ):
                 results.append(_wrap(ip, port, protocol, service, entry))
 
+            if web_probes:
+                for entry in probe_web_surface(ip, port, tls, sni):
+                    results.append(_wrap(ip, port, protocol, service, entry))
+
     return results
 
 
@@ -898,7 +1557,7 @@ def _inside(ip, networks):
     return any(address.version == network.version and address in network for network in networks)
 
 
-def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=True):
+def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=True, web_probes=True):
     """Run exposure checks on in-scope inventory rows only."""
     results = []
     endpoints = {}
@@ -961,7 +1620,7 @@ def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=T
                     endpoint["ip"], endpoint["port"], endpoint["protocol"],
                     endpoint["service"], sorted(endpoint["ptr"]),
                     sorted(endpoint["confirmed"]), endpoint["tls"], endpoint["http"],
-                    sorted(endpoint["tokens"]),
+                    sorted(endpoint["tokens"]), web_probes,
                 )
                 for endpoint in probes
             ]

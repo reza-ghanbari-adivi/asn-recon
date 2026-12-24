@@ -94,6 +94,118 @@ class HttpAnalysisTests(unittest.TestCase):
         self.assertEqual(result[0]["Severity"], "Info")
 
 
+class WebSurfaceTests(unittest.TestCase):
+    def test_git_head_exposed_is_high(self):
+        entry = findings.analyze_path_response(
+            "/.git/HEAD", 200, {}, "ref: refs/heads/main\n"
+        )
+        self.assertEqual(entry["Finding"], "Git repository metadata exposed")
+        self.assertEqual(entry["Severity"], "High")
+
+    def test_git_head_html_ignored(self):
+        self.assertIsNone(findings.analyze_path_response(
+            "/.git/HEAD", 200, {"Content-Type": "text/html"}, "<html>login</html>"
+        ))
+
+    def test_env_file_exposed_redacts_values(self):
+        body = "DB_PASSWORD=supersecret\nAPP_ENV=prod\nDEBUG=true\n"
+        entry = findings.analyze_path_response("/.env", 200, {}, body)
+        self.assertEqual(entry["Finding"], "Environment file (.env) exposed")
+        self.assertEqual(entry["Severity"], "High")
+        self.assertIn("DB_PASSWORD", entry["Evidence"])
+        self.assertNotIn("supersecret", entry["Evidence"])
+
+    def test_plain_text_env_without_sensitive_keys_ignored(self):
+        self.assertIsNone(findings.analyze_path_response(
+            "/.env", 200, {}, "APP_ENV=prod\nDEBUG=true\n"
+        ))
+
+    def test_actuator_env_exposed(self):
+        entry = findings.analyze_path_response(
+            "/actuator/env", 200, {"Content-Type": "application/json"},
+            '{"activeProfiles":[],"propertySources":[]}',
+        )
+        self.assertEqual(entry["Finding"], "Spring Boot Actuator env endpoint exposed")
+
+    def test_tomcat_manager_401_is_reachable(self):
+        entry = findings.analyze_path_response(
+            "/manager/html", 401,
+            {"WWW-Authenticate": 'Basic realm="Tomcat Manager Application"'},
+            "<html>401</html>",
+        )
+        self.assertEqual(entry["Finding"], "Tomcat manager interface reachable")
+        self.assertEqual(entry["Severity"], "Medium")
+        self.assertIn("no credentials were attempted", entry["Evidence"])
+
+    def test_tomcat_manager_404_ignored(self):
+        self.assertIsNone(findings.analyze_path_response(
+            "/manager/html", 404, {}, "<html>not found</html>"
+        ))
+
+    def test_swagger_api_docs_is_low(self):
+        entry = findings.analyze_path_response(
+            "/v2/api-docs", 200, {"Content-Type": "application/json"},
+            '{"swagger":"2.0","paths":{}}',
+        )
+        self.assertEqual(entry["Finding"], "API documentation exposed")
+        self.assertEqual(entry["Severity"], "Low")
+
+    def test_risky_http_methods_advertised(self):
+        entry = findings.analyze_http_methods(
+            200, {"Allow": "GET, HEAD, POST, PUT, DELETE, OPTIONS"}
+        )
+        self.assertEqual(entry["Finding"], "Risky HTTP methods advertised")
+        self.assertEqual(entry["Severity"], "Medium")
+        self.assertIsNone(findings.analyze_http_methods(
+            200, {"Allow": "GET, HEAD, POST, OPTIONS"}
+        ))
+        self.assertIsNone(findings.analyze_http_methods(200, {}))
+
+    @patch.object(findings, "_http_request")
+    def test_probe_web_surface_checks_paths_and_options(self, request_mock):
+        def response(ip, port, tls, method, path, sni=None, timeout=5, limit=16384):
+            if method == "GET" and path == "/.git/HEAD":
+                return {"status": 200, "headers": {}, "body": "ref: refs/heads/main\n"}
+            if method == "GET" and path == "/.env":
+                return {"status": 200, "headers": {}, "body": "DB_PASSWORD=x\n"}
+            if method == "OPTIONS":
+                return {"status": 200, "headers": {"Allow": "GET, PUT"}, "body": ""}
+            return {"status": 404, "headers": {}, "body": "not found"}
+
+        request_mock.side_effect = response
+        results = findings.probe_web_surface("192.0.2.10", 80, False, "app.example")
+        names = {entry["Finding"] for entry in results}
+        self.assertEqual(names, {
+            "Git repository metadata exposed",
+            "Environment file (.env) exposed",
+            "Risky HTTP methods advertised",
+        })
+        self.assertEqual(request_mock.call_count, len(findings.PATH_PROBES) + 1)
+
+
+class VncTests(unittest.TestCase):
+    def test_vnc_none_security_is_high(self):
+        result = findings.analyze_vnc_security(
+            {"version": "3.8", "types": [1, 2], "reason": ""}
+        )
+        self.assertEqual(result[0]["Finding"], "VNC allows unauthenticated access")
+        self.assertEqual(result[0]["Severity"], "High")
+
+    def test_vnc_authentication_type_is_info(self):
+        result = findings.analyze_vnc_security(
+            {"version": "3.8", "types": [2], "reason": ""}
+        )
+        self.assertEqual(result[0]["Finding"], "VNC requires authentication")
+        self.assertEqual(result[0]["Severity"], "Info")
+        self.assertIn("VNC Authentication", result[0]["Evidence"])
+
+    @patch.object(findings, "_vnc_security_info",
+                  return_value={"version": "3.8", "types": [1], "reason": ""})
+    def test_vnc_probe_via_probe_service(self, _):
+        result = findings.probe_service("192.0.2.10", 5900, ["vnc"])
+        self.assertEqual(result[0]["Finding"], "VNC allows unauthenticated access")
+
+
 class CertificateTests(unittest.TestCase):
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -161,9 +273,10 @@ class CertificateTests(unittest.TestCase):
 
 
 class CollectFindingsTests(unittest.TestCase):
+    @patch.object(findings, "probe_web_surface", return_value=[])
     @patch.object(findings, "fetch_http", return_value={"status": 200, "headers": {}, "body": ""})
     @patch.object(findings, "fetch_certificate", return_value=None)
-    def test_out_of_scope_endpoint_never_probed(self, cert_mock, http_mock):
+    def test_out_of_scope_endpoint_never_probed(self, cert_mock, http_mock, surface_mock):
         networks = [ipaddress.ip_network("192.0.2.0/24")]
         rows = [{
             "IP": "198.51.100.5", "Port": 80, "Protocol": "tcp",
@@ -172,13 +285,15 @@ class CollectFindingsTests(unittest.TestCase):
         self.assertEqual(findings.collect_findings(rows, networks), [])
         http_mock.assert_not_called()
         cert_mock.assert_not_called()
+        surface_mock.assert_not_called()
 
+    @patch.object(findings, "probe_web_surface", return_value=[])
     @patch.object(
         findings, "fetch_http",
         return_value={"status": 200, "headers": {"Content-Type": "text/html"},
                       "body": "<html>ok</html>"},
     )
-    def test_in_scope_http_endpoint_is_probed(self, http_mock):
+    def test_in_scope_http_endpoint_is_probed(self, http_mock, surface_mock):
         networks = [ipaddress.ip_network("192.0.2.0/24")]
         rows = [{
             "IP": "192.0.2.10", "Port": 80, "Protocol": "tcp",
@@ -190,6 +305,23 @@ class CollectFindingsTests(unittest.TestCase):
             entry["Finding"] == "Missing HTTP security headers" for entry in result
         ))
         http_mock.assert_called_once()
+        surface_mock.assert_called_once_with("192.0.2.10", 80, False, "app.example")
+
+    @patch.object(findings, "probe_web_surface", return_value=[])
+    @patch.object(
+        findings, "fetch_http",
+        return_value={"status": 200, "headers": {"Content-Type": "text/html"},
+                      "body": "<html>ok</html>"},
+    )
+    def test_web_surface_probes_can_be_disabled(self, http_mock, surface_mock):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{
+            "IP": "192.0.2.10", "Port": 80, "Protocol": "tcp",
+            "Service": "http", "PTR_names_for_IP": "app.example",
+        }]
+        findings.collect_findings(rows, networks, web_probes=False)
+        http_mock.assert_called_once()
+        surface_mock.assert_not_called()
 
     @patch.object(findings, "probe_service", return_value=[])
     def test_risky_services_are_reported_in_scope_only(self, probe_mock):
@@ -323,6 +455,86 @@ class ServiceProbeTests(unittest.TestCase):
 
     def test_unknown_token_is_ignored(self):
         self.assertEqual(findings.probe_service("192.0.2.10", 1234, ["unknown"]), [])
+
+
+    def test_ssh_service_token_has_no_exposure_finding(self):
+        row = {"Port": "22", "Service": "ssh"}
+        self.assertEqual(findings.service_tokens(row), ["ssh"])
+        self.assertEqual(findings.risky_service_findings(row), [])
+
+
+class ProtocolAuditTests(unittest.TestCase):
+    def test_ssh_legacy_algorithms_are_flagged(self):
+        info = {
+            "banner": "SSH-2.0-OpenSSH_7.4",
+            "kex": ["curve25519-sha256", "diffie-hellman-group1-sha1"],
+            "host_keys": ["rsa-sha2-512", "ssh-rsa"],
+            "ciphers": ["aes256-ctr", "3des-cbc"],
+            "macs": ["hmac-sha2-256", "hmac-md5"],
+        }
+        result = findings.analyze_ssh_algorithms(info)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["Finding"], "SSH offers legacy algorithms")
+        self.assertEqual(result[0]["Severity"], "Medium")
+        for needle in ("diffie-hellman-group1-sha1", "ssh-rsa", "3des-cbc", "hmac-md5"):
+            self.assertIn(needle, result[0]["Evidence"])
+
+    def test_ssh_modern_algorithms_are_clean(self):
+        info = {
+            "banner": "SSH-2.0-OpenSSH_9.8",
+            "kex": ["curve25519-sha256"],
+            "host_keys": ["ssh-ed25519", "rsa-sha2-512"],
+            "ciphers": ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"],
+            "macs": ["hmac-sha2-256-etm@openssh.com"],
+        }
+        self.assertEqual(findings.analyze_ssh_algorithms(info), [])
+
+    @patch.object(findings, "_ssh_kex_info")
+    def test_ssh_probe_via_probe_service(self, kex_mock):
+        kex_mock.return_value = {
+            "banner": "SSH-2.0-test",
+            "kex": ["diffie-hellman-group14-sha1"],
+            "host_keys": ["rsa-sha2-256"],
+            "ciphers": ["aes128-ctr"],
+            "macs": ["hmac-sha2-256"],
+        }
+        result = findings.probe_service("192.0.2.10", 22, ["ssh"])
+        self.assertEqual(result[0]["Finding"], "SSH offers legacy algorithms")
+
+    def test_smb_signing_not_required_is_medium(self):
+        result = findings.analyze_smb_signing({
+            "dialect": "3.0.2", "signing_enabled": True, "signing_required": False,
+        })
+        self.assertEqual(result[0]["Finding"], "SMB signing not required")
+        self.assertEqual(result[0]["Severity"], "Medium")
+        self.assertIn("SMB 3.0.2", result[0]["Evidence"])
+
+    def test_smb_signing_disabled_is_high(self):
+        result = findings.analyze_smb_signing({
+            "dialect": "2.1", "signing_enabled": False, "signing_required": False,
+        })
+        self.assertEqual(result[0]["Finding"], "SMB signing disabled")
+        self.assertEqual(result[0]["Severity"], "High")
+
+    def test_smb_signing_required_is_clean(self):
+        self.assertEqual(findings.analyze_smb_signing({
+            "dialect": "3.1.1", "signing_enabled": True, "signing_required": True,
+        }), [])
+
+    @patch.object(findings, "_smb2_negotiate_info",
+                  return_value={"dialect": "3.0.2", "signing_enabled": True,
+                                "signing_required": False})
+    def test_smb_probe_only_on_port_445(self, smb_mock):
+        result = findings.probe_service("192.0.2.10", 445, ["smb"])
+        self.assertEqual(result[0]["Finding"], "SMB signing not required")
+        self.assertEqual(findings.probe_service("192.0.2.10", 139, ["smb"]), [])
+        smb_mock.assert_called_once()
+
+    def test_smb2_negotiate_packet_header(self):
+        packet = findings._smb2_negotiate_packet()
+        self.assertEqual(packet[4:8], b"\xfeSMB")
+        self.assertEqual(int.from_bytes(packet[:4], "big"), len(packet) - 4)
+        self.assertEqual(int.from_bytes(packet[8:10], "little"), 64)
 
 
 if __name__ == "__main__":
