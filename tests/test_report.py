@@ -1,0 +1,235 @@
+"""Tests for the consolidated PDF attack-surface report."""
+
+import csv
+import ipaddress
+import tempfile
+import unittest
+from pathlib import Path
+
+from src import report
+
+try:
+    import reportlab  # noqa: F401
+    HAS_REPORTLAB = True
+except ImportError:  # pragma: no cover - dependency may be absent in some environments
+    HAS_REPORTLAB = False
+
+
+TAG = "AS64500_20260115_120000"
+NETWORKS = [ipaddress.ip_network("192.0.2.0/24")]
+
+SCAN_COLUMNS = [
+    "IP", "Port", "Protocol", "Service", "Product", "Version", "Extra",
+    "Domain", "PTR_names_for_IP", "TLS_certificate_names_on_this_port",
+]
+FINDING_COLUMNS = ["IP", "Port", "Category", "Finding", "Severity", "Evidence"]
+MATCH_COLUMNS = [
+    "IP", "Port", "Protocol", "Service", "Product", "Version", "CVE", "Vendor",
+    "CSV_Product", "Vulnerability_Name", "Severity", "CVSS", "CVSS_Vector",
+    "Severity_Source", "Date_Added", "Due_Date", "Published", "Ransomware_Use",
+    "CWE", "Affected_Versions", "Version_Check", "Confidence", "Match_Basis",
+    "Required_Action", "Description", "Reference", "Source",
+]
+PORT_COLUMNS = [
+    "IP", "Port", "Protocol", "Service", "Product", "Version", "Domain", "PTR",
+    "TLS_certificate_names", "Severity", "Finding_count", "Findings",
+    "CVE_count", "CVE_Highest_severity", "Max_CVSS", "CVEs",
+    "Vulnerability_Names",
+]
+VULN_COLUMNS = [
+    "CVE", "Severity", "CVSS", "CVSS_Vector", "CWE", "Vulnerability_Name",
+    "Description", "Required_Action", "Affected_Versions", "Ransomware_Use",
+    "Date_Added", "Due_Date", "Published", "Reference", "Affected_IP_count",
+    "Affected_endpoint_count", "Affected_endpoints", "Vendors", "Products",
+    "KEV_Products", "Confidence", "Match_Basis", "Version_Check", "Source",
+]
+MAP_COLUMNS = ["Hostname", "IP", "Record_type", "In_ASN_scope", "Source"]
+
+
+def write_csv(path, columns, rows):
+    with Path(path).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in columns})
+
+
+def build_fixture(directory):
+    scan_rows = [
+        {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp", "Service": "http",
+         "Product": "Microsoft IIS httpd", "Version": "10.0"},
+        {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp", "Service": "http",
+         "Product": "Apache Tomcat", "Version": "9.0.91"},
+    ]
+    finding_rows = [
+        {"IP": "192.0.2.10", "Port": "443", "Category": "Information disclosure",
+         "Finding": "Server banner discloses software", "Severity": "High",
+         "Evidence": "server: Microsoft-IIS/10.0; x-powered-by: ASP.NET; "
+                     "x-aspnet-version: 4.0.30319"},
+        {"IP": "192.0.2.11", "Port": "80", "Category": "Exposed service",
+         "Finding": "Tomcat manager interface reachable", "Severity": "High",
+         "Evidence": "/manager/html returned 401"},
+    ]
+    match_rows = [
+        {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp", "Service": "http",
+         "Product": "Microsoft IIS httpd", "Version": "10.0",
+         "CVE": "CVE-2026-105519", "Vendor": "Microsoft", "CSV_Product": "Windows",
+         "Vulnerability_Name": "Microsoft Windows Path Equivalence Vulnerability",
+         "Severity": "High", "CVSS": "8.1", "Date_Added": "2026-12-10",
+         "Ransomware_Use": "Unknown", "Confidence": "Medium",
+         "Match_Basis": "observed IIS/ASP.NET technology matched IIS named in advisory description",
+         "Products": "Microsoft IIS httpd"},
+        {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp", "Service": "http",
+         "Product": "Apache Tomcat", "Version": "9.0.91",
+         "CVE": "CVE-2016-8735", "Vendor": "Apache", "CSV_Product": "Apache Tomcat",
+         "Vulnerability_Name": "Apache Tomcat Remote Code Execution Vulnerability",
+         "Severity": "Critical", "CVSS": "9.8", "Date_Added": "2023-05-12",
+         "Ransomware_Use": "Unknown", "Confidence": "High",
+         "Match_Basis": "product phrase 'Tomcat'; vendor 'Apache'",
+         "Products": "Apache Tomcat"},
+    ]
+    port_rows = [
+        {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp", "Service": "http",
+         "Product": "Microsoft IIS httpd", "Version": "10.0", "Severity": "High",
+         "Finding_count": "1", "Findings": "[High] Server banner discloses software",
+         "CVE_count": "1", "CVE_Highest_severity": "High", "Max_CVSS": "8.1",
+         "CVEs": "CVE-2026-105519 (High 8.1)",
+         "Vulnerability_Names": "Microsoft Windows Path Equivalence Vulnerability"},
+        {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp", "Service": "http",
+         "Product": "Apache Tomcat", "Version": "9.0.91", "Severity": "Critical",
+         "Finding_count": "1", "Findings": "[High] Tomcat manager interface reachable",
+         "CVE_count": "1", "CVE_Highest_severity": "Critical", "Max_CVSS": "9.8",
+         "CVEs": "CVE-2016-8735 (Critical 9.8)",
+         "Vulnerability_Names": "Apache Tomcat Remote Code Execution Vulnerability"},
+    ]
+    vuln_rows = [
+        {"CVE": "CVE-2026-105519", "Severity": "High", "CVSS": "8.1",
+         "Vulnerability_Name": "Microsoft Windows Path Equivalence Vulnerability",
+         "Affected_IP_count": "1", "Affected_endpoint_count": "1",
+         "Products": "Microsoft IIS httpd", "KEV_Products": "Windows",
+         "Confidence": "Medium",
+         "Match_Basis": "observed IIS/ASP.NET technology matched IIS named in advisory description",
+         "Date_Added": "2026-12-10", "Ransomware_Use": "Unknown",
+         "Description": "Microsoft Windows IIS path equivalence."},
+        {"CVE": "CVE-2016-8735", "Severity": "Critical", "CVSS": "9.8",
+         "Vulnerability_Name": "Apache Tomcat Remote Code Execution Vulnerability",
+         "Affected_IP_count": "1", "Affected_endpoint_count": "1",
+         "Products": "Apache Tomcat", "KEV_Products": "Apache Tomcat",
+         "Confidence": "High",
+         "Match_Basis": "product phrase 'Tomcat'; vendor 'Apache'",
+         "Date_Added": "2023-05-12", "Ransomware_Use": "Unknown",
+         "Description": "Apache Tomcat JMX RCE."},
+    ]
+    map_rows = [
+        {"Hostname": "www.example.test", "IP": "192.0.2.10", "Record_type": "A",
+         "In_ASN_scope": "yes", "Source": "PTR"},
+        {"Hostname": "cdn.other.test", "IP": "198.51.100.7", "Record_type": "A",
+         "In_ASN_scope": "no", "Source": "subfinder"},
+    ]
+
+    directory = Path(directory)
+    write_csv(directory / f"scan_report_{TAG}.csv", SCAN_COLUMNS, scan_rows)
+    write_csv(directory / f"findings_{TAG}.csv", FINDING_COLUMNS, finding_rows)
+    write_csv(directory / f"vuln_matches_{TAG}.csv", MATCH_COLUMNS, match_rows)
+    write_csv(directory / f"port_report_{TAG}.csv", PORT_COLUMNS, port_rows)
+    write_csv(directory / f"vulnerabilities_{TAG}.csv", VULN_COLUMNS, vuln_rows)
+    write_csv(directory / f"subdomain_ip_map_{TAG}.csv", MAP_COLUMNS, map_rows)
+
+
+class ReportPathTests(unittest.TestCase):
+    def test_default_report_path_uses_tag_month(self):
+        path = report.default_report_path(Path("reports"), TAG, "AS64500")
+        self.assertEqual(path.parent.name, "monthly")
+        self.assertEqual(path.name, "AS64500_Attack_Surface_Report_2026-01.pdf")
+
+
+class ScopeValidationTests(unittest.TestCase):
+    def test_out_of_scope_row_is_rejected(self):
+        data = {"scan": [{"IP": "198.51.100.9", "Port": "443"}]}
+        with self.assertRaises(ValueError):
+            report.validate_scope(data, NETWORKS)
+
+    def test_in_scope_rows_pass(self):
+        data = {
+            "scan": [{"IP": "192.0.2.10", "Port": "443"}],
+            "findings": [{"IP": "192.0.2.11", "Port": "80"}],
+            "matches": [{"IP": "192.0.2.10", "Port": "443"}],
+            "ports": [{"IP": "192.0.2.11", "Port": "80"}],
+        }
+        report.validate_scope(data, NETWORKS)
+
+
+class ClassificationTests(unittest.TestCase):
+    def test_rce_group_maps_families(self):
+        cases = {
+            ("Windows", "Microsoft IIS httpd"): "iis",
+            (".NET Framework", "ASP.NET"): "dotnet",
+            ("Internet Information Services (IIS)", "Microsoft IIS httpd"): "iis",
+            ("Apache Tomcat", "Apache Tomcat"): "tomcat",
+            ("Microsoft SQL Server", "Microsoft SQL Server"): "sqlserver",
+            ("nginx", "nginx"): None,
+        }
+        for (csv_product, product), expected in cases.items():
+            self.assertEqual(
+                report._rce_group({"CSV_Product": csv_product, "Product": product}),
+                expected,
+            )
+
+    def test_cve_verification_prefers_known_notes_and_flags_technology_matches(self):
+        note = report._cve_verification({"CVE": "CVE-2017-7269"})
+        self.assertIn("IIS 6.0", note)
+        tech = report._cve_verification({
+            "CVE": "CVE-9999-0001", "Confidence": "Medium",
+            "Match_Basis": "observed IIS/ASP.NET technology matched .NET Framework product family",
+        })
+        self.assertIn("observed IIS/ASP.NET technology", tech)
+        low = report._cve_verification({
+            "CVE": "CVE-9999-0002", "Confidence": "Low", "Match_Basis": "",
+        })
+        self.assertIn("Low-confidence", low)
+
+
+@unittest.skipUnless(HAS_REPORTLAB, "reportlab is not installed")
+class ReportBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.reports = Path(self.tmp.name)
+        build_fixture(self.reports)
+
+    def test_build_facts_aggregates_fixture(self):
+        data = report.load_report_data(self.reports, TAG)
+        facts = report.build_facts(data, NETWORKS)
+        self.assertEqual(facts["host_count"], 2)
+        self.assertEqual(facts["endpoint_count"], 2)
+        self.assertEqual(facts["findings_total"], 2)
+        self.assertEqual(facts["unique_cves"], 2)
+        self.assertEqual(facts["cve_by_sev"]["Critical"], 1)
+        self.assertEqual(facts["cve_by_sev"]["High"], 1)
+        self.assertEqual(len(facts["exposed_findings"]), 1)
+        self.assertEqual(sorted(facts["hosts"]), ["192.0.2.10", "192.0.2.11"])
+        self.assertIn("Tomcat", report._matched_stack_names(facts))
+
+    def test_build_report_writes_pdf(self):
+        output = self.reports / "report.pdf"
+        path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
+        self.assertTrue(path.is_file())
+        self.assertEqual(path, output)
+        self.assertGreater(path.stat().st_size, 2000)
+        self.assertEqual(path.read_bytes()[:5], b"%PDF-")
+
+    def test_build_report_rejects_out_of_scope_data(self):
+        write_csv(
+            self.reports / f"scan_report_{TAG}.csv",
+            SCAN_COLUMNS,
+            [{"IP": "198.51.100.9", "Port": "443"}],
+        )
+        with self.assertRaises(ValueError):
+            report.build_report(
+                self.reports, TAG, "AS64500", NETWORKS,
+                self.reports / "bad.pdf",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

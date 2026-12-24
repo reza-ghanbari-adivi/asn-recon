@@ -49,6 +49,11 @@ try:
 except ImportError:  # executed directly as src/asn_recon.py
     import vuln_match
 
+try:
+    from src import report as pdf_report
+except ImportError:  # executed directly as src/asn_recon.py
+    import report as pdf_report
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
@@ -1561,6 +1566,11 @@ def main():
         action="store_true",
         help="Skip the NVD CVSS severity lookup for matched CVEs",
     )
+    parser.add_argument(
+        "--pdf-report",
+        action="store_true",
+        help="Build one consolidated PDF attack-surface report from this run (requires reportlab)",
+    )
 
     args = parser.parse_args()
     rate = args.rate if args.rate is not None else int(os.getenv("NAABU_RATE", "1000"))
@@ -1659,7 +1669,8 @@ def main():
             )
             records = vuln_match.load_vulnerability_records(csv_path)
             vuln_matches = vuln_match.match_vulnerabilities(
-                rows, networks, records, source=csv_path.name
+                rows, networks, records, source=csv_path.name,
+                tech_hints=vuln_match.web_tech_hints(findings_rows),
             )
             unique_cves = len({entry["CVE"] for entry in vuln_matches})
             affected = len({(entry["IP"], entry["Port"]) for entry in vuln_matches})
@@ -1792,6 +1803,17 @@ def main():
 
     print("\n[+] Initial inventory and hostname enumeration finished. Primary reports saved.")
     review_other_origins(mappings, asn, networks, tag, auto_save=args.yes)
+
+    if args.pdf_report:
+        print("[+] Building consolidated PDF attack-surface report...")
+        try:
+            report_path = pdf_report.build_report(
+                REPORTS, tag, asn, networks=networks,
+            )
+        except RuntimeError as exc:
+            fail(f"PDF report failed: {exc}")
+        print(f"[+] PDF attack-surface report: {report_path}")
+
     print("[+] Done. No external IP or second ASN was scanned.")
 
 

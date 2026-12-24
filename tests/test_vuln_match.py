@@ -389,5 +389,99 @@ class SeverityEnrichmentTests(unittest.TestCase):
         ])
 
 
+    def test_tech_hints_are_extracted_from_findings(self):
+        findings = [
+            {"IP": "192.0.2.10", "Port": "443", "Category": "Information disclosure",
+             "Finding": "Server banner discloses software",
+             "Evidence": "server: Microsoft-IIS/10.0; x-powered-by: ASP.NET; x-aspnet-version: 4.0.30319"},
+            {"IP": "192.0.2.10", "Port": "80", "Category": "HTTP configuration",
+             "Finding": "Missing HTTP security headers", "Evidence": "Missing: CSP"},
+        ]
+        self.assertEqual(
+            vuln_match.web_tech_hints(findings),
+            {("192.0.2.10", "443"): {"iis", "asp.net"}},
+        )
+
+
+class IisDotNetMatchingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.kev = self.dir / "kev.csv"
+        write_csv(self.kev, KEV_HEADER, [
+            ["CVE-2026-142748", "Microsoft", ".NET Framework",
+             "Microsoft .NET Framework Code Injection Vulnerability", "2026-12-09",
+             "ASP.NET dynamic compilation pipeline code injection.", "Apply updates",
+             "2026-12-30", "Known", "", "", "CWE-94"],
+            ["CVE-2026-105519", "Microsoft", "Windows",
+             "Microsoft Windows Improper Resolution of Path Equivalence Vulnerability",
+             "2026-12-10",
+             "Microsoft Windows Internet Information Services (IIS) path equivalence; "
+             "requires ASP.NET Forms authentication.", "Apply updates", "2026-12-31",
+             "Unknown", "", "", "CWE-41"],
+            ["CVE-2024-29059", "Microsoft", ".NET Framework",
+             "Microsoft .NET Framework Information Disclosure Vulnerability", "2025-02-04",
+             ".NET Framework ObjRef URI information disclosure.", "Apply updates",
+             "2025-02-25", "Unknown", "", "", "CWE-209"],
+            ["CVE-2017-7269", "Microsoft", "Internet Information Services (IIS)",
+             "IIS WebDAV RCE", "2017-03-27", "IIS 6.0 WebDAV buffer overflow.",
+             "Apply updates", "2017-04-17", "Unknown", "", "", "CWE-119"],
+            ["CVE-2019-18935", "Progress", "Telerik UI for ASP.NET AJAX",
+             "Telerik RCE", "2019-12-10", "Telerik deserialization.", "Apply updates",
+             "2019-12-31", "Unknown", "", "", "CWE-502"],
+        ])
+        self.records = vuln_match.load_vulnerability_records(self.kev)
+        self.networks = [ipaddress.ip_network("192.0.2.0/24")]
+
+    def test_iis_with_aspnet_headers_matches_dotnet_and_iis_kev_entries(self):
+        rows = [{"IP": "192.0.2.10", "Port": 443, "Service": "http",
+                 "Product": "Microsoft IIS httpd", "Version": "10.0"}]
+        hints = {("192.0.2.10", "443"): {"iis", "asp.net"}}
+        results = vuln_match.match_vulnerabilities(
+            rows, self.networks, self.records, tech_hints=hints
+        )
+        by_cve = {entry["CVE"]: entry for entry in results}
+        self.assertEqual(
+            sorted(by_cve),
+            ["CVE-2017-7269", "CVE-2024-29059", "CVE-2026-105519", "CVE-2026-142748"],
+        )
+        self.assertNotIn("CVE-2019-18935", by_cve)
+        self.assertEqual(by_cve["CVE-2026-142748"]["Confidence"], "Medium")
+        self.assertIn("ASP.NET", by_cve["CVE-2026-142748"]["Match_Basis"])
+        self.assertEqual(by_cve["CVE-2026-105519"]["Confidence"], "Medium")
+        self.assertIn("advisory description", by_cve["CVE-2026-105519"]["Match_Basis"])
+
+    def test_aspnet_product_matches_dotnet_family_and_generic_iis(self):
+        rows = [{"IP": "192.0.2.11", "Port": 443, "Service": "http",
+                 "Product": "ASP.NET", "Version": "4.0.30319"}]
+        results = vuln_match.match_vulnerabilities(rows, self.networks, self.records)
+        by_cve = {entry["CVE"]: entry for entry in results}
+        self.assertIn("CVE-2026-142748", by_cve)
+        self.assertIn("CVE-2024-29059", by_cve)
+        self.assertEqual(by_cve["CVE-2026-105519"]["Confidence"], "Low")
+        self.assertNotIn("CVE-2019-18935", by_cve)
+
+    def test_iis_without_aspnet_does_not_get_dotnet_family_matches(self):
+        rows = [{"IP": "192.0.2.12", "Port": 443, "Service": "http",
+                 "Product": "Microsoft IIS httpd", "Version": "8.5"}]
+        results = vuln_match.match_vulnerabilities(rows, self.networks, self.records)
+        cves = sorted(entry["CVE"] for entry in results)
+        self.assertEqual(cves, ["CVE-2017-7269", "CVE-2026-105519"])
+
+    def test_out_of_scope_never_matches_via_tech_hints(self):
+        rows = [
+            {"IP": "198.51.100.9", "Port": 443, "Service": "http",
+             "Product": "Microsoft IIS httpd", "Version": "10.0"},
+            {"IP": "192.0.2.13", "Port": 443, "Service": "http",
+             "Product": "nginx", "Version": "1.24.0"},
+        ]
+        hints = {("198.51.100.9", "443"): {"iis", "asp.net"}}
+        results = vuln_match.match_vulnerabilities(
+            rows, self.networks, self.records, tech_hints=hints
+        )
+        self.assertEqual(results, [])
+
+
 if __name__ == "__main__":
     unittest.main()

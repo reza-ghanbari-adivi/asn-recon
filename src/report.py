@@ -1,0 +1,1795 @@
+#!/usr/bin/env python3
+"""Build one consolidated, management-ready attack-surface PDF report.
+
+The report is generated from the CSV files of a single scan tag produced by
+``src/asn_recon.py``. Only data already collected from in-scope ASN prefixes is
+summarised; no network activity is performed by this module.
+
+Usage (rebuild a report from an existing scan tag):
+
+    PYTHONPATH=. .venv/bin/python src/report.py \
+        --tag AS62367_20261224_162034 --asn AS62367 \
+        --cidrs 87.107.134.0/23,87.107.145.0/24
+"""
+
+import argparse
+import csv
+import ipaddress
+import re
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REPORTS = ROOT / "reports"
+
+SEVERITIES = ("Critical", "High", "Medium", "Low", "Info")
+SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
+SEVERITY_COLORS = {
+    "Critical": "#B42318",
+    "High": "#C2410C",
+    "Medium": "#A16207",
+    "Low": "#1D4ED8",
+    "Info": "#475569",
+}
+SEVERITY_BG = {
+    "Critical": "#FEE4E2",
+    "High": "#FFEDD5",
+    "Medium": "#FEF3C7",
+    "Low": "#DBEAFE",
+    "Info": "#E2E8F0",
+}
+
+# Analyst notes for KEV rows that are easy to misread from a product-level
+# match. They explain what still has to be verified before remediation claims
+# are made. Unknown CVEs receive a generic product-level verification note.
+CVE_NOTES = {
+    "CVE-2016-8735": "Tomcat JMX/deserialization RCE class. Confirm the installed Tomcat version is patched and whether JMX remote is exposed.",
+    "CVE-2017-12615": "Applies to Tomcat 7.0.0-7.0.79 on Windows with HTTP PUT enabled; most newer builds are not affected. Verify the version and readonly setting.",
+    "CVE-2017-12617": "Applies to older Tomcat 9/8/7 builds with HTTP PUT enabled. Verify the exact version and patch level.",
+    "CVE-2020-1938": "Tomcat AJP (Ghostcat). Requires an AJP connector to be enabled and reachable; verify connector configuration.",
+    "CVE-2025-24813": "Tomcat partial PUT / path-equivalence RCE on older 9.0.x builds with default servlet write enabled. Confirm patch level and configuration.",
+    "CVE-2026-34486": "Tomcat sensitive-data encryption issue. Confirm the installed version and patch level.",
+    "CVE-2023-45648": "Tomcat request-smuggling issue. Confirm the installed version and patch level.",
+    "CVE-2017-7269": "KEV requires IIS 6.0 on Windows Server 2003 R2; confirm the actual IIS/OS version. Modern IIS versions are likely false positives.",
+    "CVE-2019-1068": "Microsoft SQL Server RCE. Confirm the SQL Server build/patch level and restrict database ports from the internet.",
+    "CVE-2020-0618": "SQL Server Reporting Services (SSRS) RCE. An open SQL Server port does not prove SSRS is installed; verify SSRS presence and patch level.",
+    "CVE-2026-105519": "IIS path-equivalence issue that requires an ASP.NET Forms-authenticated endpoint with configuration-based restrictions. Confirm the application auth model and IIS patch level.",
+    "CVE-2026-142748": "ASP.NET dynamic-compilation code injection (KEV, known ransomware use). Confirm the installed .NET Framework build and patch; CLR 4.0.30319 does not reveal the patch level.",
+    "CVE-2024-29059": ".NET Framework ObjRef URI information disclosure. Confirm the .NET Framework patch level and whether the application exposes the affected feature.",
+    "CVE-2017-8759": ".NET Framework SOAP WSDL parser RCE; applies only if the application consumes SOAP/WSDL. Confirm the .NET Framework patch level.",
+    "CVE-2020-0646": ".NET Framework XAML/DataTable RCE; applies when parsing untrusted XML. Confirm the .NET Framework patch level.",
+    "CVE-2020-1147": ".NET Framework/SharePoint/Visual Studio XML deserialization RCE. Confirm the .NET Framework patch level and affected components.",
+}
+
+SERVICE_RISK_TEXT = {
+    "telnet": "Telnet sends commands and passwords in clear text",
+    "ftp": "FTP sends credentials and files in clear text",
+    "ldap": "LDAP simple binds may expose directory credentials",
+    "microsoft-ds": "SMB file sharing is reachable and signing is not required, enabling relay/tampering",
+    "ms-sql-s": "MSSQL is directly reachable for credential attacks and database exploitation",
+    "mysql": "MySQL is directly reachable for credential attacks and database exploitation",
+    "oracle": "Oracle TNS listener is directly reachable",
+    "postgresql": "PostgreSQL is directly reachable for credential attacks and database exploitation",
+    "vnc": "VNC exposes a remote desktop protected by a single VNC password (brute-force risk)",
+    "socks5": "An open SOCKS5 proxy could be abused for pivoting",
+    "ssh": "SSH offers remote administration from the scanned address space",
+    "domain": "DNS is reachable and can reveal infrastructure",
+    "smtp": "SMTP is reachable",
+    "imap": "IMAP is reachable",
+    "pop3": "POP3 is reachable",
+    "http": "HTTP is reachable",
+    "https": "HTTPS is reachable over TLS",
+}
+
+MONTH_NAMES = (
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+)
+
+
+class _Markup(str):
+    """Marks table/header text that already contains ReportLab paragraph markup."""
+
+
+def _sev(value):
+    text = str(value or "").strip().capitalize()
+    return text if text in SEVERITY_RANK else (text or "")
+
+
+def _num(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _ip_key(value):
+    try:
+        address = ipaddress.ip_address(str(value))
+        return address.version, int(address)
+    except ValueError:
+        return (99, str(value))
+
+
+def _read_csv(path):
+    path = Path(path)
+    if not path.is_file():
+        return []
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _report_month(tag):
+    match = re.search(r"_(\d{4})(\d{2})\d{2}_", str(tag or ""))
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    now = datetime.now(timezone.utc)
+    return now.year, now.month
+
+
+def default_report_path(reports_dir, tag, asn):
+    year, month = _report_month(tag)
+    return (
+        Path(reports_dir) / "monthly"
+        / f"{asn}_Attack_Surface_Report_{year:04d}-{month:02d}.pdf"
+    )
+
+
+def load_report_data(reports_dir, tag):
+    reports_dir = Path(reports_dir)
+    files = {
+        "scan": f"scan_report_{tag}.csv",
+        "findings": f"findings_{tag}.csv",
+        "matches": f"vuln_matches_{tag}.csv",
+        "summary": f"ip_summary_{tag}.csv",
+        "ports": f"port_report_{tag}.csv",
+        "vulns": f"vulnerabilities_{tag}.csv",
+        "dns": f"dns_enrichment_{tag}.csv",
+        "hostnames": f"subdomain_ip_map_{tag}.csv",
+        "external": f"external_origin_review_{tag}.csv",
+    }
+    data = {key: _read_csv(reports_dir / name) for key, name in files.items()}
+    if not data["scan"] and not data["ports"]:
+        raise RuntimeError(
+            f"No scan/port data found for tag {tag} in {reports_dir}. "
+            "Run the scanner first."
+        )
+    return data
+
+
+def _host_groups(data):
+    hosts = {}
+
+    def host(ip):
+        ip = str(ip or "").strip()
+        if ip not in hosts:
+            hosts[ip] = {
+                "ip": ip, "ports": set(), "rows": [], "findings": [],
+                "matches": [], "cves": {}, "technologies": set(),
+            }
+        return hosts[ip]
+
+    for row in data["scan"]:
+        ip = str(row.get("IP") or "").strip()
+        if not ip:
+            continue
+        entry = host(ip)
+        port = str(row.get("Port") or "").strip()
+        if port:
+            entry["ports"].add(port)
+        entry["rows"].append(row)
+        tech = " ".join(part for part in (
+            str(row.get("Product") or "").strip(),
+            str(row.get("Version") or "").strip(),
+        ) if part)
+        if tech:
+            entry["technologies"].add(tech)
+
+    for finding in data["findings"]:
+        ip = str(finding.get("IP") or "").strip()
+        if ip:
+            host(ip)["findings"].append(finding)
+
+    for match in data["matches"]:
+        ip = str(match.get("IP") or "").strip()
+        if not ip:
+            continue
+        entry = host(ip)
+        entry["matches"].append(match)
+        cve = str(match.get("CVE") or "").strip()
+        if cve:
+            previous = entry["cves"].get(cve)
+            severity = _sev(match.get("Severity")) or "Unknown"
+            if previous is None or SEVERITY_RANK.get(severity, 9) < SEVERITY_RANK.get(previous, 9):
+                entry["cves"][cve] = severity
+
+    for entry in hosts.values():
+        entry["ports"] = sorted(
+            entry["ports"],
+            key=lambda value: (0, int(value)) if value.isdigit() else (1, value),
+        )
+
+    return hosts
+
+
+def build_facts(data, networks=None):
+    scan = data["scan"]
+    findings = data["findings"]
+    matches = data["matches"]
+    ports = data["ports"]
+    vulns = data["vulns"]
+    hostnames = data["hostnames"]
+    external = data["external"]
+
+    ips = sorted({str(r.get("IP") or "").strip() for r in scan if r.get("IP")}, key=_ip_key)
+    findings_by_sev = Counter(_sev(f.get("Severity")) or "Unspecified" for f in findings)
+    findings_by_cat = Counter(str(f.get("Category") or "Unclassified") for f in findings)
+    cat_sev = defaultdict(Counter)
+    for finding in findings:
+        category = str(finding.get("Category") or "Unclassified")
+        cat_sev[category][_sev(finding.get("Severity")) or "Unspecified"] += 1
+
+    cve_rows = sorted(
+        vulns,
+        key=lambda row: (
+            SEVERITY_RANK.get(_sev(row.get("Severity")), 9),
+            -_num(row.get("CVSS"), -1),
+            str(row.get("CVE") or ""),
+        ),
+    )
+    cve_by_sev = Counter(_sev(row.get("Severity")) or "Unknown" for row in cve_rows)
+    cve_by_id = {str(row.get("CVE") or ""): row for row in cve_rows}
+    port_sev = Counter(_sev(p.get("Severity")) or "Unrated" for p in ports)
+    hosts = _host_groups(data)
+
+    for entry in hosts.values():
+        finding_counts = Counter(
+            _sev(f.get("Severity")) or "Unspecified" for f in entry["findings"]
+        )
+        entry["finding_counts"] = finding_counts
+        entry["critical_cves"] = sorted(
+            cve for cve, severity in entry["cves"].items() if severity == "Critical"
+        )
+        entry["high_cves"] = sorted(
+            cve for cve, severity in entry["cves"].items() if severity == "High"
+        )
+        entry["score"] = (
+            60 * len(entry["critical_cves"])
+            + 15 * len(entry["high_cves"])
+            + 10 * finding_counts.get("High", 0)
+            + 3 * finding_counts.get("Medium", 0)
+            + len(entry["ports"])
+        )
+
+    exposed_findings = [
+        f for f in findings if str(f.get("Category") or "") == "Exposed service"
+    ]
+    exposed_hosts = Counter(str(f.get("IP") or "") for f in exposed_findings)
+    tls_findings = [
+        f for f in findings
+        if str(f.get("Category") or "") in ("TLS configuration", "TLS certificate")
+    ]
+    web_exposure = [
+        f for f in findings
+        if str(f.get("Category") or "") in ("Web exposure", "Admin interface")
+        or str(f.get("Finding") or "") in (
+            "Git repository metadata exposed",
+            "Environment file (.env) exposed",
+            "Spring Boot Actuator env endpoint exposed",
+            "Apache server-status page exposed",
+            "Tomcat manager interface reachable",
+            "Tomcat host-manager interface reachable",
+            "phpMyAdmin interface reachable",
+            "Apache Solr admin interface reachable",
+            "Jenkins interface reachable",
+            "Grafana interface reachable",
+            "API documentation exposed",
+        )
+    ]
+
+    in_scope_names = sum(
+        1 for row in hostnames if str(row.get("In_ASN_scope") or "").lower() == "yes"
+    )
+    external_names = sum(
+        1 for row in hostnames if str(row.get("In_ASN_scope") or "").lower() == "no"
+    )
+    external_asns = Counter(
+        str(row.get("Origin_ASN") or "").strip()
+        for row in external if str(row.get("Origin_ASN") or "").strip()
+    )
+
+    scope_networks = _normalize_networks(networks)
+
+    return {
+        "ips": ips,
+        "host_count": len(ips),
+        "endpoint_count": len(ports) or len(scan),
+        "findings_total": len(findings),
+        "findings_by_sev": findings_by_sev,
+        "findings_by_cat": findings_by_cat,
+        "cat_sev": cat_sev,
+        "cve_rows": cve_rows,
+        "cve_by_sev": cve_by_sev,
+        "cve_by_id": cve_by_id,
+        "unique_cves": len(cve_rows),
+        "match_rows": len(matches),
+        "port_count": len(ports),
+        "port_sev": port_sev,
+        "hosts": hosts,
+        "exposed_findings": exposed_findings,
+        "exposed_hosts": exposed_hosts,
+        "tls_findings": tls_findings,
+        "web_exposure": web_exposure,
+        "in_scope_names": in_scope_names,
+        "external_names": external_names,
+        "external_asns": external_asns,
+        "scope_networks": scope_networks,
+        "services": Counter(
+            str(r.get("Service") or "unknown") for r in scan if r.get("Service")
+        ),
+    }
+
+
+def _short_endpoints(values, limit=6):
+    values = sorted(set(str(v) for v in values), key=_endpoint_sort_key)
+    if not values:
+        return "none"
+    if len(values) <= limit:
+        return ", ".join(values)
+    return ", ".join(values[:limit]) + f" (+{len(values) - limit} more)"
+
+
+def _short_values(values, limit=6):
+    values = sorted({
+        str(value).strip() for value in values or [] if str(value).strip()
+    })
+    if not values:
+        return "none"
+    if len(values) <= limit:
+        return ", ".join(values)
+    return ", ".join(values[:limit]) + f" (+{len(values) - limit} more)"
+
+
+def _endpoint_sort_key(value):
+    ip, _, port = str(value).partition(":")
+    return (_ip_key(ip), int(port) if port.isdigit() else 0)
+
+
+def _join_words(values):
+    values = [str(value) for value in values if str(value).strip()]
+    if not values:
+        return ""
+    if len(values) == 1:
+        return values[0]
+    return ", ".join(values[:-1]) + " and " + values[-1]
+
+
+def _matched_stack_names(facts):
+    """Return the major software families implicated by matched KEV rows."""
+    families = (
+        ("Tomcat", (r"tomcat",)),
+        ("ASP.NET/.NET Framework", (r"asp\.net", r"\bnet framework\b")),
+        ("IIS", (r"\biis\b", r"internet information services")),
+        ("SQL Server", (r"sql server", r"\bmssql\b")),
+    )
+    found = set()
+    for row in facts["cve_rows"]:
+        text = " ".join(str(row.get(key) or "") for key in (
+            "Vulnerability_Name", "Products", "KEV_Products", "Description",
+        )).lower()
+        for label, patterns in families:
+            if any(re.search(pattern, text) for pattern in patterns):
+                found.add(label)
+    order = [label for label, _ in families]
+    return [label for label in order if label in found]
+
+
+def _normalize_networks(networks):
+    result = []
+    for network in networks or []:
+        result.append(
+            network if hasattr(network, "num_addresses")
+            else ipaddress.ip_network(str(network), strict=False)
+        )
+    return result
+
+
+def validate_scope(data, networks):
+    """Refuse to report any endpoint row outside the confirmed service scope."""
+    networks = _normalize_networks(networks)
+    if not networks:
+        return
+    for key, label in (
+        ("scan", "scan_report"),
+        ("findings", "findings"),
+        ("matches", "vuln_matches"),
+        ("ports", "port_report"),
+    ):
+        for index, row in enumerate(data.get(key) or [], start=2):
+            ip = str(row.get("IP") or "").strip()
+            if not ip:
+                continue
+            try:
+                address = ipaddress.ip_address(ip)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid IP {ip!r} in {label} row {index}"
+                ) from exc
+            if not any(
+                address.version == network.version and address in network
+                for network in networks
+            ):
+                raise ValueError(
+                    f"Out-of-scope IP {ip} in {label} row {index}; "
+                    "refusing to include it in the report"
+                )
+
+
+def _cve_verification(row):
+    cve = str(row.get("CVE") or "")
+    note = CVE_NOTES.get(cve)
+    if note:
+        return note
+    confidence = str(row.get("Confidence") or "").strip()
+    basis = str(row.get("Match_Basis") or "").strip().lower()
+    if "observed" in basis:
+        return (
+            "Matched from observed IIS/ASP.NET technology rather than an exact "
+            "version range. Confirm the installed build and patch level against "
+            "the vendor advisory before treating it as exploitable."
+        )
+    if confidence.lower() == "low":
+        return (
+            "Low-confidence product-level candidate. Verify the installed "
+            "version/configuration against the vendor advisory."
+        )
+    return (
+        "Product-level KEV match without version ranges. Verify the installed "
+        "version and patch level against the vendor advisory."
+    )
+
+
+def _is_rce_issue(row):
+    name = str(row.get("Vulnerability_Name") or "").lower()
+    keywords = (
+        "remote code execution", "code injection", "path equivalence",
+        "improper privilege", "buffer overflow", "deserialization",
+        "unrestricted file upload",
+    )
+    return any(keyword in name for keyword in keywords)
+
+
+def _rce_group(match):
+    """Classify a matched CVE endpoint into a software family for attack paths."""
+    csv_product = str(match.get("CSV_Product") or "").lower()
+    detected = str(match.get("Product") or "").lower()
+    combined = f"{csv_product} {detected}"
+    if "tomcat" in combined:
+        return "tomcat"
+    if "sql server" in combined or "reporting services" in csv_product:
+        return "sqlserver"
+    if (
+        "net framework" in csv_product
+        or "asp.net" in csv_product
+        or "net framework" in detected
+    ):
+        return "dotnet"
+    if (
+        "windows" in csv_product
+        or "internet information services" in csv_product
+        or re.search(r"\biis\b", csv_product)
+        or re.search(r"\biis\b", detected)
+    ):
+        return "iis"
+    return None
+
+
+def _build_attack_paths(data, facts):
+    matches = data["matches"]
+    hosts = facts["hosts"]
+    paths = []
+
+    # 1) RCE-capable web/database stacks.
+    rce_cves = [
+        row for row in facts["cve_rows"]
+        if _sev(row.get("Severity")) in ("Critical", "High") and _is_rce_issue(row)
+    ]
+    if rce_cves:
+        rce_ids = {str(row.get("CVE") or "") for row in rce_cves}
+        rce_matches = [m for m in matches if str(m.get("CVE") or "") in rce_ids]
+        grouped_eps = defaultdict(set)
+        for match in rce_matches:
+            group = _rce_group(match)
+            if group:
+                grouped_eps[group].add(f"{match.get('IP')}:{match.get('Port')}")
+        tomcat_eps = sorted(grouped_eps["tomcat"], key=_endpoint_sort_key)
+        dotnet_eps = sorted(grouped_eps["dotnet"], key=_endpoint_sort_key)
+        iis_eps = sorted(grouped_eps["iis"], key=_endpoint_sort_key)
+        sql_eps = sorted(grouped_eps["sqlserver"], key=_endpoint_sort_key)
+
+        parts = []
+        if tomcat_eps:
+            parts.append(f"Tomcat endpoints {_short_endpoints(tomcat_eps)}")
+        if dotnet_eps:
+            dotnet_hosts = len({ep.split(":")[0] for ep in dotnet_eps})
+            parts.append(
+                f"ASP.NET/.NET hosts ({len(dotnet_eps)} endpoint(s) on {dotnet_hosts} host(s))"
+            )
+        if iis_eps:
+            iis_hosts = len({ep.split(":")[0] for ep in iis_eps})
+            parts.append(
+                f"IIS endpoints ({len(iis_eps)} endpoint(s) on {iis_hosts} host(s))"
+            )
+        if sql_eps:
+            parts.append(f"SQL Server endpoint(s) {_short_endpoints(sql_eps)}")
+
+        examples = []
+        for group, label in (
+            ("tomcat", "Tomcat"), ("dotnet", ".NET"),
+            ("iis", "IIS"), ("sqlserver", "SQL Server"),
+        ):
+            group_cves = {
+                str(match.get("CVE") or "") for match in rce_matches
+                if _rce_group(match) == group
+            }
+            ranked = sorted(
+                group_cves,
+                key=lambda cve: (
+                    SEVERITY_RANK.get(_sev(facts["cve_by_id"].get(cve, {}).get("Severity")), 9),
+                    -_num(facts["cve_by_id"].get(cve, {}).get("CVSS"), -1),
+                ),
+            )
+            if ranked:
+                top = ranked[:3]
+                examples.append(f"{label}: " + ", ".join(
+                    f"{cve} ({_sev(facts['cve_by_id'].get(cve, {}).get('Severity'))} "
+                    f"{facts['cve_by_id'].get(cve, {}).get('CVSS', '?')})"
+                    for cve in top
+                ) + (f" (+{len(ranked) - len(top)} more)" if len(ranked) > len(top) else ""))
+
+        affected = "; ".join(parts) + ". Top KEV entries include " + "; ".join(examples) + "."
+
+        how_parts = []
+        if tomcat_eps:
+            how_parts.append(
+                "For Tomcat, the KEV-listed flaws include path-equivalence/partial-PUT, "
+                "AJP and deserialization issues that can lead to code execution under "
+                "the Tomcat service account."
+            )
+        if dotnet_eps:
+            how_parts.append(
+                "For ASP.NET/.NET, a crafted request path against the ASP.NET dynamic "
+                "compilation pipeline or an ASP.NET Forms-authenticated endpoint can "
+                "execute code."
+            )
+        if iis_eps and not dotnet_eps and not tomcat_eps:
+            how_parts.append(
+                "For IIS, a crafted request path or WebDAV request can execute code "
+                "under the web server service account."
+            )
+        if sql_eps:
+            how_parts.append(
+                "For SQL Server, an exposed database port lets a remote attacker target "
+                "the matched SQL Server / Reporting Services flaws."
+            )
+        how_parts.append(
+            "A successful exploit gives an initial foothold on the exposed host, which "
+            "can then be used to reach internal systems that trust it."
+        )
+        how = " ".join(how_parts)
+
+        targets = []
+        if tomcat_eps:
+            targets.append("Tomcat")
+        if dotnet_eps or iis_eps:
+            targets.append("IIS/.NET Framework")
+        if sql_eps:
+            targets.append("SQL Server")
+        action = (
+            f"Patch or upgrade {_join_words(targets)} immediately (use a virtual "
+            "patch/WAF block only as a temporary control). Validate the exact build "
+            "and patch level, disable unused connectors/servlets and management "
+            "features, restrict admin paths, and review logs for prior exploitation "
+            "attempts."
+        )
+        if "CVE-2017-7269" in rce_ids and (iis_eps or dotnet_eps):
+            action += (
+                " Treat CVE-2017-7269 as unverified until the actual IIS/OS version "
+                "is confirmed (the KEV entry is specific to IIS 6.0)."
+            )
+        paths.append({
+            "severity": "Critical",
+            "title": "1. Remote code execution through outdated web or database platforms",
+            "affected": affected,
+            "how": how,
+            "action": action,
+        })
+
+    # 2) Broad multi-service hosts / exposed management services.
+    exposed = facts["exposed_findings"]
+    if exposed:
+        by_host = defaultdict(list)
+        for finding in exposed:
+            by_host[str(finding.get("IP") or "")].append(finding)
+        top_ip, _ = max(
+            by_host.items(),
+            key=lambda item: (len(item[1]), len(hosts.get(item[0], {}).get("ports", []))),
+        )
+        host = hosts.get(top_ip, {})
+        port_labels = []
+        for row in host.get("rows", []):
+            port = str(row.get("Port") or "").strip()
+            service = str(row.get("Service") or "").strip()
+            product = str(row.get("Product") or "").strip()
+            label = f"{port}/{service}" if service else port
+            if product:
+                label += f" ({product})"
+            port_labels.append(label)
+        affected = (
+            f"Host {top_ip} has {len(host.get('ports', []))} open port(s): "
+            + ", ".join(port_labels)
+            + f". {len(exposed)} exposed-service finding(s) were recorded across "
+            + f"{len(by_host)} host(s)."
+        )
+        service_ports = defaultdict(set)
+        for row in host.get("rows", []):
+            service = str(row.get("Service") or "").lower()
+            if service:
+                service_ports[service].add(str(row.get("Port") or "").strip())
+        reasons = []
+        clear_text = [
+            name for name in ("telnet", "ftp", "ldap") if name in service_ports
+        ]
+        if clear_text:
+            reasons.append(
+                "clear-text administration or directory protocols ("
+                f"{', '.join(name.upper() for name in clear_text)}) expose credentials "
+                "to network capture"
+            )
+        database_labels = []
+        for name in ("ms-sql-s", "mysql", "oracle", "postgresql"):
+            if name in service_ports:
+                database_labels.append(
+                    f"{name} on {', '.join(sorted(service_ports[name]))}"
+                )
+        if database_labels:
+            reasons.append(
+                "directly reachable database services ("
+                + "; ".join(database_labels)
+                + ") invite credential attacks and exploitation of unpatched engines"
+            )
+        if "microsoft-ds" in service_ports or any(
+            str(f.get("Category") or "").lower() == "smb configuration"
+            for f in host.get("findings", [])
+        ):
+            reasons.append(
+                "SMB is exposed with signing not required, enabling relay and tampering"
+            )
+        remote_labels = []
+        for name in ("ssh", "vnc"):
+            if name in service_ports:
+                remote_labels.append(
+                    f"{name.upper()} on {', '.join(sorted(service_ports[name]))}"
+                )
+        if remote_labels:
+            reasons.append(
+                "remote administration is reachable ("
+                + "; ".join(remote_labels)
+                + "); VNC relies on a single password and legacy SSH algorithms were flagged"
+            )
+        if "elasticsearch" in service_ports:
+            reasons.append(
+                "Elasticsearch is exposed; the anonymous probe did not confirm open "
+                "access, but an unauthenticated API is still a risk"
+            )
+        if "socks5" in service_ports:
+            reasons.append("an open SOCKS5 proxy can be abused for pivoting")
+        if not reasons:
+            reasons = [
+                SERVICE_RISK_TEXT[name]
+                for name in sorted(service_ports) if name in SERVICE_RISK_TEXT
+            ]
+        how = (
+            "Multiple independent management and data services are reachable from the "
+            "scanned address space: " + "; ".join(reasons) + ". An attacker can try "
+            "weak or reused credentials, capture clear-text credentials where present, "
+            "or relay/tamper with unsigned SMB traffic; any single weak password can "
+            "lead to remote access and a pivot into the internal network."
+        )
+        action = (
+            "Immediately restrict management and database ports to a VPN, bastion "
+            "host or trusted admin ranges. Disable clear-text protocols where "
+            "possible, require SMB signing, enforce strong unique credentials and "
+            "MFA, and alert on authentication failures and new remote sessions. "
+            "Segment this host from other internal systems until the services are "
+            "reviewed."
+        )
+        paths.append({
+            "severity": "High",
+            "title": f"2. Broad multi-service exposure on {top_ip}",
+            "affected": affected,
+            "how": how,
+            "action": action,
+        })
+
+    # 3) TLS / certificate weaknesses.
+    tls = facts["tls_findings"]
+    if tls:
+        grouped = defaultdict(list)
+        for finding in tls:
+            grouped[str(finding.get("Finding") or "TLS issue")].append(
+                f"{finding.get('IP')}:{finding.get('Port')}"
+            )
+        summary_parts = []
+        for name, endpoints in sorted(
+            grouped.items(),
+            key=lambda item: (-len(item[1]), item[0]),
+        ):
+            summary_parts.append(f"{name} ({len(endpoints)} endpoint(s))")
+        expired_eps = [
+            f"{f.get('IP')}:{f.get('Port')}" for f in tls
+            if "expired" in str(f.get("Finding") or "").lower()
+        ]
+        affected = "; ".join(summary_parts) + "."
+        if expired_eps:
+            affected += " Expired certificate endpoint(s): " + _short_endpoints(expired_eps) + "."
+        how = (
+            "Legacy TLS versions and expired/self-signed certificates weaken the "
+            "transport layer. A network attacker can downgrade or intercept "
+            "sessions, steal credentials/session cookies, or present a certificate "
+            "that users have been trained to click through. This does not usually "
+            "give direct code execution, but it enables phishing and credential "
+            "reuse against the same management interfaces."
+        )
+        action = (
+            "Replace expired certificates, stop using self-signed certificates on "
+            "internet-facing services, disable TLS 1.0/1.1, and enable modern "
+            "cipher suites and HSTS at the reverse proxy or load balancer."
+        )
+        paths.append({
+            "severity": "Medium",
+            "title": "3. Legacy TLS and certificate failures",
+            "affected": affected,
+            "how": how,
+            "action": action,
+        })
+
+    # 4) Risky HTTP methods / web hardening.
+    http_conf = [
+        f for f in data["findings"]
+        if str(f.get("Category") or "") == "HTTP configuration"
+    ]
+    if http_conf:
+        risky = [
+            f for f in http_conf
+            if "risky http methods" in str(f.get("Finding") or "").lower()
+        ]
+        eps = [f"{f.get('IP')}:{f.get('Port')}" for f in risky]
+        affected = (
+            f"{len(http_conf)} HTTP configuration issue(s) were recorded"
+            + (f"; {len(risky)} endpoint(s) advertise risky methods (for example TRACE): "
+               + _short_endpoints(eps) if eps else "")
+            + "."
+        )
+        how = (
+            "Advertised methods such as TRACE can enable cross-site tracing and "
+            "method abuse, while missing security headers make client-side attacks "
+            "such as clickjacking and cross-site scripting easier."
+        )
+        action = (
+            "Disable TRACE and any unused WebDAV/write methods at the web server "
+            "or reverse proxy, and add CSP, X-Content-Type-Options, X-Frame-Options, "
+            "Referrer-Policy and Strict-Transport-Security headers centrally."
+        )
+        paths.append({
+            "severity": "Medium",
+            "title": "4. HTTP method and header hardening gaps",
+            "affected": affected,
+            "how": how,
+            "action": action,
+        })
+
+    # 5) Exposed sensitive files or admin consoles (if any path probe hit).
+    if facts["web_exposure"]:
+        grouped = defaultdict(list)
+        for finding in facts["web_exposure"]:
+            grouped[str(finding.get("Finding") or "Web exposure")].append(
+                f"{finding.get('IP')}:{finding.get('Port')}"
+            )
+        affected = "; ".join(
+            f"{name} ({_short_endpoints(eps, 4)})" for name, eps in sorted(grouped.items())
+        ) + "."
+        how = (
+            "Exposed repository metadata, environment files or admin consoles give "
+            "an attacker credentials or a management foothold without needing a "
+            "software exploit. No credentials were submitted during this assessment."
+        )
+        action = (
+            "Remove sensitive files from web roots, block dotfiles, restrict admin "
+            "consoles to trusted networks, and rotate any secrets that may have "
+            "been exposed."
+        )
+        paths.append({
+            "severity": "High",
+            "title": "5. Sensitive files or admin consoles reachable",
+            "affected": affected,
+            "how": how,
+            "action": action,
+        })
+
+    return paths
+
+
+FONT_BODY = "Helvetica"
+FONT_BOLD = "Helvetica-Bold"
+FONT_MONO = "Courier"
+
+
+def _ensure_fonts():
+    global FONT_BODY, FONT_BOLD, FONT_MONO
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    if "ReportSans" in pdfmetrics.getRegisteredFontNames():
+        FONT_BODY, FONT_BOLD, FONT_MONO = "ReportSans", "ReportSans-Bold", "ReportMono"
+        return
+
+    font_dir = Path("/usr/share/fonts/truetype/dejavu")
+    files = {
+        "ReportSans": font_dir / "DejaVuSans.ttf",
+        "ReportSans-Bold": font_dir / "DejaVuSans-Bold.ttf",
+        "ReportMono": font_dir / "DejaVuSansMono.ttf",
+    }
+    if all(path.is_file() for path in files.values()):
+        for name, path in files.items():
+            pdfmetrics.registerFont(TTFont(name, str(path)))
+        pdfmetrics.registerFontFamily(
+            "ReportSans", normal="ReportSans", bold="ReportSans-Bold",
+            italic="ReportSans", boldItalic="ReportSans-Bold",
+        )
+        FONT_BODY, FONT_BOLD, FONT_MONO = "ReportSans", "ReportSans-Bold", "ReportMono"
+    else:
+        FONT_BODY, FONT_BOLD, FONT_MONO = "Helvetica", "Helvetica-Bold", "Courier"
+
+
+def _styles():
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.enums import TA_LEFT
+
+    _ensure_fonts()
+    alignment = TA_LEFT
+    text_color = "#1F2937"
+    return {
+        "title": ParagraphStyle(
+            "title", fontName=FONT_BOLD, fontSize=19, leading=23,
+            textColor="#FFFFFF", alignment=alignment, spaceAfter=2,
+        ),
+        "title_sub": ParagraphStyle(
+            "title_sub", fontName=FONT_BODY, fontSize=9.0, leading=12,
+            textColor="#DCE6F5", alignment=alignment, spaceAfter=0,
+        ),
+        "eyebrow": ParagraphStyle(
+            "eyebrow", fontName=FONT_BOLD, fontSize=7.5, leading=9,
+            textColor="#93C5FD", alignment=alignment, spaceAfter=3,
+        ),
+        "h2": ParagraphStyle(
+            "h2", fontName=FONT_BOLD, fontSize=13, leading=16,
+            textColor="#12213F", alignment=alignment, spaceBefore=10, spaceAfter=5,
+            keepWithNext=1,
+        ),
+        "h3": ParagraphStyle(
+            "h3", fontName=FONT_BOLD, fontSize=9.8, leading=12.5,
+            textColor="#1E3A5F", alignment=alignment, spaceBefore=6, spaceAfter=2.5,
+            keepWithNext=1,
+        ),
+        "body": ParagraphStyle(
+            "body", fontName=FONT_BODY, fontSize=8.9, leading=12.1,
+            textColor=text_color, alignment=alignment, spaceAfter=4,
+        ),
+        "bullet": ParagraphStyle(
+            "bullet", fontName=FONT_BODY, fontSize=8.9, leading=12.1,
+            textColor=text_color, alignment=alignment, spaceAfter=2,
+            leftIndent=10, bulletIndent=1,
+        ),
+        "small": ParagraphStyle(
+            "small", fontName=FONT_BODY, fontSize=7.4, leading=9.6,
+            textColor="#5B6778", alignment=alignment, spaceAfter=3,
+        ),
+        "table_header": ParagraphStyle(
+            "table_header", fontName=FONT_BOLD, fontSize=7.4, leading=9.0,
+            textColor="#FFFFFF", alignment=alignment,
+        ),
+        "table_cell": ParagraphStyle(
+            "table_cell", fontName=FONT_BODY, fontSize=7.4, leading=9.1,
+            textColor=text_color, alignment=alignment,
+        ),
+        "table_cell_small": ParagraphStyle(
+            "table_cell_small", fontName=FONT_BODY, fontSize=6.8, leading=8.5,
+            textColor=text_color, alignment=alignment,
+        ),
+        "table_cell_center": ParagraphStyle(
+            "table_cell_center", fontName=FONT_BODY, fontSize=7.4, leading=9.1,
+            textColor=text_color, alignment=1,
+        ),
+        "kpi_value": ParagraphStyle(
+            "kpi_value", fontName=FONT_BOLD, fontSize=17, leading=19,
+            textColor="#12213F", alignment=alignment,
+        ),
+        "kpi_label": ParagraphStyle(
+            "kpi_label", fontName=FONT_BODY, fontSize=6.9, leading=8.6,
+            textColor="#5B6778", alignment=alignment,
+        ),
+        "box_title": ParagraphStyle(
+            "box_title", fontName=FONT_BOLD, fontSize=9.2, leading=11.5,
+            textColor="#12213F", alignment=alignment,
+        ),
+        "box_body": ParagraphStyle(
+            "box_body", fontName=FONT_BODY, fontSize=8.5, leading=11.3,
+            textColor=text_color, alignment=alignment,
+        ),
+        "box_label": ParagraphStyle(
+            "box_label", fontName=FONT_BOLD, fontSize=7.6, leading=9.2,
+            textColor="#1E3A5F", alignment=alignment,
+        ),
+    }
+
+
+def _esc(value):
+    return escape(str(value if value is not None else ""))
+
+
+def _sev_markup(value):
+    severity = _sev(value) or "Unrated"
+    color = SEVERITY_COLORS.get(severity, "#475569")
+    return _Markup(f'<font color="{color}"><b>{_esc(severity)}</b></font>')
+
+
+def _table(header, rows, widths, styles, *, repeat=True, cell_style="table_cell"):
+    from reportlab.lib import colors
+    from reportlab.platypus import Paragraph, Table, TableStyle
+
+    data = [[Paragraph(_esc(cell), styles["table_header"]) for cell in header]]
+    for row in rows:
+        rendered = []
+        for cell in row:
+            if isinstance(cell, Paragraph):
+                rendered.append(cell)
+            elif isinstance(cell, _Markup):
+                rendered.append(Paragraph(str(cell), styles[cell_style]))
+            else:
+                rendered.append(Paragraph(_esc(cell), styles[cell_style]))
+        data.append(rendered)
+
+    table = Table(data, colWidths=widths, repeatRows=1 if repeat else 0, hAlign="LEFT")
+    commands = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F2A44")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3.2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3.2),
+        ("TOPPADDING", (0, 0), (-1, -1), 2.4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.4),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+    ]
+    table.setStyle(TableStyle(commands))
+    return table
+
+
+def _callout(text, styles, bg="#F1F5F9", border="#94A3B8", width=None):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, Table, TableStyle
+
+    width = width or (A4[0] - 28 * mm)
+    cell = Paragraph(text, styles["box_body"]) if isinstance(text, str) else text
+    table = Table([[cell]], colWidths=[width], hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg)),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor(border)),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    return table
+
+
+def _path_box(path, styles, width):
+    from reportlab.lib import colors
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, Table, TableStyle
+
+    accent = SEVERITY_COLORS.get(_sev(path.get("severity")), "#334155")
+    title = (
+        f'<font color="{accent}"><b>{_esc(_sev(path.get("severity")))}</b></font>'
+        f' &nbsp; {_esc(path.get("title", ""))}'
+    )
+    label_style = styles["box_label"]
+    body_style = styles["box_body"]
+    label_width = 30 * mm
+    rows = [
+        [Paragraph(title, styles["box_title"]), ""],
+        [Paragraph("Affected", label_style),
+         Paragraph(_esc(path.get("affected", "")), body_style)],
+        [Paragraph("How an attacker could use it", label_style),
+         Paragraph(_esc(path.get("how", "")), body_style)],
+        [Paragraph("What to do", label_style),
+         Paragraph(_esc(path.get("action", "")), body_style)],
+    ]
+    table = Table(rows, colWidths=[label_width, width - label_width], hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("SPAN", (0, 0), (-1, 0)),
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F1F5F9")),
+        ("LINEBEFORE", (0, 0), (0, -1), 2.2, colors.HexColor(accent)),
+        ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+        ("INNERGRID", (0, 1), (-1, -1), 0.25, colors.HexColor("#E2E8F0")),
+        ("BACKGROUND", (0, 1), (0, -1), colors.HexColor("#F8FAFC")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.2),
+    ]))
+    return table
+
+
+def _port_issue(row, styles):
+    cves = [part.strip() for part in str(row.get("CVEs") or "").split(";") if part.strip()]
+    findings = [part.strip() for part in str(row.get("Findings") or "").split(";") if part.strip()]
+    parts = []
+    if cves:
+        parts.append("; ".join(cves[:2]) + (f" (+{len(cves) - 2} more)" if len(cves) > 2 else ""))
+    if findings:
+        label = re.sub(r"^\[[^\]]+\]\s*", "", findings[0])
+        parts.append(label)
+    return "; ".join(parts) or "-"
+
+
+def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        KeepTogether, PageBreak, Paragraph, Spacer, Table, TableStyle,
+    )
+
+    content_width = A4[0] - 28 * mm
+    story = []
+    year, month = _report_month(tag)
+    period_label = f"{MONTH_NAMES[month - 1]} {year}"
+    scope_networks = facts["scope_networks"]
+    scope_text = ", ".join(str(n) for n in scope_networks) if scope_networks else "confirmed ASN prefixes"
+    network_addresses = sum(n.num_addresses for n in scope_networks) if scope_networks else 0
+
+    # Title banner.
+    title_box = Table(
+        [[
+            Paragraph("ATTACK SURFACE ASSESSMENT &nbsp;|&nbsp; CONFIDENTIAL", styles["eyebrow"]),
+            "",
+        ], [
+            Paragraph(f"{_esc(asn)} External Attack Surface Report", styles["title"]),
+            "",
+        ], [
+            Paragraph(
+                f"Monthly security report - {_esc(period_label)} &nbsp;|&nbsp; "
+                f"scan tag {_esc(tag)}<br/>Generated {_esc(generated_at)} &nbsp;|&nbsp; "
+                "authorized, non-intrusive assessment of confirmed ASN prefixes only",
+                styles["title_sub"],
+            ),
+            "",
+        ]],
+        colWidths=[content_width],
+        hAlign="LEFT",
+    )
+    title_box.setStyle(TableStyle([
+        ("SPAN", (0, 0), (-1, 0)),
+        ("SPAN", (0, 1), (-1, 1)),
+        ("SPAN", (0, 2), (-1, 2)),
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#12213F")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 12),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+        ("TOPPADDING", (0, 0), (0, 0), 9),
+        ("TOPPADDING", (0, 1), (0, 1), 0),
+        ("TOPPADDING", (0, 2), (0, 2), 2),
+        ("BOTTOMPADDING", (0, 2), (0, 2), 10),
+        ("BOTTOMPADDING", (0, 0), (0, 1), 0),
+    ]))
+    story.append(title_box)
+    story.append(Spacer(1, 7))
+
+    # KPI cards.
+    high_count = facts["findings_by_sev"].get("High", 0)
+    medium_count = facts["findings_by_sev"].get("Medium", 0)
+    critical_cves = facts["cve_by_sev"].get("Critical", 0)
+    cards = [
+        (str(facts["host_count"]), "in-scope hosts with open ports", "#12213F"),
+        (str(facts["endpoint_count"]), "open endpoints (ports)", "#12213F"),
+        (str(facts["findings_total"]),
+         f"findings ({high_count} High / {medium_count} Medium)", "#C2410C"),
+        (str(facts["unique_cves"]),
+         f"unique KEV-matched CVEs ({critical_cves} Critical)", "#B42318"),
+        ("0", "out-of-scope hosts scanned or probed", "#166534"),
+    ]
+    # Wrap each KPI card in its own bordered table for a clean card look.
+    card_gap = 4
+    card_width = (content_width - 4 * card_gap) / 5
+    wrapped_cards = []
+    for value, label, color in cards:
+        card = Table(
+            [[Paragraph(f'<font color="{color}"><b>{_esc(value)}</b></font>', styles["kpi_value"])],
+             [Paragraph(_esc(label), styles["kpi_label"])]],
+            colWidths=[card_width],
+        )
+        card.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+            ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+            ("LINEABOVE", (0, 0), (-1, 0), 2.0, colors.HexColor(color)),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (0, 0), 6),
+            ("BOTTOMPADDING", (0, 0), (0, 0), 0),
+            ("TOPPADDING", (0, 1), (0, 1), 0),
+            ("BOTTOMPADDING", (0, 1), (0, 1), 5),
+        ]))
+        wrapped_cards.append(card)
+    card_row = []
+    card_widths = []
+    for index, card in enumerate(wrapped_cards):
+        if index:
+            card_row.append(Spacer(card_gap, 1))
+            card_widths.append(card_gap)
+        card_row.append(card)
+        card_widths.append(card_width)
+    cards_table = Table([card_row], colWidths=card_widths, hAlign="LEFT")
+    cards_table.setStyle(TableStyle([
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story.append(cards_table)
+    story.append(Spacer(1, 4))
+    story.append(Paragraph(
+        "Scope: only the confirmed ASN prefixes were port-scanned, probed and "
+        "matched against vulnerabilities. Out-of-scope DNS answers are recorded "
+        "for review only and are never contacted.", styles["small"]))
+    story.append(Spacer(1, 2))
+
+    # Executive summary.
+    story.append(Paragraph("Executive summary", styles["h2"]))
+    primary_hosts = sorted(
+        facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
+    )[:3]
+    primary_text = "; ".join(
+        f"{h['ip']} ({len(h['ports'])} port(s), {len(h['cves'])} CVE(s))"
+        for h in primary_hosts
+    ) or "none identified"
+    matched_stacks = _matched_stack_names(facts)
+    high_cves = [
+        row for row in facts["cve_rows"]
+        if _sev(row.get("Severity")) in ("Critical", "High")
+    ]
+    priority_steps = []
+    if high_cves:
+        stack_suffix = (
+            f" on {_join_words(matched_stacks)}" if matched_stacks else ""
+        )
+        priority_steps.append(
+            f"validate and patch the {len(high_cves)} Critical/High KEV candidate "
+            f"CVE(s){stack_suffix}"
+        )
+    if facts["exposed_hosts"]:
+        priority_steps.append(
+            f"restrict exposed management/database services on "
+            f"{len(facts['exposed_hosts'])} host(s) to trusted admin networks"
+        )
+    if facts["tls_findings"]:
+        priority_steps.append("replace expired certificates and disable legacy TLS")
+    if facts["web_exposure"]:
+        priority_steps.append("remove exposed sensitive files or admin consoles")
+    top_priority_text = "; ".join(priority_steps) or (
+        "review the findings and matched KEV candidates in this report"
+    )
+    summary_bullets = [
+        f"<b>Exposure:</b> {facts['host_count']} in-scope host(s) expose "
+        f"{facts['endpoint_count']} open endpoint(s). The highest-risk hosts are "
+        f"{primary_text}.",
+        f"<b>Findings:</b> {facts['findings_total']} non-intrusive exposure findings "
+        f"({facts['findings_by_sev'].get('High', 0)} High, "
+        f"{facts['findings_by_sev'].get('Medium', 0)} Medium, "
+        f"{facts['findings_by_sev'].get('Low', 0)} Low, "
+        f"{facts['findings_by_sev'].get('Info', 0)} Info). "
+        f"{len(facts['tls_findings'])} relate to TLS/certificates and "
+        f"{len(facts['exposed_findings'])} to exposed management/database services.",
+        f"<b>Vulnerabilities:</b> {facts['match_rows']} KEV match(es) "
+        "(product- or technology-level) collapse to "
+        f"{facts['unique_cves']} unique CVE(s): "
+        f"{facts['cve_by_sev'].get('Critical', 0)} Critical, "
+        f"{facts['cve_by_sev'].get('High', 0)} High, "
+        f"{facts['cve_by_sev'].get('Medium', 0)} Medium. "
+        "Validate the exact build/patch level before treating any match as exploitable.",
+        f"<b>Top priorities:</b> {_esc(top_priority_text)}.",
+        f"<b>Scope assurance:</b> {facts['in_scope_names']} in-scope DNS mapping record(s); "
+        f"{facts['external_names']} hostname mapping(s) resolve outside {_esc(asn)} "
+        "and were saved for review only - never port-scanned, probed or "
+        "vulnerability-matched.",
+    ]
+    for bullet in summary_bullets:
+        story.append(Paragraph(bullet, styles["bullet"], bulletText="-"))
+
+    # Scope and method.
+    story.append(Paragraph("Scope, method and data quality", styles["h2"]))
+    data_notes = []
+    if "CVE-2017-7269" in facts["cve_by_id"]:
+        data_notes.append(
+            "CVE-2017-7269 is specific to IIS 6.0 on Windows Server 2003 R2; the "
+            "affected endpoints are likely false positives unless that legacy build "
+            "is confirmed."
+        )
+    if "CVE-2020-0618" in facts["cve_by_id"]:
+        data_notes.append(
+            "CVE-2020-0618 requires SQL Server Reporting Services, which an open "
+            "SQL Server port does not confirm."
+        )
+    method_bullets = [
+        f"<b>Authorized scope:</b> {_esc(asn)} - {_esc(scope_text)}"
+        + (f" ({network_addresses} IPv4 address(es))." if network_addresses else "."),
+        "<b>Checks performed:</b> port discovery, service/version detection, TLS "
+        "certificate and protocol checks, one HTTP GET for sensitive paths and admin "
+        "consoles, OPTIONS method discovery, and single read-only protocol probes for "
+        "Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet, Kubernetes, "
+        "VNC, SSH and SMB.",
+        "<b>Defensive only:</b> no exploits, brute force, credential submission or "
+        "write operations were used. WAF/EDR testing and vulnerability confirmation "
+        "require separate authorization.",
+        "<b>Vulnerability source:</b> CISA Known Exploited Vulnerabilities (KEV) with "
+        "NVD CVSS scores. KEV matching is product/family-level (no version ranges); "
+        "a match is a candidate that must be verified against the vendor advisory. "
+        "ASP.NET/IIS detections are matched from observed HTTP headers/banners to the "
+        "relevant .NET Framework/IIS KEV entries; these technology-level matches need "
+        "confirmation of the exact build and used application features.",
+    ]
+    if data_notes:
+        method_bullets.append(
+            "<b>Data quality note:</b> " + " ".join(_esc(note) for note in data_notes)
+        )
+    for bullet in method_bullets:
+        story.append(Paragraph(bullet, styles["bullet"], bulletText="-"))
+
+    # Findings / severity overview.
+    story.append(Paragraph("Attack surface at a glance", styles["h2"]))
+
+    def overview_rows(counts, severities):
+        rows = []
+        for severity in severities:
+            rows.append([_sev_markup(severity), str(counts.get(severity, 0))])
+        for key in sorted(
+            value for value in counts if value not in severities and counts.get(value)
+        ):
+            rows.append([_sev_markup(key), str(counts.get(key, 0))])
+        rows.append([_Markup("<b>Total</b>"), _Markup(f"<b>{sum(counts.values())}</b>")])
+        return rows
+
+    overview_tables = [
+        _table(
+            ["Findings by severity", "Count"],
+            overview_rows(facts["findings_by_sev"], list(SEVERITIES)),
+            [44 * mm, 14 * mm], styles, repeat=False,
+        ),
+        _table(
+            ["Unique KEV CVEs", "Count"],
+            overview_rows(facts["cve_by_sev"], ["Critical", "High", "Medium", "Low"]),
+            [44 * mm, 14 * mm], styles, repeat=False,
+        ),
+        _table(
+            ["Open endpoints", "Count"],
+            overview_rows(facts["port_sev"], ["Critical", "High", "Medium", "Low", "Info"]),
+            [44 * mm, 14 * mm], styles, repeat=False,
+        ),
+    ]
+    for table in overview_tables:
+        table.setStyle(TableStyle([
+            ("ALIGN", (1, 1), (1, -1), "RIGHT"),
+            ("TOPPADDING", (0, 0), (-1, -1), 1.9),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1.9),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3.0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3.0),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+        ]))
+    overview = Table(
+        [[overview_tables[0], Spacer(4 * mm, 1), overview_tables[1],
+          Spacer(4 * mm, 1), overview_tables[2]]],
+        colWidths=[58 * mm, 4 * mm, 58 * mm, 4 * mm, 58 * mm],
+        hAlign="LEFT",
+    )
+    overview.setStyle(TableStyle([
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story.append(overview)
+    story.append(Spacer(1, 2))
+    story.append(Paragraph(
+        f"Endpoint ratings cover all {facts['port_count']} open endpoint(s) and inherit "
+        "product- or technology-level CVE candidates; they are review leads, not "
+        "proof of exploitability.",
+        styles["small"],
+    ))
+
+    # Exposed services table.
+    if facts["exposed_findings"]:
+        story.append(Paragraph("Exposed services requiring network restriction", styles["h3"]))
+        grouped = defaultdict(list)
+        for finding in facts["exposed_findings"]:
+            grouped[str(finding.get("Finding") or "Exposed service")].append(
+                (str(finding.get("Severity") or ""), f"{finding.get('IP')}:{finding.get('Port')}")
+            )
+        rows = []
+        for name, items in sorted(
+            grouped.items(),
+            key=lambda item: (
+                min(SEVERITY_RANK.get(_sev(sev), 9) for sev, _ in item[1]),
+                item[0],
+            ),
+        ):
+            severity = min((sev for sev, _ in items), key=lambda s: SEVERITY_RANK.get(_sev(s), 9))
+            endpoints = [ep for _, ep in items]
+            rows.append([
+                _esc(name),
+                _sev_markup(severity),
+                str(len(items)),
+                _short_endpoints(endpoints, 6),
+            ])
+        story.append(_table(
+            ["Finding", "Severity", "Endpoints", "Where"],
+            rows, [48 * mm, 18 * mm, 20 * mm, 96 * mm], styles,
+        ))
+        story.append(Spacer(1, 3))
+
+    # Host tables.
+    story.append(Paragraph("Hosts to review first", styles["h3"]))
+    story.append(Paragraph(
+        "Top hosts by KEV/finding score, plus the broadest service host and the "
+        "host(s) serving Tomcat.", styles["small"],
+    ))
+    ranked_hosts = sorted(
+        facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
+    )
+    review_hosts = list(ranked_hosts[:8])
+    seen_hosts = {host["ip"] for host in review_hosts}
+
+    def include_host(candidate):
+        if candidate and candidate["ip"] not in seen_hosts:
+            review_hosts.append(candidate)
+            seen_hosts.add(candidate["ip"])
+
+    broadest_hosts = sorted(
+        facts["hosts"].values(),
+        key=lambda h: (-len(h["ports"]), -h["score"], _ip_key(h["ip"])),
+    )
+    if broadest_hosts:
+        include_host(broadest_hosts[0])
+    tomcat_hosts = [
+        host for host in ranked_hosts
+        if any("tomcat" in str(tech).lower() for tech in host["technologies"])
+    ]
+    if tomcat_hosts:
+        include_host(tomcat_hosts[0])
+    review_hosts.sort(key=lambda h: (-h["score"], _ip_key(h["ip"])))
+
+    host_rows = []
+    for host in review_hosts:
+        sev_counts = host["finding_counts"]
+        tech = ", ".join(sorted(host["technologies"])[:3]) or "-"
+        if len(host["technologies"]) > 3:
+            tech += " ..."
+        top_issues = []
+        if host["cves"]:
+            top_issues.append(f"{len(host['cves'])} CVE(s): " + ", ".join(
+                sorted(host["cves"], key=lambda c: (
+                    SEVERITY_RANK.get(host["cves"][c], 9), c
+                ))[:3]
+            ))
+        if host["findings"]:
+            top_issue = min(
+                host["findings"],
+                key=lambda f: SEVERITY_RANK.get(_sev(f.get("Severity")), 9),
+            )
+            top_issues.append(str(top_issue.get("Finding") or ""))
+        host_rows.append([
+            _esc(host["ip"]),
+            str(len(host["ports"])),
+            _esc(tech),
+            f"{sev_counts.get('High', 0)}H / {sev_counts.get('Medium', 0)}M",
+            _esc("; ".join(top_issues)),
+        ])
+    story.append(_table(
+        ["Host", "Ports", "Observed technologies", "Findings", "Why it matters"],
+        host_rows, [24 * mm, 12 * mm, 52 * mm, 17 * mm, 77 * mm], styles,
+    ))
+    story.append(Spacer(1, 3))
+
+    broad_hosts = sorted(
+        facts["hosts"].values(),
+        key=lambda h: (-len(h["ports"]), _ip_key(h["ip"])),
+    )[:5]
+    if broad_hosts and len(broad_hosts[0]["ports"]) > 2:
+        story.append(Paragraph("Broadest service exposure", styles["h3"]))
+        broad_rows = []
+        for host in broad_hosts:
+            ports = ", ".join(
+                f"{row.get('Port')}/{row.get('Service') or '?'}"
+                for row in host["rows"][:14]
+            )
+            if len(host["rows"]) > 14:
+                ports += f" (+{len(host['rows']) - 14} more)"
+            broad_rows.append([
+                _esc(host["ip"]),
+                str(len(host["ports"])),
+                _esc(ports),
+            ])
+        story.append(_table(
+            ["Host", "Ports", "Observed services"],
+            broad_rows, [24 * mm, 12 * mm, 146 * mm], styles,
+        ))
+        story.append(Spacer(1, 3))
+
+    # Priority attack paths.
+    paths = _build_attack_paths(data, facts)
+    story.append(Paragraph("Where attacks could happen and how", styles["h2"]))
+    story.append(Paragraph(
+        "The paths below translate the observed exposure into concrete attack "
+        "scenarios. They are risk hypotheses derived from banners, findings and "
+        "KEV/NVD data - not proof that an exploit succeeded. No exploitation was "
+        "attempted.", styles["small"],
+    ))
+    for path in paths:
+        story.append(KeepTogether([
+            _path_box(path, styles, content_width),
+            Spacer(1, 4),
+        ]))
+
+    # Vulnerability table.
+    story.append(Paragraph("Matched vulnerabilities (CISA KEV + NVD CVSS)", styles["h2"]))
+    story.append(Paragraph(
+        "One row per unique CVE. 'Endpoints' counts affected IP:port pairs; "
+        "'Matched product' is the scanner detection that caused the match. "
+        "KEV has no version ranges, so every row needs the verification step "
+        "shown in the assessment column before it is treated as exploitable.",
+        styles["small"],
+    ))
+    vuln_table_rows = []
+    for row in facts["cve_rows"]:
+        cve = str(row.get("CVE") or "")
+        severity = _sev(row.get("Severity")) or "Unknown"
+        cvss = str(row.get("CVSS") or "").strip()
+        ransomware = str(row.get("Ransomware_Use") or "").strip()
+        cve_markup = f"<b>{_esc(cve)}</b>"
+        if ransomware.lower() == "known":
+            cve_markup += '<br/><font color="#B42318"><b>Ransomware: Known</b></font>'
+        sev_cell = _Markup(
+            f"{_sev_markup(severity)}<br/>{_esc(cvss) if cvss else 'n/a'}"
+        )
+        affected = (
+            f"{row.get('Affected_IP_count', '?')} IPs / "
+            f"{row.get('Affected_endpoint_count', '?')} ports"
+        )
+        products = str(row.get("Products") or "").strip() or "not reported"
+        confidence = str(row.get("Confidence") or "").strip()
+        confidence = confidence.replace("; ", " / ")
+        basis = str(row.get("Match_Basis") or "").strip()
+        if "observed" in basis.lower():
+            product_cell = _Markup(
+                f"{_esc(products)}<br/><i>technology match ({_esc(confidence)})</i>"
+            )
+        elif confidence:
+            product_cell = _Markup(
+                f"{_esc(products)}<br/><i>product match ({_esc(confidence)})</i>"
+            )
+        else:
+            product_cell = products
+        assessment = _cve_verification(row)
+        kev_added = str(row.get("Date_Added") or "").strip() or "-"
+        vuln_table_rows.append([
+            _Markup(cve_markup), sev_cell, affected, product_cell,
+            assessment, kev_added,
+        ])
+    story.append(_table(
+        ["CVE", "Severity / CVSS", "Endpoints", "Matched product", "Verification and action", "KEV added"],
+        vuln_table_rows,
+        [29 * mm, 15 * mm, 17 * mm, 30 * mm, 71 * mm, 20 * mm],
+        styles, cell_style="table_cell_small",
+    ))
+
+    # Findings by category.
+    story.append(Paragraph("Findings by category", styles["h2"]))
+    category_rows = []
+    for category, count in sorted(
+        facts["findings_by_cat"].items(), key=lambda item: (-item[1], item[0])
+    ):
+        sev_counts = facts["cat_sev"][category]
+        examples = []
+        for finding in data["findings"]:
+            if str(finding.get("Category") or "Unclassified") == category:
+                text = str(finding.get("Finding") or "")
+                if text and text not in examples:
+                    examples.append(text)
+            if len(examples) >= 2:
+                break
+        category_rows.append([
+            _esc(category), str(count),
+            str(sev_counts.get("High", 0)), str(sev_counts.get("Medium", 0)),
+            str(sev_counts.get("Low", 0)), str(sev_counts.get("Info", 0)),
+            _esc("; ".join(examples)),
+        ])
+    story.append(_table(
+        ["Category", "Total", "High", "Medium", "Low", "Info", "Example findings"],
+        category_rows,
+        [32 * mm, 10 * mm, 10 * mm, 14 * mm, 10 * mm, 10 * mm, 96 * mm],
+        styles,
+    ))
+
+    # Recommendations.
+    story.append(Paragraph("Recommended remediation plan", styles["h2"]))
+    immediate = []
+    if high_cves:
+        top_ids = [str(row.get("CVE") or "") for row in high_cves[:6]]
+        stack_text = _join_words(matched_stacks) if matched_stacks else "affected software"
+        suffix = (
+            f" (+{len(high_cves) - len(top_ids)} more)"
+            if len(high_cves) > len(top_ids) else ""
+        )
+        immediate.append(
+            f"Validate and patch the {len(high_cves)} Critical/High KEV candidate "
+            f"CVE(s) affecting {stack_text}: " + ", ".join(top_ids) + suffix + ". "
+            "Record the actual OS, runtime and application build/patch level; banners "
+            "such as CLR 4.0.30319 do not show patch status."
+        )
+    if facts["exposed_findings"]:
+        exposed_names = sorted({
+            str(f.get("Finding") or "").strip()
+            for f in facts["exposed_findings"]
+            if str(f.get("Finding") or "").strip()
+        })
+        clear_text = any(
+            word in name.lower()
+            for name in exposed_names
+            for word in ("telnet", "ftp", "ldap")
+        )
+        immediate.append(
+            "Restrict the exposed management/database services to trusted admin "
+            f"networks (VPN/bastion): {_short_values(exposed_names, 6)}."
+            + (
+                " Rotate credentials that may have crossed clear-text services "
+                "(Telnet/FTP/LDAP) and disable legacy remote administration where possible."
+                if clear_text else ""
+            )
+        )
+    if facts["tls_findings"]:
+        immediate.append(
+            "Replace expired or self-signed certificates and disable legacy TLS "
+            "1.0/1.1 on internet-facing services; terminate TLS on a centrally "
+            "managed proxy where possible."
+        )
+    if any("TRACE" in str(f.get("Evidence") or "") for f in data["findings"]):
+        immediate.append(
+            "Disable HTTP TRACE and other unused write methods at the web server or "
+            "reverse-proxy layer."
+        )
+    if not immediate:
+        immediate.append(
+            "Review the findings and matched KEV candidates in this report and assign "
+            "owners for validation."
+        )
+    if high_cves:
+        short_term = [
+            "Confirm or close every KEV candidate against the vendor advisory; "
+            "product- and technology-level matches are not proof that the detected "
+            "build is exploitable."
+        ]
+    else:
+        short_term = []
+    special_notes = []
+    if "CVE-2017-7269" in facts["cve_by_id"]:
+        special_notes.append("CVE-2017-7269 is IIS 6.0 / Server 2003 R2-specific")
+    if "CVE-2020-0618" in facts["cve_by_id"]:
+        special_notes.append("CVE-2020-0618 requires SQL Server Reporting Services")
+    if special_notes:
+        short_term.append(
+            "Run false-positive checks first for " + "; ".join(special_notes) + "."
+        )
+    short_term.extend([
+        "Remove software version disclosure (X-Powered-By, X-AspNet-Version, "
+        "X-AspNetMvc-Version, verbose Server headers), disable unused HTTP methods, "
+        "and add the missing security headers centrally.",
+        "Require SMB signing, replace Telnet/FTP/LDAP clear-text administration "
+        "with encrypted alternatives, and enforce MFA on remote administration "
+        "where supported.",
+        "Review VNC, remote-desktop and database authentication settings; use "
+        "strong unique passwords and network allow-lists.",
+    ])
+    ninety_days = [
+        "Segment internet-facing web servers, database servers and management "
+        "services into separate network zones with deny-by-default ACLs.",
+        "Retire unsupported legacy platforms (for example IIS 7.5/8.5 and old .NET "
+        "Framework builds) and establish a recurring patch SLA plus this monthly "
+        "attack-surface review.",
+        "Retain and review authentication, WAF and database logs for indicators "
+        "of exploitation or credential stuffing.",
+    ]
+    for heading, items in (
+        ("Immediate (0-7 days)", immediate),
+        ("Short term (30 days)", short_term),
+        ("Structural (90 days)", ninety_days),
+    ):
+        story.append(Paragraph(heading, styles["h3"]))
+        for index, text in enumerate(items, 1):
+            story.append(Paragraph(_esc(text), styles["bullet"], bulletText=f"{index}."))
+
+    # Appendix: full endpoint inventory.
+    story.append(PageBreak())
+    story.append(Paragraph("Appendix A - Full open endpoint inventory", styles["h2"]))
+    story.append(Paragraph(
+        "All in-scope open endpoints observed during the scan, sorted by IP and "
+        "port. Severity is the highest finding/CVE rating for that endpoint.",
+        styles["small"],
+    ))
+    inventory_rows = []
+    for row in sorted(
+        data["ports"],
+        key=lambda r: (_ip_key(r.get("IP")), int(r.get("Port")) if str(r.get("Port") or "").isdigit() else 0),
+    ):
+        product = " ".join(part for part in (
+            str(row.get("Product") or "").strip(), str(row.get("Version") or "").strip()
+        ) if part) or "-"
+        service = str(row.get("Service") or "-").strip()
+        port = str(row.get("Port") or "").strip()
+        severity = _sev(row.get("Severity"))
+        inventory_rows.append([
+            str(row.get("IP") or ""), port, service, product,
+            _sev_markup(severity) if severity else "-",
+            _port_issue(row, styles),
+        ])
+    story.append(_table(
+        ["IP", "Port", "Service", "Product / version", "Severity", "Top finding / CVE"],
+        inventory_rows,
+        [23 * mm, 10 * mm, 20 * mm, 36 * mm, 17 * mm, 76 * mm],
+        styles, cell_style="table_cell_small",
+    ))
+    story.append(Spacer(1, 6))
+    story.append(_callout(
+        "<b>How to use this report:</b> the executive summary and attack paths "
+        "are written for management; the vulnerability table and Appendix A are "
+        "the technical backing. KEV matches without version ranges are candidates "
+        "to validate, not confirmed exploitable vulnerabilities. Findings come from "
+        "single, non-invasive checks; absence of a finding does not prove absence "
+        "of a weakness.",
+        styles, width=content_width,
+    ))
+
+    return story
+
+
+def build_report(reports_dir, tag, asn, networks=None, output_path=None, generated_at=None):
+    """Generate the PDF report from CSV data and return the output path."""
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import mm
+        from reportlab.platypus import BaseDocTemplate, PageTemplate, Frame
+    except ImportError as exc:  # pragma: no cover - dependency error path
+        raise RuntimeError(
+            "reportlab is required for the PDF report. Run: "
+            ".venv/bin/pip install -r requirements.txt"
+        ) from exc
+
+    reports_dir = Path(reports_dir)
+    output_path = Path(output_path) if output_path else default_report_path(reports_dir, tag, asn)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    data = load_report_data(reports_dir, tag)
+    scope_networks = _normalize_networks(networks)
+    validate_scope(data, scope_networks)
+    facts = build_facts(data, scope_networks)
+    styles = _styles()
+    generated_at = generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    story = _build_story(
+        data, facts, styles, tag=tag, asn=asn, networks=scope_networks,
+        generated_at=generated_at,
+    )
+
+    page_width, page_height = A4
+    left = right = 14 * mm
+    top = 19 * mm
+    bottom = 16 * mm
+    frame = Frame(left, bottom, page_width - left - right, page_height - top - bottom, id="main")
+    header_text = f"{asn} Attack Surface Report - {tag}"
+
+    def decorate(canvas, doc):
+        canvas.saveState()
+        canvas.setFont(FONT_BODY, 7.2)
+        canvas.setFillColor(colors.HexColor("#5B6778"))
+        if doc.page > 1:
+            canvas.drawString(left, page_height - 10.5 * mm, header_text)
+            canvas.drawRightString(page_width - right, page_height - 10.5 * mm, "Confidential - Internal")
+            canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+            canvas.setLineWidth(0.4)
+            canvas.line(left, page_height - 12.5 * mm, page_width - right, page_height - 12.5 * mm)
+        canvas.drawString(
+            left, 8.5 * mm,
+            "Authorized, non-intrusive in-scope checks only. Findings are review leads, not proof of exploitability.",
+        )
+        canvas.drawRightString(page_width - right, 8.5 * mm, f"Page {doc.page}")
+        canvas.restoreState()
+
+    doc = BaseDocTemplate(
+        str(output_path), pagesize=A4,
+        leftMargin=left, rightMargin=right, topMargin=top, bottomMargin=bottom,
+        title=f"{asn} External Attack Surface Report - {tag}",
+        author="ASN Recon",
+        subject="Monthly attack surface assessment (in-scope ASN only)",
+    )
+    doc.addPageTemplates([
+        PageTemplate(id="main", frames=[frame], onPage=decorate)
+    ])
+    doc.build(story)
+    return output_path
+
+
+def parse_cidrs(text):
+    if not text:
+        return []
+    return [
+        ipaddress.ip_network(part.strip(), strict=False)
+        for part in str(text).split(",") if part.strip()
+    ]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Build one consolidated PDF attack-surface report from a scan tag"
+    )
+    parser.add_argument("--tag", required=True, help="Scan tag, for example AS62367_20261224_162034")
+    parser.add_argument("--asn", default="AS62367", help="ASN label shown in the report")
+    parser.add_argument("--cidrs", help="Comma-separated confirmed scope prefixes for the report")
+    parser.add_argument("--reports-dir", default=str(DEFAULT_REPORTS), help="Directory containing scan reports")
+    parser.add_argument("--output", help="Output PDF path")
+    args = parser.parse_args(argv)
+
+    asn = args.asn.upper()
+    if not asn.startswith("AS"):
+        asn = "AS" + asn
+
+    try:
+        import reportlab  # noqa: F401
+    except ImportError:
+        print(
+            "reportlab is required. Run: .venv/bin/pip install -r requirements.txt",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        path = build_report(
+            Path(args.reports_dir), args.tag, asn,
+            networks=parse_cidrs(args.cidrs), output_path=args.output,
+        )
+    except Exception as exc:
+        print(f"[!] Report generation failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"[+] PDF report: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,3 +2,4 @@ python-dotenv>=1,<2
 dnspython>=2.6,<3
 tldextract>=5.3,<6
 cryptography>=44,<48
+reportlab>=4,<6

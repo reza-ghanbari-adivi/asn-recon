@@ -61,6 +61,7 @@ Useful options:
 | `--refresh-vuln-csv` | Re-download the CISA KEV CSV before matching. |
 | `--skip-vuln-match` | Skip the vulnerability CSV matching report. |
 | `--skip-cvss` | Skip the NVD CVSS score/severity lookup for matched CVEs. |
+| `--pdf-report` | Build one consolidated, management-ready PDF report from this run in `reports/monthly/` (requires `reportlab`). |
 
 1. **Review the initial scope.** The CLI lists the announced IPv4 prefixes and address count. Answer `y` only if authorized to inventory **every listed prefix**. Enter or `n` cancels before port scanning. If your permission covers only a subset, do not use this whole-ASN mode. The default initial size limit is 9,999 addresses.
 
@@ -77,16 +78,49 @@ Useful options:
 
    Findings are review leads, not proof of a vulnerability. Authentication is not brute-forced or bypassed; no credentials are submitted. Results go to `findings_<tag>.csv`. Disable everything with `--skip-checks`, only the protocol probes with `--skip-service-probes`, or only the extra HTTP path/OPTIONS checks with `--skip-web-probes`.
 
-5. **Match services to a vulnerability CSV (in-scope IPs only).** Each in-scope service `Product`/`Version` is matched against the CISA Known Exploited Vulnerabilities (KEV) CSV by vendor and product name. The feed is downloaded once to `state/cisa_kev.csv` and reused; pass `--vuln-csv PATH` to use another CSV or `--refresh-vuln-csv` to re-download. Services outside the confirmed ASN prefixes are never matched, and rows are written only for in-scope endpoints. KEV has no version ranges, so those matches are product-level candidates to verify against the vendor advisory. If the CSV has an `affected_versions` column, version constraints are applied and failures are excluded. Matched CVEs without a severity in the CSV are scored through the NVD API (`Severity`, `CVSS`, `CVSS_Vector`, `Severity_Source`), and missing vulnerability details are filled from NVD (`Description`, `CWE`, `Published`, `Reference`), cached in `state/nvd_cvss_cache.json`. Without an `NVD_API_KEY` the lookup is rate-limited to about one CVE every 6 seconds; with the key it uses about 0.7 seconds per CVE. Results go to `vuln_matches_<tag>.csv` sorted by severity. Disable matching with `--skip-vuln-match` or only the CVSS lookup with `--skip-cvss`.
+5. **Match services to a vulnerability CSV (in-scope IPs only).** Each in-scope service `Product`/`Version` is matched against the CISA Known Exploited Vulnerabilities (KEV) CSV by vendor and product name. Observed ASP.NET/IIS headers and banners are also matched to the relevant `.NET Framework`/IIS KEV entries; those technology-level matches are labelled in `Confidence` and `Match_Basis` and need build/feature confirmation. The feed is downloaded once to `state/cisa_kev.csv` and reused; pass `--vuln-csv PATH` to use another CSV or `--refresh-vuln-csv` to re-download. Services outside the confirmed ASN prefixes are never matched, and rows are written only for in-scope endpoints. KEV has no version ranges, so those matches are product-level candidates to verify against the vendor advisory. If the CSV has an `affected_versions` column, version constraints are applied and failures are excluded. Matched CVEs without a severity in the CSV are scored through the NVD API (`Severity`, `CVSS`, `CVSS_Vector`, `Severity_Source`), and missing vulnerability details are filled from NVD (`Description`, `CWE`, `Published`, `Reference`), cached in `state/nvd_cvss_cache.json`. Without an `NVD_API_KEY` the lookup is rate-limited to about one CVE every 6 seconds; with the key it uses about 0.7 seconds per CVE. Results go to `vuln_matches_<tag>.csv` sorted by severity. Disable matching with `--skip-vuln-match` or only the CVSS lookup with `--skip-cvss`.
 
 6. **Read the primary reports.** The service inventory, hostname/IP map, DNS enrichment, findings, vulnerability matches, and consolidated reports are written before the final review:
    - `ip_summary_<tag>.csv`: one row per in-scope address with PTR/forward-confirmed names, origin ASN/name/prefix/country, open ports, services, technologies, finding counts by severity, matched CVEs with CVSS, full `CVE_Details` (name, description, CWE, ransomware use, action, reference), and the highest severity for that IP;
    - `port_report_<tag>.csv`: one row per open in-scope port with its severity rating, findings, CVEs, max CVSS and vulnerability names;
-   - `vulnerabilities_<tag>.csv`: one row per unique matched CVE with full details (severity, CVSS score/vector, CWE, description, required action, ransomware use, dates, reference) and every affected endpoint.
+   - `vulnerabilities_<tag>.csv`: one row per unique matched CVE with full details (severity, CVSS score/vector, CWE, description, required action, ransomware use, dates, reference) and every affected endpoint;
+   - with `--pdf-report`, `reports/monthly/<ASN>_Attack_Surface_Report_<YYYY-MM>.pdf`: one consolidated, management-ready report built from the CSVs above.
 
    An outside-range flag alone is not evidence of another ASN.
 
 7. **Decide at the end.** For mapped public IPs outside the initial ranges, the CLI queries routing origin using Team Cymru DNS. This discloses candidate IPs to the resolver/service. Same-ASN, unknown, ambiguous, and failed results do not trigger a prompt. If confirmed different-origin mappings remain, the CLI shows them together and asks **once** whether to save a separate review CSV. Enter or `n` skips; `y` saves. Neither answer starts another scan.
+
+## Run the monthly report
+
+`monthly_report.sh` runs one non-interactive authorized assessment, refreshes the CISA KEV feed, re-scores matched CVEs through NVD, and writes **one** consolidated PDF:
+
+    ./monthly_report.sh
+
+It runs the equivalent of:
+
+    .venv/bin/python src/asn_recon.py --asn AS62367 --yes --refresh-vuln-csv --pdf-report
+
+The PDF is written to `reports/monthly/AS62367_Attack_Surface_Report_<YYYY-MM>.pdf` (one file per month, replaced if you re-run in the same month). Set `REPORT_EXPORT_DIR` to also copy it elsewhere, for example the Windows folder used for this project:
+
+    REPORT_EXPORT_DIR=/mnt/c/PHD/asn-recon-AS62367 ./monthly_report.sh
+
+Extra arguments pass through to `src/asn_recon.py`, such as `--rate 1500`, `--ptr-all` or `--ports top1000`.
+
+Rebuild the PDF from an existing scan without touching the network:
+
+    .venv/bin/python src/report.py \
+        --tag AS62367_20261224_162034 --asn AS62367 \
+        --cidrs 87.107.134.0/23,87.107.145.0/24
+
+Schedule it monthly with WSL cron (the distro must be running at the scheduled time):
+
+    crontab -e
+    # m h dom mon dow command
+    0 3 1 * * cd "$HOME/asn-recon-github" && REPORT_EXPORT_DIR=/mnt/c/PHD/asn-recon-AS62367 ./monthly_report.sh >> logs/monthly_cron.log 2>&1
+
+On Windows you can instead use Task Scheduler to run:
+
+    wsl.exe -d kali-linux -- bash -lc "cd ~/asn-recon-github && REPORT_EXPORT_DIR=/mnt/c/PHD/asn-recon-AS62367 ./monthly_report.sh"
 
 ## Reports
 
@@ -100,6 +134,7 @@ Useful options:
 | `ip_summary_<tag>.csv` | One consolidated row per in-scope IP: DNS/origin, open ports, technologies, findings by severity, CVEs/CVSS, `CVE_Details` and highest severity |
 | `port_report_<tag>.csv` | One row per open in-scope port: severity rating, findings, CVEs, max CVSS, vulnerability names |
 | `vulnerabilities_<tag>.csv` | One row per unique matched CVE: severity, CVSS score/vector, CWE, description, action, ransomware use, dates, reference, affected endpoints |
+| `monthly/<ASN>_Attack_Surface_Report_<YYYY-MM>.pdf` | One consolidated PDF report for management: executive summary, scope/method, attack paths, vulnerability table with verification notes, remediation plan, and the full endpoint appendix |
 | `external_origin_review_<tag>.csv` | Hostname, IP, and different origin ASN; written only if you answer `y` at the end |
 
 The tag includes the ASN and a UTC timestamp. The initial inventory is IPv4-only; DNS mappings can include IPv6. Routing origin is not proof of ownership. Results are observations, not a complete list of every service or subdomain.
@@ -116,6 +151,7 @@ The tag includes the ASN and a UTC timestamp. The initial inventory is IPv4-only
 - **NVD severity:** Set `NVD_API_KEY` in `.env` to speed up the CVSS lookup. Scores are cached in `state/nvd_cvss_cache.json`; CVEs without an NVD score keep an empty severity or `Unknown` in the IP summary. KEV is product-level, so verify candidates against the vendor advisory.
 - **Anonymous-access probes:** These are single read-only requests and only positive unauthenticated answers become findings. A service that refuses or requires authentication produces no finding (VNC instead reports an Info finding listing the authentication type it requires). Use `--skip-service-probes` to disable them.
 - **Sensitive-path probes:** Only technology-specific responses produce findings; generic 404/403 responses are ignored. Use `--skip-web-probes` to disable the path/OPTIONS checks.
+- **PDF report missing:** `reportlab` is included in `requirements.txt`; run `pip install -r requirements.txt` and pass `--pdf-report`. Rebuild a report from an existing tag with `src/report.py --tag <tag> --asn <ASN> --cidrs <prefixes>`.
 - **Scope guarantee:** Naabu targets only the confirmed ASN prefixes, Nmap scans only Naabu-discovered addresses filtered by those prefixes, and findings, anonymous-access probes and vulnerability matching each re-check that the IP is inside the confirmed prefixes. Subdomains that resolve outside the ASN (shown in `subdomain_ip_map_<tag>.csv` / `external_origin_review_<tag>.csv`) are passive DNS intelligence only and are never scanned, probed, or vulnerability-matched.
 - **Rate setting:** Use `--rate` or `NAABU_RATE`; `--rate` wins when both are set.
 - **Privacy:** Keep `.env`, `reports/`, and intermediate files under `state/` private. Use synthetic fixtures for demos.

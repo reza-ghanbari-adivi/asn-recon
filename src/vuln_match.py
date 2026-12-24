@@ -218,6 +218,92 @@ def load_vulnerability_records(path):
     return records
 
 
+# Product families that are inferred from observed web technologies when the
+# scanner product string does not match the KEV product directly. For example,
+# IIS serving ASP.NET is reported as "Microsoft IIS httpd" (with ASP.NET
+# headers) while the KEV entry lists ".NET Framework", and the IIS path
+# equivalence KEV entry lists the generic product "Windows" but names IIS in
+# its description.
+IIS_DESCRIPTION_HINTS = ("internet information services", " iis ")
+
+
+def _record_family(record):
+    product_norm = record.get("_norm_product") or normalize(record.get("product"))
+    if product_norm == "net framework" or product_norm.startswith("net framework "):
+        return "dotnet_framework"
+    if product_norm == "windows":
+        text = " " + normalize(
+            str(record.get("name") or "") + " " + str(record.get("description") or "")
+        ) + " "
+        if any(hint in text for hint in IIS_DESCRIPTION_HINTS):
+            return "iis"
+    return ""
+
+
+def web_tech_hints(findings_rows):
+    """Collect observed ASP.NET/IIS technologies from exposure findings."""
+    hints = {}
+
+    for row in findings_rows or []:
+        ip = str(row.get("IP") or "").strip()
+        port = str(row.get("Port") or "").strip()
+        if not ip or not port:
+            continue
+        evidence = " ".join(
+            str(row.get(field) or "")
+            for field in ("Category", "Finding", "Evidence")
+        ).lower()
+        if "asp.net" in evidence or "x-aspnet" in evidence:
+            hints.setdefault((ip, port), set()).add("asp.net")
+        if "microsoft-iis" in evidence or "internet information services" in evidence:
+            hints.setdefault((ip, port), set()).add("iis")
+
+    return hints
+
+
+def _row_tech_tokens(row, tech_hints=None):
+    tokens = set()
+    product_norm = normalize(row.get("Product"))
+    if "asp net" in product_norm or "net framework" in product_norm or "net core" in product_norm:
+        tokens.add("asp.net")
+    if "iis" in product_norm.split() or "internet information services" in product_norm:
+        tokens.add("iis")
+
+    if tech_hints:
+        key = (str(row.get("IP") or "").strip(), str(row.get("Port") or "").strip())
+        tokens.update(tech_hints.get(key, ()))
+
+    return tokens
+
+
+def _tech_match_score(tech, record):
+    """Match IIS/.NET KEV entries to endpoints where those technologies were observed."""
+    family = _record_family(record)
+    if not family or not tech:
+        return None
+
+    if family == "dotnet_framework":
+        if "asp.net" in tech:
+            return {
+                "score": 2.2,
+                "confidence": "Medium",
+                "basis": "observed ASP.NET technology matched .NET Framework product family",
+            }
+        return None
+
+    if family == "iis" and ("iis" in tech or "asp.net" in tech):
+        explicit = "iis" in tech
+        return {
+            "score": 2.0,
+            "confidence": "Medium" if explicit else "Low",
+            "basis": (
+                "observed IIS/ASP.NET technology matched IIS named in advisory description"
+                + ("" if explicit else " (ASP.NET host)")
+            ),
+        }
+    return None
+
+
 def _match_score(product, record):
     """Return match info for an Nmap product against one CSV record, or None."""
     product_norm = normalize(product)
@@ -393,10 +479,17 @@ def _sort_ip(value):
     return address.version, int(address)
 
 
-def match_vulnerabilities(rows, networks, records, source=""):
-    """Match in-scope inventory rows against loaded vulnerability records."""
+def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
+    """Match in-scope inventory rows against loaded vulnerability records.
+
+    Product/version matching is supplemented by observed IIS/ASP.NET
+    technology matching for KEV entries whose product column is generic
+    (``Windows`` or ``.NET Framework``). Those matches are labelled as
+    candidates in ``Match_Basis`` and ``Confidence``.
+    """
     results = {}
     product_cache = {}
+    tech_records = [record for record in records if _record_family(record)]
 
     for row in rows:
         ip = str(row.get("IP") or "")
@@ -405,8 +498,9 @@ def match_vulnerabilities(rows, networks, records, source=""):
             continue
 
         product = str(row.get("Product") or "").strip()
+        tech = _row_tech_tokens(row, tech_hints)
 
-        if not product:
+        if not product and not tech:
             continue
 
         cache_key = product.lower()
@@ -419,10 +513,40 @@ def match_vulnerabilities(rows, networks, records, source=""):
                     matches.append((record, match))
             product_cache[cache_key] = matches
 
+        candidates = {}
+
+        def add_candidate(record, match):
+            previous = candidates.get(record["cve"])
+            if previous is None:
+                candidates[record["cve"]] = (record, match)
+                return
+            better = (
+                match["confidence"] == "High" and previous[1]["confidence"] != "High"
+            ) or (
+                CONFIDENCE_ORDER.get(match["confidence"], 9)
+                < CONFIDENCE_ORDER.get(previous[1]["confidence"], 9)
+            ) or (
+                CONFIDENCE_ORDER.get(match["confidence"], 9)
+                == CONFIDENCE_ORDER.get(previous[1]["confidence"], 9)
+                and match["score"] > previous[1]["score"]
+            )
+            if better:
+                candidates[record["cve"]] = (record, match)
+
+        for record, match in product_cache[cache_key]:
+            add_candidate(record, match)
+
+        if tech:
+            for record in tech_records:
+                match = _tech_match_score(tech, record)
+                if match:
+                    add_candidate(record, match)
+
         version = str(row.get("Version") or "").strip()
         port = row.get("Port", "")
 
-        for record, match in product_cache[cache_key]:
+        for cve in sorted(candidates):
+            record, match = candidates[cve]
             spec = record.get("affected_versions", "")
             version_check = "not_in_csv"
             confidence = match["confidence"]
