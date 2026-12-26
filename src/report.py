@@ -1612,7 +1612,9 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
     )[:3]
     primary_text = "; ".join(
-        f"{h['ip']} ({len(h['ports'])} port(s), {len(h['cves'])} CVE(s))"
+        f"{h['ip']}"
+        + (f" ({', '.join(h['names'])})" if h.get("names") else "")
+        + f" - {len(h['ports'])} port(s), {len(h['cves'])} CVE candidate(s)"
         for h in primary_hosts
     ) or "none identified"
     matched_stacks = _matched_stack_names(facts)
@@ -2046,15 +2048,17 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     # Server-by-server details.
     story.append(Paragraph("Server-by-server findings and vulnerabilities", styles["h2"]))
     story.append(Paragraph(
-        "Every in-scope host with an open port is listed below. For each server the "
-        "table shows its DNS name(s), open ports, directly observed issues, "
-        "applicability-gated vulnerability candidates and any active Nuclei matches. "
-        "'None observed' / 'No candidate CVE' means that class of issue was not "
-        "reported for that server in this run.",
+        "Every in-scope host with an open port is listed below, highest-risk first. "
+        "For each server the table shows its DNS name(s), open ports, directly "
+        "observed issues, applicability-gated vulnerability candidates and any "
+        "active Nuclei matches. 'None observed' / 'No candidate CVE' means that "
+        "class of issue was not reported for that server in this run.",
         styles["small"],
     ))
     server_rows = []
-    for host in sorted(facts["hosts"].values(), key=lambda h: _ip_key(h["ip"])):
+    for host in sorted(
+        facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
+    ):
         if not host["ports"]:
             continue
         names = host.get("names") or []
