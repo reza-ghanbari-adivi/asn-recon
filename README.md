@@ -53,7 +53,8 @@ Useful options:
 | `--rate N` | Naabu packets per second (1-10000). Overrides `NAABU_RATE`; without either, 1000 is used. |
 | `--ports VALUE` | Ports for Naabu: `top1000` (default), `top100`, `all` (every TCP port 1-65535), or a list/range such as `22,80,443,8000-8010`. |
 | `--yes` | Answer the scope confirmation and the final save-review prompt with `y`. Use only for authorized, non-interactive runs. |
-| `--ptr-all` | Also reverse-resolve every address in the confirmed scope (more DNS queries). |
+| `--ptr-all` | Also reverse-resolve every address in the confirmed scope (more DNS queries). Enabled by `monthly_report.sh`. |
+| `--dns-servers LIST` | Comma-separated DNS resolver IPs for PTR and all other lookups. Defaults to Iranian public resolvers (Shecan `178.22.122.100`/`185.51.200.2`, Begzar `185.55.226.26`, TCI `217.218.155.155`/`217.218.127.127`). Overrides `IRAN_DNS_SERVERS`; the system resolver is only used if all configured resolvers time out. |
 | `--skip-checks` | Skip the TLS/HTTP exposure checks and anonymous-access service probes but keep the inventory, DNS and vulnerability reports. |
 | `--skip-service-probes` | Skip only the read-only protocol probes (Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet, Kubernetes, VNC, SSH, SMB). |
 | `--skip-web-probes` | Skip only the extra HTTP sensitive-path, admin-console and OPTIONS method probes. |
@@ -67,7 +68,7 @@ Useful options:
 
 2. **Wait for inventory and enumeration.** Naabu checks its top 1,000 ports profile by default; use `--ports all` to scan every TCP port 1-65535 (much slower: 768 addresses × 65,535 ports is about 50 million probes, so think in hours even at high `--rate`), or pass a custom list/range. Nmap identifies services on discovered endpoints. The CLI extracts candidate domains from observed names, enumerates names through passive sources, and resolves DNS records. It does not port-scan those DNS answers.
 
-3. **DNS enrichment of discovered IPs.** For every in-scope IP with an open port, the CLI records PTR names, forward-confirms each PTR name (A/AAAA), and adds routing origin ASN, prefix, country and AS name through Team Cymru DNS. With `--ptr-all`, it also reverse-resolves every address in the approved prefixes and reports any PTR names found. This is written to `dns_enrichment_<tag>.csv`.
+3. **DNS enrichment of discovered IPs.** DNS lookups use Iranian public resolvers by default (Shecan, Begzar and TCI; override with `--dns-servers` or `IRAN_DNS_SERVERS`), falling back to the system resolver only if all of them fail. For every in-scope IP with an open port, the CLI records PTR names, forward-confirms each PTR name (A/AAAA), and adds routing origin ASN, prefix, country and AS name through Team Cymru DNS. With `--ptr-all` (enabled in `monthly_report.sh`), it reverse-resolves every address in the approved prefixes and records any PTR name found, so an IP with no open ports can still be identified. This is written to `dns_enrichment_<tag>.csv`.
 
 4. **Non-intrusive exposure checks.** For in-scope endpoints only, the CLI performs safe checks that never authenticate, brute-force, or send exploit payloads:
    - flags open ports/services that deserve review (Telnet, FTP, SMB, RDP, databases, Redis, MongoDB, Elasticsearch, Docker/Kubernetes APIs, etc.);
@@ -98,13 +99,13 @@ Useful options:
 
 It runs the equivalent of:
 
-    .venv/bin/python src/asn_recon.py --asn AS62367 --yes --refresh-vuln-csv --pdf-report
+    .venv/bin/python src/asn_recon.py --asn AS62367 --yes --ptr-all --refresh-vuln-csv --pdf-report
 
 The PDF is written to `reports/monthly/AS62367_Attack_Surface_Report_<YYYY-MM>.pdf` (one file per month, replaced if you re-run in the same month). Set `REPORT_EXPORT_DIR` to also copy it elsewhere, for example the Windows folder used for this project:
 
     REPORT_EXPORT_DIR=/mnt/c/PHD/asn-recon-AS62367 ./monthly_report.sh
 
-Extra arguments pass through to `src/asn_recon.py`, such as `--rate 1500`, `--ptr-all` or `--ports top1000`.
+Extra arguments pass through to `src/asn_recon.py`, such as `--rate 1500`, `--dns-servers 178.22.122.100,185.51.200.2` or `--ports top1000`.
 
 Rebuild the PDF from an existing scan without touching the network:
 

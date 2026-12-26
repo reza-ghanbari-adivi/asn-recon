@@ -117,9 +117,92 @@ SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
 FINDING_SEVERITIES = ("High", "Medium", "Low", "Info")
 CVE_SEVERITIES = ("Critical", "High", "Medium", "Low")
 
+# Iranian public DNS resolvers used for PTR (reverse) lookups and all other DNS
+# queries. Override with --dns-servers or IRAN_DNS_SERVERS (comma-separated).
+IRANIAN_DNS_SERVERS = (
+    "178.22.122.100",   # Shecan
+    "185.51.200.2",     # Shecan
+    "185.55.226.26",    # Begzar
+    "217.218.155.155",  # TCI
+    "217.218.127.127",  # TCI
+    "185.55.225.25",    # Begzar backup
+)
+DNS_TIMEOUT_SECONDS = 2
+DNS_LIFETIME_SECONDS = 8
+_dns_servers = list(IRANIAN_DNS_SERVERS)
+_dns_system_fallback = True
+
 
 def fail(message):
     raise RuntimeError(message)
+
+
+def parse_dns_servers(value):
+    """Parse a comma/space separated DNS server list and validate IPs."""
+    if isinstance(value, str):
+        parts = re.split(r"[,\s]+", value.strip())
+    else:
+        parts = [str(item).strip() for item in (value or [])]
+    servers = []
+    for part in parts:
+        if not part:
+            continue
+        try:
+            ipaddress.ip_address(part)
+        except ValueError as exc:
+            raise ValueError(f"Invalid DNS server address: {part}") from exc
+        if part not in servers:
+            servers.append(part)
+    if not servers:
+        raise ValueError("At least one DNS server address is required.")
+    return servers
+
+
+def configure_dns(servers=None, system_fallback=True):
+    """Select the resolvers used by every DNS lookup in this process."""
+    global _dns_servers, _dns_system_fallback
+    if servers is not None:
+        _dns_servers = parse_dns_servers(servers)
+    _dns_system_fallback = bool(system_fallback)
+    return list(_dns_servers)
+
+
+def dns_servers():
+    """Return the currently configured DNS resolver IPs."""
+    return list(_dns_servers)
+
+
+def _build_resolver(nameservers):
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = [str(server) for server in nameservers]
+    resolver.timeout = DNS_TIMEOUT_SECONDS
+    resolver.lifetime = DNS_LIFETIME_SECONDS
+    resolver.search = []
+    return resolver
+
+
+def _build_system_resolver():
+    resolver = dns.resolver.Resolver()
+    resolver.timeout = DNS_TIMEOUT_SECONDS
+    resolver.lifetime = DNS_LIFETIME_SECONDS
+    return resolver
+
+
+def resolve_answers(name, record_type):
+    """Resolve with the configured Iranian DNS, else fall back to system DNS."""
+    resolvers = []
+    if _dns_servers:
+        resolvers.append(lambda: _build_resolver(_dns_servers))
+    if _dns_system_fallback:
+        resolvers.append(_build_system_resolver)
+    for build_resolver in resolvers:
+        try:
+            return list(build_resolver().resolve(name, record_type))
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+            return []
+        except (dns.exception.DNSException, ValueError):
+            continue
+    return []
 
 
 def run_command(args, *, timeout=600, output=False, env=None):
@@ -571,17 +654,10 @@ def nmap_scan(endpoints, networks, tag, scope_label="ASN"):
 
 
 def dns_query(name, record_type):
-    resolver = dns.resolver.Resolver()
-    resolver.lifetime = 3
-    resolver.timeout = 2
-
-    try:
-        return [
-            str(answer).strip().rstrip(".")
-            for answer in resolver.resolve(name, record_type)
-        ]
-    except dns.exception.DNSException:
-        return []
+    return [
+        str(answer).strip().rstrip(".")
+        for answer in resolve_answers(name, record_type)
+    ]
 
 
 def ptr_for_ip(ip):
@@ -801,14 +877,9 @@ def parse_as_name_txt(text):
 
 
 def _txt_answers(query):
-    try:
-        answers = dns.resolver.resolve(query, "TXT", lifetime=4)
-    except (dns.exception.DNSException, ValueError):
-        return []
-
     values = []
 
-    for answer in answers:
+    for answer in resolve_answers(query, "TXT"):
         try:
             values.append(b"".join(answer.strings).decode("ascii"))
         except (UnicodeError, AttributeError):
@@ -1563,6 +1634,13 @@ def main():
         help="Also reverse-resolve every address in the confirmed scope (more DNS queries)",
     )
     parser.add_argument(
+        "--dns-servers",
+        help=(
+            "Comma-separated DNS resolver IPs (default: Iranian public resolvers "
+            "Shecan/Begzar/TCI; overrides IRAN_DNS_SERVERS)"
+        ),
+    )
+    parser.add_argument(
         "--skip-checks",
         action="store_true",
         help="Skip the TLS/HTTP exposure checks and service probes",
@@ -1603,6 +1681,12 @@ def main():
     )
 
     args = parser.parse_args()
+    env_dns_servers = os.getenv("IRAN_DNS_SERVERS", "").strip()
+    try:
+        configure_dns(args.dns_servers or env_dns_servers or None)
+    except ValueError as exc:
+        fail(str(exc))
+    print("[+] DNS resolvers: " + ", ".join(dns_servers()))
     rate = args.rate if args.rate is not None else int(os.getenv("NAABU_RATE", "1000"))
 
     if not 1 <= rate <= 10000:

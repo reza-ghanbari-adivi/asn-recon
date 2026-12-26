@@ -33,6 +33,7 @@ mkdir -p "$ROOT/logs" "$ROOT/reports/monthly"
 "$PYTHON" "$ROOT/src/asn_recon.py" \
     --asn "$ASN" \
     --yes \
+    --ptr-all \
     --refresh-vuln-csv \
     --pdf-report \
     "$@"
