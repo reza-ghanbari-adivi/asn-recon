@@ -54,6 +54,11 @@ try:
 except ImportError:  # executed directly as src/asn_recon.py
     import report as pdf_report
 
+try:
+    from src import nuclei_scan
+except ImportError:  # executed directly as src/asn_recon.py
+    import nuclei_scan
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
@@ -1679,6 +1684,39 @@ def main():
         action="store_true",
         help="Build one consolidated PDF attack-surface report from this run (requires reportlab)",
     )
+    parser.add_argument(
+        "--nuclei",
+        action="store_true",
+        help=(
+            "Also run Nuclei active HTTP templates on in-scope HTTP(S) endpoints "
+            "(conservative profile: intrusive/fuzz/DoS/brute-force/OAST tags excluded)"
+        ),
+    )
+    parser.add_argument(
+        "--nuclei-templates",
+        help="Nuclei templates directory (default: ~/nuclei-templates or NUCLEI_TEMPLATES_DIR)",
+    )
+    parser.add_argument(
+        "--nuclei-tags",
+        default="kev",
+        help=(
+            "Comma-separated Nuclei template tags for --nuclei "
+            "(default: kev; 'all' disables the tag filter - review the "
+            "excluded-tag profile before using it)"
+        ),
+    )
+    parser.add_argument(
+        "--nuclei-rate-limit",
+        type=int,
+        default=50,
+        help="Maximum Nuclei requests per second (default: 50)",
+    )
+    parser.add_argument(
+        "--nuclei-concurrency",
+        type=int,
+        default=15,
+        help="Nuclei template concurrency (default: 15)",
+    )
 
     args = parser.parse_args()
     env_dns_servers = os.getenv("IRAN_DNS_SERVERS", "").strip()
@@ -1769,6 +1807,29 @@ def main():
             for severity in ("High", "Medium", "Low", "Info")
         )
         print(f"[+] {len(findings_rows)} finding(s): {summary}")
+
+    nuclei_rows = []
+    nuclei_ran = False
+
+    if args.nuclei:
+        print("\n[+] Running Nuclei active HTTP templates on in-scope endpoints...")
+        try:
+            targets = nuclei_scan.build_targets(rows, networks)
+            nuclei_rows = nuclei_scan.run_nuclei(
+                rows, networks,
+                template_root=args.nuclei_templates,
+                tags=args.nuclei_tags,
+                rate_limit=args.nuclei_rate_limit,
+                concurrency=args.nuclei_concurrency,
+            )
+            nuclei_ran = True
+            counts = Counter(row["Severity"] for row in nuclei_rows)
+            print(
+                f"[+] Nuclei: {len(targets)} target(s), {len(nuclei_rows)} result(s) "
+                f"({', '.join(f'{sev}={counts.get(sev, 0)}' for sev in nuclei_scan.SEVERITY_ORDER)})"
+            )
+        except (nuclei_scan.NucleiUnavailable, RuntimeError, OSError) as exc:
+            print(f"[!] Nuclei active scan skipped: {exc}")
 
     vuln_matches = []
 
@@ -1892,6 +1953,13 @@ def main():
         exposure.FINDING_COLUMNS,
         findings_rows,
     )
+
+    if nuclei_ran:
+        write_csv(
+            REPORTS / f"nuclei_findings_{tag}.csv",
+            nuclei_scan.NUCLEI_COLUMNS,
+            nuclei_rows,
+        )
 
     write_csv(
         REPORTS / f"vuln_matches_{tag}.csv",

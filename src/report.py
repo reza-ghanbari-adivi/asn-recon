@@ -133,7 +133,9 @@ CVE_PLAIN = {
     "CVE-2020-0618": "SQL Server Reporting Services remote code execution",
 }
 
-TYPE_COLORS = {"Observed": "#1D4ED8", "Vulnerability": "#B42318"}
+TYPE_COLORS = {
+    "Observed": "#1D4ED8", "Vulnerability": "#B42318", "Active check": "#6D28D9",
+}
 
 MONTH_NAMES = (
     "January", "February", "March", "April", "May", "June", "July",
@@ -206,6 +208,7 @@ def load_report_data(reports_dir, tag):
         "dns": f"dns_enrichment_{tag}.csv",
         "hostnames": f"subdomain_ip_map_{tag}.csv",
         "external": f"external_origin_review_{tag}.csv",
+        "nuclei": f"nuclei_findings_{tag}.csv",
     }
     data = {key: _read_csv(reports_dir / name) for key, name in files.items()}
     if not data["scan"] and not data["ports"]:
@@ -213,7 +216,18 @@ def load_report_data(reports_dir, tag):
             f"No scan/port data found for tag {tag} in {reports_dir}. "
             "Run the scanner first."
         )
+    data["nuclei_ran"] = (reports_dir / files["nuclei"]).is_file()
     return data
+
+
+def _split_names(value):
+    """Split a semicolon/comma separated DNS-name field into clean values."""
+    names = []
+    for part in re.split(r"[;,]+", str(value or "")):
+        name = part.strip().strip(".").lower()
+        if name and name not in names:
+            names.append(name)
+    return names
 
 
 def _host_groups(data):
@@ -224,7 +238,9 @@ def _host_groups(data):
         if ip not in hosts:
             hosts[ip] = {
                 "ip": ip, "ports": set(), "rows": [], "findings": [],
-                "matches": [], "cves": {}, "technologies": set(),
+                "matches": [], "cves": {}, "cve_details": {},
+                "nuclei": [], "names": set(), "ptr_names": set(),
+                "forward_names": set(), "technologies": set(),
             }
         return hosts[ip]
 
@@ -237,12 +253,47 @@ def _host_groups(data):
         if port:
             entry["ports"].add(port)
         entry["rows"].append(row)
+        for name in _split_names(row.get("PTR_names_for_IP")):
+            entry["names"].add(name)
+            entry["ptr_names"].add(name)
+        for name in _split_names(row.get("Domain")):
+            entry["names"].add(name)
+            entry["forward_names"].add(name)
         tech = " ".join(part for part in (
             str(row.get("Product") or "").strip(),
             str(row.get("Version") or "").strip(),
         ) if part)
         if tech:
             entry["technologies"].add(tech)
+
+    for dns_row in data.get("dns") or []:
+        ip = str(dns_row.get("IP") or "").strip()
+        if not ip:
+            continue
+        ptr_names = _split_names(dns_row.get("PTR_names"))
+        forward_names = _split_names(dns_row.get("Forward_confirmed_PTR"))
+        if not (ptr_names or forward_names):
+            continue
+        if ip not in hosts:
+            continue
+        entry = hosts[ip]
+        entry["ptr_names"].update(ptr_names)
+        entry["forward_names"].update(forward_names)
+        entry["names"].update(ptr_names)
+        entry["names"].update(forward_names)
+
+    for map_row in data.get("hostnames") or []:
+        ip = str(map_row.get("IP") or "").strip()
+        name = str(map_row.get("Hostname") or "").strip().lower().rstrip(".")
+        if not ip or not name:
+            continue
+        if str(map_row.get("In_ASN_scope") or "").strip().lower() != "yes":
+            continue
+        if ip not in hosts:
+            continue
+        entry = hosts[ip]
+        entry["forward_names"].add(name)
+        entry["names"].add(name)
 
     for finding in data["findings"]:
         ip = str(finding.get("IP") or "").strip()
@@ -263,12 +314,39 @@ def _host_groups(data):
             severity = _sev(match.get("Severity")) or "Unknown"
             if previous is None or SEVERITY_RANK.get(severity, 9) < SEVERITY_RANK.get(previous, 9):
                 entry["cves"][cve] = severity
+            detail = entry["cve_details"].setdefault(cve, {
+                "cve": cve,
+                "severity": severity,
+                "applicability": "",
+                "ports": set(),
+                "cvss": "",
+                "name": str(match.get("Vulnerability_Name") or cve).strip(),
+            })
+            if SEVERITY_RANK.get(severity, 9) < SEVERITY_RANK.get(detail["severity"], 9):
+                detail["severity"] = severity
+            applicability = str(match.get("Applicability") or "").strip()
+            if applicability and not detail["applicability"]:
+                detail["applicability"] = applicability
+            port = str(match.get("Port") or "").strip()
+            if port:
+                detail["ports"].add(port)
+            cvss = str(match.get("CVSS") or "").strip()
+            if cvss and not detail["cvss"]:
+                detail["cvss"] = cvss
+
+    for row in data.get("nuclei") or []:
+        ip = str(row.get("IP") or "").strip()
+        if ip:
+            host(ip)["nuclei"].append(row)
 
     for entry in hosts.values():
         entry["ports"] = sorted(
             entry["ports"],
             key=lambda value: (0, int(value)) if value.isdigit() else (1, value),
         )
+        entry["names"] = sorted(entry["names"])
+        entry["ptr_names"] = sorted(entry["ptr_names"])
+        entry["forward_names"] = sorted(entry["forward_names"])
 
     return hosts
 
@@ -311,6 +389,21 @@ def build_facts(data, networks=None):
     port_sev = Counter(_sev(p.get("Severity")) or "Unrated" for p in ports)
     hosts = _host_groups(data)
 
+    nuclei_rows = []
+    seen_nuclei = set()
+    for row in data.get("nuclei") or []:
+        key = (
+            str(row.get("IP") or "").strip(),
+            str(row.get("Port") or "").strip(),
+            str(row.get("Template_ID") or "").strip(),
+            str(row.get("Matcher_Name") or "").strip(),
+            str(row.get("Matched_At") or "").strip(),
+        )
+        if key in seen_nuclei:
+            continue
+        seen_nuclei.add(key)
+        nuclei_rows.append(row)
+
     for entry in hosts.values():
         finding_counts = Counter(
             _sev(f.get("Severity")) or "Unspecified" for f in entry["findings"]
@@ -322,13 +415,84 @@ def build_facts(data, networks=None):
         entry["high_cves"] = sorted(
             cve for cve, severity in entry["cves"].items() if severity == "High"
         )
+        nuclei_counts = Counter(
+            _sev(row.get("Severity")) or "Info" for row in entry["nuclei"]
+        )
+        entry["nuclei_counts"] = nuclei_counts
         entry["score"] = (
             60 * len(entry["critical_cves"])
             + 15 * len(entry["high_cves"])
             + 10 * finding_counts.get("High", 0)
             + 3 * finding_counts.get("Medium", 0)
+            + 80 * nuclei_counts.get("Critical", 0)
+            + 30 * nuclei_counts.get("High", 0)
+            + 8 * nuclei_counts.get("Medium", 0)
+            + 3 * nuclei_counts.get("Low", 0)
             + len(entry["ports"])
         )
+
+    # IP -> DNS name mapping (reverse DNS + in-scope forward DNS names).
+    name_map = {}
+
+    def name_entry(ip):
+        return name_map.setdefault(
+            ip, {"ptr": set(), "forward": set()}
+        )
+
+    for dns_row in data.get("dns") or []:
+        ip = str(dns_row.get("IP") or "").strip()
+        if not ip:
+            continue
+        ptr_names = _split_names(dns_row.get("PTR_names"))
+        forward_names = _split_names(dns_row.get("Forward_confirmed_PTR"))
+        if not (ptr_names or forward_names):
+            continue
+        entry = name_entry(ip)
+        entry["ptr"].update(ptr_names)
+        entry["forward"].update(forward_names)
+
+    for map_row in hostnames:
+        if str(map_row.get("In_ASN_scope") or "").strip().lower() != "yes":
+            continue
+        ip = str(map_row.get("IP") or "").strip()
+        name = str(map_row.get("Hostname") or "").strip().lower().rstrip(".")
+        if not ip or not name:
+            continue
+        name_entry(ip)["forward"].add(name)
+
+    for ip, host in hosts.items():
+        if host["ptr_names"] or host["forward_names"]:
+            entry = name_entry(ip)
+            entry["ptr"].update(host["ptr_names"])
+            entry["forward"].update(host["forward_names"])
+
+    ip_name_rows = []
+    for ip in sorted(name_map, key=_ip_key):
+        entry = name_map[ip]
+        names = sorted(entry["ptr"] | entry["forward"])
+        if not names:
+            continue
+        host = hosts.get(ip)
+        source = []
+        if entry["ptr"]:
+            source.append("reverse DNS (PTR)")
+        if entry["forward"]:
+            source.append("forward DNS")
+        ip_name_rows.append({
+            "ip": ip,
+            "names": names,
+            "ptr": sorted(entry["ptr"]),
+            "forward": sorted(entry["forward"]),
+            "source": " + ".join(source),
+            "ports": list(host["ports"]) if host else [],
+            "open_ports": bool(host and host["ports"]),
+        })
+
+    named_ip_set = {row["ip"] for row in ip_name_rows}
+    named_open_hosts = [ip for ip in ips if ip in named_ip_set]
+    unnamed_open_hosts = [ip for ip in ips if ip not in named_ip_set]
+    forward_name_set = {name for row in ip_name_rows for name in row["forward"]}
+    ptr_name_set = {name for row in ip_name_rows for name in row["ptr"]}
 
     exposed_findings = [
         f for f in findings if str(f.get("Category") or "") == "Exposed service"
@@ -413,6 +577,38 @@ def build_facts(data, networks=None):
                 detail = detail[:1].upper() + detail[1:]
             group["detail"] = detail
 
+    for row in nuclei_rows:
+        ip = str(row.get("IP") or "").strip()
+        if not ip:
+            continue
+        severity = _sev(row.get("Severity")) or "Info"
+        template_id = str(row.get("Template_ID") or "").strip()
+        title = (
+            str(row.get("Template_Name") or "").strip()
+            or template_id
+            or "Nuclei template match"
+        )
+        key = ("Active check", severity, title)
+        group = issue_groups.setdefault(
+            key, {"endpoints": [], "action": "", "detail": "", "template": template_id}
+        )
+        endpoint = f"{ip}:{row.get('Port')}"
+        if endpoint not in group["endpoints"]:
+            group["endpoints"].append(endpoint)
+        if not group["action"]:
+            group["action"] = str(row.get("Remediation") or "").strip() or (
+                "Confirm the template evidence manually, then remediate using the "
+                "template reference/advisory."
+            )
+        if not group["detail"]:
+            evidence = str(row.get("Extracted_Results") or "").strip()
+            if not evidence:
+                evidence = str(row.get("Matched_At") or "").strip()
+            if evidence:
+                group["detail"] = evidence[:300]
+        if template_id:
+            group["template"] = template_id
+
     issues = []
     for (kind, severity, title), group in issue_groups.items():
         endpoints = sorted(group["endpoints"], key=_endpoint_sort_key)
@@ -427,7 +623,9 @@ def build_facts(data, networks=None):
         })
     issues.sort(key=lambda item: (
         SEVERITY_RANK.get(item["severity"], 9),
-        0 if item["kind"] == "Vulnerability" else 1,
+        0 if item["kind"] == "Vulnerability" else (
+            1 if item["kind"] == "Active check" else 2
+        ),
         item["title"],
     ))
     issues_by_sev = Counter(item["severity"] for item in issues)
@@ -436,6 +634,12 @@ def build_facts(data, networks=None):
     )
     software_by_sev = Counter(
         item["severity"] for item in issues if item["kind"] == "Vulnerability"
+    )
+    active_by_sev = Counter(
+        item["severity"] for item in issues if item["kind"] == "Active check"
+    )
+    nuclei_by_sev = Counter(
+        _sev(row.get("Severity")) or "Info" for row in nuclei_rows
     )
 
     scope_networks = _normalize_networks(networks)
@@ -474,7 +678,17 @@ def build_facts(data, networks=None):
         "issues_by_sev": issues_by_sev,
         "observed_by_sev": observed_by_sev,
         "software_by_sev": software_by_sev,
+        "active_by_sev": active_by_sev,
         "high_issue_count": issues_by_sev.get("Critical", 0) + issues_by_sev.get("High", 0),
+        "nuclei_rows": nuclei_rows,
+        "nuclei_total": len(nuclei_rows),
+        "nuclei_by_sev": nuclei_by_sev,
+        "nuclei_ran": bool(data.get("nuclei_ran")),
+        "ip_names": ip_name_rows,
+        "named_open_hosts": named_open_hosts,
+        "unnamed_open_hosts": unnamed_open_hosts,
+        "forward_name_count": len(forward_name_set),
+        "ptr_name_count": len(ptr_name_set),
         "services": Counter(
             str(r.get("Service") or "unknown") for r in scan if r.get("Service")
         ),
@@ -555,6 +769,7 @@ def validate_scope(data, networks):
         ("findings", "findings"),
         ("matches", "vuln_matches"),
         ("ports", "port_report"),
+        ("nuclei", "nuclei_findings"),
     ):
         for index, row in enumerate(data.get(key) or [], start=2):
             ip = str(row.get("IP") or "").strip()
@@ -1210,6 +1425,76 @@ def _port_issue(row, styles):
     return "; ".join(parts) or "-"
 
 
+def _host_name_text(host):
+    names = host.get("names") or []
+    return ", ".join(names) if names else "No DNS name"
+
+
+def _sort_ports(ports):
+    return sorted(
+        {str(port).strip() for port in ports or [] if str(port).strip()},
+        key=lambda value: (0, int(value)) if value.isdigit() else (1, value),
+    )
+
+
+def _host_observed_rows(host):
+    """Group a host's observed findings by severity/title with their ports."""
+    grouped = {}
+    for finding in host.get("findings") or []:
+        raw_title = str(finding.get("Finding") or "").strip()
+        if not raw_title:
+            continue
+        severity = _sev(finding.get("Severity")) or "Info"
+        title = FINDING_PLAIN.get(raw_title, raw_title)
+        key = (severity, title)
+        ports = grouped.setdefault(key, set())
+        port = str(finding.get("Port") or "").strip()
+        if port:
+            ports.add(port)
+    rows = []
+    for (severity, title), ports in sorted(
+        grouped.items(),
+        key=lambda item: (SEVERITY_RANK.get(item[0][0], 9), item[0][1]),
+    ):
+        rows.append((severity, title, _sort_ports(ports)))
+    return rows
+
+
+def _host_cve_rows(host):
+    rows = []
+    for detail in host.get("cve_details", {}).values():
+        rows.append({
+            "cve": detail["cve"],
+            "severity": detail["severity"],
+            "applicability": detail.get("applicability") or "",
+            "ports": _sort_ports(detail.get("ports") or []),
+            "cvss": detail.get("cvss") or "",
+            "plain": CVE_PLAIN.get(detail["cve"])
+            or detail.get("name")
+            or detail["cve"],
+        })
+    rows.sort(key=lambda row: (
+        SEVERITY_RANK.get(row["severity"], 9), row["cve"],
+    ))
+    return rows
+
+
+def _host_nuclei_rows(host):
+    rows = []
+    for row in host.get("nuclei") or []:
+        severity = _sev(row.get("Severity")) or "Info"
+        label = (
+            str(row.get("Template_Name") or "").strip()
+            or str(row.get("Template_ID") or "").strip()
+            or "Nuclei match"
+        )
+        rows.append((severity, label, str(row.get("Port") or "").strip()))
+    rows.sort(key=lambda item: (
+        SEVERITY_RANK.get(item[0], 9), item[1], item[2],
+    ))
+    return rows
+
+
 def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
@@ -1238,7 +1523,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             Paragraph(
                 f"Monthly security report - {_esc(period_label)} &nbsp;|&nbsp; "
                 f"scan tag {_esc(tag)}<br/>Generated {_esc(generated_at)} &nbsp;|&nbsp; "
-                "authorized, non-intrusive assessment of confirmed ASN prefixes only",
+                "authorized in-scope assessment; conservative checks only",
                 styles["title_sub"],
             ),
             "",
@@ -1356,10 +1641,32 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     top_priority_text = "; ".join(priority_steps) or (
         "review the findings and matched KEV candidates in this report"
     )
+    if facts["nuclei_ran"]:
+        active_summary = (
+            f"<b>Active validation:</b> Nuclei KEV-tagged HTTP templates returned "
+            f"{facts['nuclei_total']} result(s) "
+            f"({facts['nuclei_by_sev'].get('Critical', 0)} Critical, "
+            f"{facts['nuclei_by_sev'].get('High', 0)} High, "
+            f"{facts['nuclei_by_sev'].get('Medium', 0)} Medium, "
+            f"{facts['nuclei_by_sev'].get('Low', 0)} Low, "
+            f"{facts['nuclei_by_sev'].get('Info', 0)} Info). Each match is a "
+            "validation lead that still requires manual confirmation."
+        )
+    else:
+        active_summary = (
+            "<b>Active validation:</b> Nuclei template checks were not run for "
+            "this scan tag (optional --nuclei flag)."
+        )
     summary_bullets = [
         f"<b>Exposure:</b> {facts['host_count']} in-scope host(s) expose "
         f"{facts['endpoint_count']} open endpoint(s). The highest-risk hosts are "
         f"{primary_text}.",
+        f"<b>IP names:</b> {len(facts['named_open_hosts'])} of {facts['host_count']} "
+        f"open-port host(s) have a DNS name. {facts['forward_name_count']} in-scope "
+        f"forward DNS name(s) resolve to {len(facts['ip_names'])} IP(s); "
+        f"{facts['ptr_name_count']} reverse (PTR) name(s) exist. The remaining "
+        f"{len(facts['unnamed_open_hosts'])} open-port IP(s) have no PTR or "
+        "in-scope forward DNS name.",
         f"<b>Issues:</b> {facts['issues_total']} grouped issues, of which "
         f"{facts['high_issue_count']} are Critical/High. By severity: "
         f"{facts['issues_by_sev'].get('Critical', 0)} Critical, "
@@ -1378,6 +1685,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         "applicable because the detected version is outside the affected range or "
         "a required component is missing (for example the IIS 6.0-only CVE-2017-7269 "
         "and fixed Tomcat builds). See Appendix B for the full list.",
+        active_summary,
         f"<b>Top priorities:</b> {_esc(top_priority_text)}.",
         f"<b>Scope assurance:</b> {facts['in_scope_names']} in-scope DNS mapping record(s); "
         f"{facts['external_names']} hostname mapping(s) resolve outside {_esc(asn)} "
@@ -1401,6 +1709,20 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             "CVE-2020-0618 was excluded: it requires SQL Server Reporting "
             "Services, which was not detected behind the open SQL Server port."
         )
+    if facts["nuclei_ran"]:
+        active_method = (
+            "<b>Active validation (optional):</b> Nuclei was run only against "
+            "in-scope HTTP(S) endpoints using KEV-tagged HTTP templates. The "
+            "conservative profile excludes fuzzing, DoS, brute-force, OAST/"
+            "interactsh, headless, file, code, SSRF and default-login tags, disables "
+            "redirects, disables OAST interaction and omits request/response bodies. "
+            "Matches are validation leads, not proof of exploitability."
+        )
+    else:
+        active_method = (
+            "<b>Active validation:</b> Nuclei template checks were not run for "
+            "this scan tag."
+        )
     method_bullets = [
         f"<b>Authorized scope:</b> {_esc(asn)} - {_esc(scope_text)}"
         + (f" ({network_addresses} IPv4 address(es))." if network_addresses else "."),
@@ -1409,9 +1731,11 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         "consoles, OPTIONS method discovery, and single read-only protocol probes for "
         "Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet, Kubernetes, "
         "VNC, SSH and SMB.",
-        "<b>Defensive only:</b> no exploits, brute force, credential submission or "
-        "write operations were used. WAF/EDR testing and vulnerability confirmation "
-        "require separate authorization.",
+        "<b>Defensive only:</b> no credential attacks, brute force or destructive "
+        "actions were used. Active template checks are limited to the conservative "
+        "profile below and require manual confirmation. WAF/EDR testing requires "
+        "separate authorization.",
+        active_method,
         "<b>Vulnerability source:</b> CISA Known Exploited Vulnerabilities (KEV) with "
         "NVD CVSS scores. KEV has no version ranges, so matches are first treated as "
         "candidates, then gated against the detected product version and required "
@@ -1435,28 +1759,33 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     # Unified issue overview.
     story.append(Paragraph("Issues at a glance", styles["h2"]))
     story.append(_callout(
-        "<b>One list, two kinds of issue.</b> "
+        "<b>One list, three kinds of issue.</b> "
         "<b>Observed</b> = something the scan saw directly on the system, such as an "
         "open Telnet port, a missing security header or an expired certificate. "
         "<b>Vulnerability</b> = a known exploited software flaw matched to the version "
         "we detected; because the scanner cannot see the installed patch level, these "
-        "are candidates that still need confirmation.",
+        "are candidates that still need confirmation. <b>Active check</b> = a match "
+        "from the optional Nuclei KEV-tagged HTTP templates, which is a validation "
+        "lead rather than proof of compromise.",
         styles, width=content_width,
     ))
     story.append(Spacer(1, 4))
     overview = _table(
-        ["Severity", "Observed issues", "Vulnerability candidates"],
+        ["Severity", "Observed issues", "Vulnerability candidates",
+         "Active template hits"],
         [
             [_sev_markup(severity),
              str(facts["observed_by_sev"].get(severity, 0)),
-             str(facts["software_by_sev"].get(severity, 0))]
+             str(facts["software_by_sev"].get(severity, 0)),
+             str(facts["active_by_sev"].get(severity, 0))]
             for severity in SEVERITIES
         ] + [[
             _Markup("<b>Total</b>"),
             _Markup(f"<b>{sum(facts['observed_by_sev'].values())}</b>"),
             _Markup(f"<b>{sum(facts['software_by_sev'].values())}</b>"),
+            _Markup(f"<b>{sum(facts['active_by_sev'].values())}</b>"),
         ]],
-        [30 * mm, 40 * mm, 46 * mm], styles, repeat=False,
+        [28 * mm, 36 * mm, 42 * mm, 36 * mm], styles, repeat=False,
     )
     story.append(overview)
     story.append(Spacer(1, 6))
@@ -1467,8 +1796,9 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         "One row per issue type, grouped across endpoints and sorted by severity. "
         "'Where' shows the number of affected endpoints with examples. "
         "'Vulnerability' rows are software flaws that still need the stated "
-        "confirmation; 'Observed' rows were seen directly. Technical details are in "
-        "the appendices.",
+        "confirmation; 'Observed' rows were seen directly; 'Active check' rows are "
+        "Nuclei KEV-template hits that need manual validation. Technical details are "
+        "in the server-by-server section and the appendices.",
         styles["small"],
     ))
     issue_rows = []
@@ -1478,7 +1808,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             f'<font color="{kind_color}"><b>{_esc(issue["kind"])}</b></font>'
         )
         detail = str(issue.get("detail") or "").strip()
-        if issue["kind"] == "Vulnerability" and detail:
+        if issue["kind"] in ("Vulnerability", "Active check") and detail:
             title_cell = _Markup(
                 f"{_esc(issue['title'])}<br/><i>{_esc(detail)}</i>"
             )
@@ -1539,8 +1869,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     host_rows = []
     for host in review_hosts:
         sev_counts = host["finding_counts"]
+        nuclei_counts = host.get("nuclei_counts") or {}
         critical_or_high = (
             sev_counts.get("High", 0) + sev_counts.get("Critical", 0)
+            + nuclei_counts.get("Critical", 0) + nuclei_counts.get("High", 0)
             + sum(
                 1 for severity in host["cves"].values()
                 if severity in ("Critical", "High")
@@ -1549,25 +1881,94 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         candidates = []
         for cve, severity in host["cves"].items():
             label = CVE_PLAIN.get(cve) or cve
-            candidates.append((SEVERITY_RANK.get(severity, 9), f"{label} ({cve})"))
+            candidates.append((
+                SEVERITY_RANK.get(severity, 9),
+                f"{_sev(severity) or 'Unknown'}: {label} ({cve})",
+            ))
         for finding in host["findings"]:
             severity = _sev(finding.get("Severity"))
-            label = FINDING_PLAIN.get(
-                str(finding.get("Finding") or ""), str(finding.get("Finding") or "")
+            raw_title = str(finding.get("Finding") or "")
+            label = FINDING_PLAIN.get(raw_title, raw_title)
+            if label:
+                candidates.append((
+                    SEVERITY_RANK.get(severity, 9),
+                    f"{severity or 'Info'}: {label}",
+                ))
+        for row in host["nuclei"]:
+            severity = _sev(row.get("Severity")) or "Info"
+            label = (
+                str(row.get("Template_Name") or "").strip()
+                or str(row.get("Template_ID") or "").strip()
+                or "Nuclei match"
             )
-            candidates.append((SEVERITY_RANK.get(severity, 9), label))
-        top_problem = min(candidates, key=lambda item: (item[0], item[1]))[1] if candidates else "-"
+            candidates.append((
+                SEVERITY_RANK.get(severity, 9),
+                f"{severity} (active): {label}",
+            ))
+        unique_labels = []
+        for _, label in sorted(candidates, key=lambda item: (item[0], item[1])):
+            if label not in unique_labels:
+                unique_labels.append(label)
+        if unique_labels:
+            top_problems = "; ".join(unique_labels[:2])
+            if len(unique_labels) > 2:
+                top_problems += f" (+{len(unique_labels) - 2} more)"
+        else:
+            top_problems = "-"
         host_rows.append([
             _esc(host["ip"]),
+            _esc(_host_name_text(host)),
             str(len(host["ports"])),
             f"{critical_or_high} Critical/High",
-            _esc(top_problem),
+            _esc(top_problems),
         ])
     story.append(_table(
-        ["Host", "Open ports", "Issues", "Top problem"],
-        host_rows, [26 * mm, 18 * mm, 24 * mm, 114 * mm], styles,
+        ["Host", "Server name(s)", "Ports", "Issues", "Top problem(s)"],
+        host_rows, [23 * mm, 39 * mm, 11 * mm, 21 * mm, 88 * mm],
+        styles, cell_style="table_cell_small",
     ))
     story.append(Spacer(1, 3))
+
+    # IP -> DNS name mapping.
+    story.append(Paragraph("IP addresses and DNS names", styles["h2"]))
+    story.append(Paragraph(
+        "Reverse DNS (PTR) and in-scope forward DNS records were collected with "
+        f"Iranian public resolvers where possible. {len(facts['ip_names'])} IP(s) "
+        f"have at least one DNS name: {facts['forward_name_count']} forward name(s) "
+        f"and {facts['ptr_name_count']} PTR name(s). "
+        f"{len(facts['named_open_hosts'])} of the {facts['host_count']} open-port "
+        "host(s) appear in this table; open ports are shown for context. Out-of-scope "
+        "DNS answers are excluded from this table.",
+        styles["small"],
+    ))
+    if facts["ip_names"]:
+        name_rows = []
+        for row in facts["ip_names"]:
+            name_rows.append([
+                _Markup(f"<b>{_esc(row['ip'])}</b>"),
+                "; ".join(row["names"]),
+                row["source"],
+                ", ".join(row["ports"]) if row["ports"] else "None observed",
+            ])
+        story.append(_table(
+            ["IP address", "DNS name(s)", "Name source", "Open ports"],
+            name_rows, [28 * mm, 76 * mm, 30 * mm, 48 * mm],
+            styles, cell_style="table_cell_small",
+        ))
+    else:
+        story.append(Paragraph(
+            "No in-scope IP had a reverse or forward DNS name in this scan.",
+            styles["small"],
+        ))
+    if facts["unnamed_open_hosts"]:
+        story.append(Spacer(1, 3))
+        story.append(Paragraph(
+            f"<b>{len(facts['unnamed_open_hosts'])} open-port IP(s) have no PTR or "
+            "in-scope forward DNS name:</b> "
+            + ", ".join(_esc(ip) for ip in facts["unnamed_open_hosts"]),
+            styles["small"],
+        ))
+    story.append(Spacer(1, 4))
 
     # Priority attack paths.
     paths = _build_attack_paths(data, facts)
@@ -1575,8 +1976,8 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     story.append(Paragraph(
         "The paths below translate the observed exposure into concrete attack "
         "scenarios. They are risk hypotheses derived from banners, findings and "
-        "KEV/NVD data - not proof that an exploit succeeded. No exploitation was "
-        "attempted.", styles["small"],
+        "KEV/NVD data - not proof that an exploit succeeded. No manual exploitation "
+        "was attempted.", styles["small"],
     ))
     for path in paths:
         story.append(KeepTogether([
@@ -1592,8 +1993,8 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         "Appendix B with the reason. <b>Applicable</b>: detected version is inside "
         "the published affected range. <b>Needs validation</b>: version is plausible "
         "but a patch level or configuration prerequisite must be confirmed. No "
-        "exploitation was attempted, so even Applicable rows still need the stated "
-        "verification.",
+        "manual exploitation was attempted, so even Applicable rows still need the "
+        "stated verification.",
         styles["small"],
     ))
     vuln_table_rows = []
@@ -1641,6 +2042,145 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         [27 * mm, 20 * mm, 15 * mm, 18 * mm, 28 * mm, 74 * mm],
         styles, cell_style="table_cell_small",
     ))
+
+    # Server-by-server details.
+    story.append(Paragraph("Server-by-server findings and vulnerabilities", styles["h2"]))
+    story.append(Paragraph(
+        "Every in-scope host with an open port is listed below. For each server the "
+        "table shows its DNS name(s), open ports, directly observed issues, "
+        "applicability-gated vulnerability candidates and any active Nuclei matches. "
+        "'None observed' / 'No candidate CVE' means that class of issue was not "
+        "reported for that server in this run.",
+        styles["small"],
+    ))
+    server_rows = []
+    for host in sorted(facts["hosts"].values(), key=lambda h: _ip_key(h["ip"])):
+        if not host["ports"]:
+            continue
+        names = host.get("names") or []
+        server_cell = _Markup(
+            f"<b>{_esc(host['ip'])}</b><br/>"
+            + (_esc(", ".join(names)) if names else "<i>No DNS name</i>")
+            + "<br/><i>Ports: "
+            + _esc(", ".join(host["ports"]) if host["ports"] else "none")
+            + "</i>"
+        )
+        observed = _host_observed_rows(host)
+        if observed:
+            observed_html = "<br/>".join(
+                f'<font color="{SEVERITY_COLORS.get(sev, "#475569")}">'
+                f"<b>{_esc(sev)}</b></font> {_esc(title)}"
+                + (f" <i>({_esc(', '.join(ports))})</i>" if ports else "")
+                for sev, title, ports in observed
+            )
+        else:
+            observed_html = "<i>None observed</i>"
+        cves = _host_cve_rows(host)
+        if cves:
+            cve_lines = []
+            for row in cves:
+                status = row["applicability"] or "Needs validation"
+                cvss = f" CVSS {row['cvss']}" if row["cvss"] else ""
+                cve_lines.append(
+                    f'<font color="{SEVERITY_COLORS.get(row["severity"], "#475569")}">'
+                    f'<b>{_esc(row["severity"])}</b></font> '
+                    f"{_esc(row['plain'])} ({_esc(row['cve'])}){_esc(cvss)} "
+                    f"<i>- {_esc(status)}</i>"
+                    + (
+                        f" <i>({_esc(', '.join(row['ports']))})</i>"
+                        if row["ports"] else ""
+                    )
+                )
+            cve_html = "<br/>".join(cve_lines)
+        else:
+            cve_html = "<i>No candidate CVE</i>"
+        nuclei_host_rows = _host_nuclei_rows(host)
+        if nuclei_host_rows:
+            active_html = "<br/>".join(
+                f'<font color="{SEVERITY_COLORS.get(sev, "#475569")}">'
+                f"<b>{_esc(sev)}</b></font> {_esc(label)}"
+                + (f" <i>({_esc(port)})</i>" if port else "")
+                for sev, label, port in nuclei_host_rows
+            )
+        else:
+            active_html = (
+                "<i>No matches</i>" if facts["nuclei_ran"] else "<i>Not run</i>"
+            )
+        server_rows.append([
+            server_cell, _Markup(observed_html), _Markup(cve_html),
+            _Markup(active_html),
+        ])
+    story.append(_table(
+        ["Server (IP, DNS name, open ports)", "Observed issues",
+         "Vulnerability candidates", "Active check"],
+        server_rows,
+        [38 * mm, 52 * mm, 62 * mm, 30 * mm],
+        styles, cell_style="table_cell_small",
+    ))
+    story.append(Spacer(1, 5))
+
+    # Active template validation results.
+    if facts["nuclei_ran"] or facts["nuclei_total"]:
+        story.append(Paragraph(
+            "Active HTTP validation (Nuclei KEV templates)", styles["h2"]
+        ))
+        story.append(Paragraph(
+            "Nuclei was run only against in-scope HTTP(S) endpoints listed in the "
+            "inventory, with CISA KEV-tagged HTTP templates under a conservative "
+            "profile: fuzzing, DoS, brute-force, OAST/interactsh, headless, file, "
+            "code, SSRF and default-login tags are excluded, redirects are disabled "
+            "and request/response bodies are omitted. A match is a validation lead, "
+            "not proof of compromise; confirm each result manually before treating it "
+            "as exploitable.",
+            styles["small"],
+        ))
+        if facts["nuclei_rows"]:
+            active_rows = []
+            for row in facts["nuclei_rows"]:
+                severity = _sev(row.get("Severity")) or "Info"
+                template_id = str(row.get("Template_ID") or "").strip()
+                template = (
+                    str(row.get("Template_Name") or "").strip() or template_id or "-"
+                )
+                evidence_parts = []
+                if template_id:
+                    evidence_parts.append(template_id)
+                matcher = str(row.get("Matcher_Name") or "").strip()
+                if matcher:
+                    evidence_parts.append("matcher: " + matcher)
+                extracted = str(row.get("Extracted_Results") or "").strip()
+                if extracted:
+                    evidence_parts.append(extracted[:160])
+                matched_at = str(row.get("Matched_At") or "").strip()
+                if matched_at:
+                    evidence_parts.append(matched_at)
+                action = str(row.get("Remediation") or "").strip()
+                if not action:
+                    reference = str(row.get("Reference") or "").strip()
+                    action = (
+                        "Confirm manually and remediate per: " + reference[:120]
+                        if reference
+                        else "Confirm the finding manually and remediate."
+                    )
+                active_rows.append([
+                    _sev_markup(severity),
+                    _esc(f"{row.get('IP')}:{row.get('Port')}"),
+                    template,
+                    "; ".join(evidence_parts) or "-",
+                    action,
+                ])
+            story.append(_table(
+                ["Severity", "Endpoint", "Template", "Evidence", "What to do"],
+                active_rows,
+                [15 * mm, 27 * mm, 38 * mm, 56 * mm, 46 * mm],
+                styles, cell_style="table_cell_small",
+            ))
+        else:
+            story.append(Paragraph(
+                "No Nuclei template matched any in-scope endpoint in this scan.",
+                styles["small"],
+            ))
+        story.append(Spacer(1, 5))
 
     # Recommendations.
     story.append(Paragraph("Recommended remediation plan", styles["h2"]))
@@ -1760,7 +2300,8 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     story.append(Paragraph("Appendix A - Full open endpoint inventory", styles["h2"]))
     story.append(Paragraph(
         "All in-scope open endpoints observed during the scan, sorted by IP and "
-        "port. Severity is the highest finding/CVE rating for that endpoint.",
+        "port, with the DNS name(s) mapped to each IP. Severity is the highest "
+        "finding/CVE rating for that endpoint.",
         styles["small"],
     ))
     inventory_rows = []
@@ -1774,15 +2315,19 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         service = str(row.get("Service") or "-").strip()
         port = str(row.get("Port") or "").strip()
         severity = _sev(row.get("Severity"))
+        host_entry = facts["hosts"].get(str(row.get("IP") or ""))
         inventory_rows.append([
-            str(row.get("IP") or ""), port, service, product,
+            str(row.get("IP") or ""),
+            _host_name_text(host_entry) if host_entry else "No DNS name",
+            port, service, product,
             _sev_markup(severity) if severity else "-",
             _port_issue(row, styles),
         ])
     story.append(_table(
-        ["IP", "Port", "Service", "Product / version", "Severity", "Top finding / CVE"],
+        ["IP", "Server name(s)", "Port", "Service", "Product / version",
+         "Severity", "Top finding / CVE"],
         inventory_rows,
-        [23 * mm, 10 * mm, 20 * mm, 36 * mm, 17 * mm, 76 * mm],
+        [20 * mm, 39 * mm, 9 * mm, 16 * mm, 34 * mm, 15 * mm, 49 * mm],
         styles, cell_style="table_cell_small",
     ))
     story.append(Spacer(1, 6))
@@ -1889,7 +2434,7 @@ def build_report(reports_dir, tag, asn, networks=None, output_path=None, generat
             canvas.line(left, page_height - 12.5 * mm, page_width - right, page_height - 12.5 * mm)
         canvas.drawString(
             left, 8.5 * mm,
-            "Authorized, non-intrusive in-scope checks only. Findings are review leads, not proof of exploitability.",
+            "Authorized in-scope conservative checks only. Findings are review leads, not proof of exploitability.",
         )
         canvas.drawRightString(page_width - right, 8.5 * mm, f"Page {doc.page}")
         canvas.restoreState()

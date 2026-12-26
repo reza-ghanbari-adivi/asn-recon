@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from src import nuclei_scan
 from src import report
 
 try:
@@ -46,6 +47,7 @@ VULN_COLUMNS = [
     "Applicability", "Applicability_Reason", "Source",
 ]
 MAP_COLUMNS = ["Hostname", "IP", "Record_type", "In_ASN_scope", "Source"]
+DNS_COLUMNS = ["IP", "PTR_names", "Forward_confirmed_PTR"]
 
 
 def write_csv(path, columns, rows):
@@ -167,6 +169,11 @@ def build_fixture(directory):
          "In_ASN_scope": "no", "Source": "subfinder"},
     ]
 
+    dns_rows = [
+        {"IP": "192.0.2.10", "PTR_names": "www.example.test",
+         "Forward_confirmed_PTR": "www.example.test"},
+    ]
+
     directory = Path(directory)
     write_csv(directory / f"scan_report_{TAG}.csv", SCAN_COLUMNS, scan_rows)
     write_csv(directory / f"findings_{TAG}.csv", FINDING_COLUMNS, finding_rows)
@@ -174,6 +181,7 @@ def build_fixture(directory):
     write_csv(directory / f"port_report_{TAG}.csv", PORT_COLUMNS, port_rows)
     write_csv(directory / f"vulnerabilities_{TAG}.csv", VULN_COLUMNS, vuln_rows)
     write_csv(directory / f"subdomain_ip_map_{TAG}.csv", MAP_COLUMNS, map_rows)
+    write_csv(directory / f"dns_enrichment_{TAG}.csv", DNS_COLUMNS, dns_rows)
 
 
 class ReportPathTests(unittest.TestCase):
@@ -263,6 +271,79 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(facts["software_by_sev"]["Critical"], 1)
         self.assertEqual(facts["software_by_sev"]["High"], 1)
         self.assertIn("Tomcat", report._matched_stack_names(facts))
+        self.assertFalse(facts["nuclei_ran"])
+        self.assertEqual(facts["nuclei_total"], 0)
+        # IP -> DNS name mapping combines PTR and in-scope forward names.
+        self.assertEqual(len(facts["ip_names"]), 1)
+        self.assertEqual(facts["ip_names"][0]["ip"], "192.0.2.10")
+        self.assertEqual(facts["ip_names"][0]["names"], ["www.example.test"])
+        self.assertEqual(facts["ip_names"][0]["ports"], ["443"])
+        self.assertEqual(facts["named_open_hosts"], ["192.0.2.10"])
+        self.assertEqual(facts["unnamed_open_hosts"], ["192.0.2.11", "192.0.2.12"])
+        self.assertEqual(facts["hosts"]["192.0.2.10"]["names"], ["www.example.test"])
+        self.assertEqual(facts["hosts"]["192.0.2.11"]["names"], [])
+        # Per-server CVE details retain applicability for the host table.
+        detail = facts["hosts"]["192.0.2.11"]["cve_details"]["CVE-2016-8735"]
+        self.assertEqual(detail["severity"], "Critical")
+        self.assertEqual(detail["applicability"], "Needs validation")
+        self.assertEqual(detail["ports"], {"80"})
+
+    def test_nuclei_active_hits_flow_into_facts_and_report(self):
+        write_csv(
+            self.reports / f"nuclei_findings_{TAG}.csv",
+            nuclei_scan.NUCLEI_COLUMNS,
+            [{
+                "IP": "192.0.2.11", "Port": "80", "Protocol": "tcp",
+                "Service": "http", "Severity": "High",
+                "Template_ID": "CVE-2026-0001",
+                "Template_Name": "Apache Tomcat example check",
+                "Matcher_Name": "body",
+                "Matched_At": "http://192.0.2.11:80/manager/html",
+                "Extracted_Results": "Tomcat",
+                "Tags": "kev,cve",
+                "Description": "Example active template match.",
+                "Remediation": "Apply the vendor update.",
+                "Reference": "https://example.test/advisory",
+                "Timestamp": "2026-12-26T00:00:00Z", "Source": "nuclei",
+            }],
+        )
+        data = report.load_report_data(self.reports, TAG)
+        self.assertTrue(data["nuclei_ran"])
+        facts = report.build_facts(data, NETWORKS)
+        self.assertEqual(facts["nuclei_total"], 1)
+        self.assertEqual(facts["nuclei_by_sev"]["High"], 1)
+        self.assertEqual(facts["active_by_sev"]["High"], 1)
+        self.assertEqual(facts["issues_total"], 5)
+        active = [item for item in facts["issues"] if item["kind"] == "Active check"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["title"], "Apache Tomcat example check")
+        self.assertEqual(active[0]["endpoints"], ["192.0.2.11:80"])
+        self.assertEqual(
+            active[0]["action"], "Apply the vendor update."
+        )
+        self.assertEqual(
+            facts["hosts"]["192.0.2.11"]["nuclei"][0]["Template_ID"],
+            "CVE-2026-0001",
+        )
+        output = self.reports / "report-nuclei.pdf"
+        path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
+        self.assertTrue(path.is_file())
+        self.assertGreater(path.stat().st_size, 2000)
+
+    def test_build_report_rejects_out_of_scope_nuclei_row(self):
+        write_csv(
+            self.reports / f"nuclei_findings_{TAG}.csv",
+            nuclei_scan.NUCLEI_COLUMNS,
+            [{
+                "IP": "198.51.100.9", "Port": "80", "Severity": "High",
+                "Template_ID": "CVE-2026-0001",
+            }],
+        )
+        with self.assertRaises(ValueError):
+            report.build_report(
+                self.reports, TAG, "AS64500", NETWORKS,
+                self.reports / "bad-nuclei.pdf",
+            )
 
     def test_build_report_writes_pdf(self):
         output = self.reports / "report.pdf"
