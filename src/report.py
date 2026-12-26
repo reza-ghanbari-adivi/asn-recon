@@ -15,6 +15,7 @@ Usage (rebuild a report from an existing scan tag):
 import argparse
 import csv
 import ipaddress
+import json
 import re
 import sys
 from collections import Counter, defaultdict
@@ -217,6 +218,16 @@ def load_report_data(reports_dir, tag):
             "Run the scanner first."
         )
     data["nuclei_ran"] = (reports_dir / files["nuclei"]).is_file()
+    coverage = {}
+    coverage_path = reports_dir / f"nuclei_coverage_{tag}.json"
+    if coverage_path.is_file():
+        try:
+            payload = json.loads(coverage_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                coverage = payload
+        except (OSError, ValueError):
+            coverage = {}
+    data["nuclei_coverage"] = coverage
     return data
 
 
@@ -684,6 +695,7 @@ def build_facts(data, networks=None):
         "nuclei_total": len(nuclei_rows),
         "nuclei_by_sev": nuclei_by_sev,
         "nuclei_ran": bool(data.get("nuclei_ran")),
+        "nuclei_coverage": data.get("nuclei_coverage") or {},
         "ip_names": ip_name_rows,
         "named_open_hosts": named_open_hosts,
         "unnamed_open_hosts": unnamed_open_hosts,
@@ -1430,6 +1442,72 @@ def _host_name_text(host):
     return ", ".join(names) if names else "No DNS name"
 
 
+def _host_primary_label(host):
+    """DNS name first when one exists, with the IP in parentheses."""
+    names = host.get("names") or []
+    if names:
+        return f"{', '.join(names)} ({host['ip']})"
+    return str(host.get("ip") or "")
+
+
+def _severity_count_text(counter):
+    parts = []
+    for severity in SEVERITIES:
+        value = int(counter.get(severity, 0) or 0)
+        if value:
+            parts.append(f"{value} {severity}")
+    return ", ".join(parts) or "none"
+
+
+def _nuclei_coverage_info(facts):
+    """Return per-CVE active-template coverage rows and aggregate counts."""
+    coverage = facts.get("nuclei_coverage") or {}
+    raw = coverage.get("cves")
+    mapping = {}
+    if isinstance(raw, dict):
+        mapping = raw
+    elif isinstance(raw, list):
+        mapping = {
+            str(item.get("cve") or ""): item
+            for item in raw if isinstance(item, dict)
+        }
+    counts = {
+        "eligible": 0, "excluded": 0, "not_in_profile": 0,
+        "no_template": 0, "unknown": 0,
+    }
+    rows = []
+    for cve_row in facts.get("cve_rows") or []:
+        cve = str(cve_row.get("CVE") or "")
+        entry = mapping.get(cve) if isinstance(mapping.get(cve), dict) else {}
+        status = str(entry.get("status") or "unknown")
+        if status not in counts:
+            status = "unknown"
+        counts[status] += 1
+        templates = entry.get("templates")
+        if not isinstance(templates, list):
+            templates = []
+        template_ids = []
+        excluded_tags = set()
+        for item in templates:
+            if not isinstance(item, dict):
+                continue
+            template_id = str(
+                item.get("template_id") or item.get("file") or ""
+            ).strip()
+            if template_id and template_id not in template_ids:
+                template_ids.append(template_id)
+            for tag in item.get("excluded_by") or []:
+                excluded_tags.add(str(tag))
+        rows.append({
+            "cve": cve,
+            "severity": _sev(cve_row.get("Severity")) or "Unknown",
+            "status": status,
+            "template_ids": template_ids,
+            "excluded_tags": sorted(excluded_tags),
+        })
+    return rows, counts, coverage.get("targets"), coverage.get("template_count")
+
+
 def _sort_ports(ports):
     return sorted(
         {str(port).strip() for port in ports or [] if str(port).strip()},
@@ -1612,11 +1690,14 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
     )[:3]
     primary_text = "; ".join(
-        f"{h['ip']}"
-        + (f" ({', '.join(h['names'])})" if h.get("names") else "")
+        f"{_host_primary_label(h)}"
         + f" - {len(h['ports'])} port(s), {len(h['cves'])} CVE candidate(s)"
         for h in primary_hosts
     ) or "none identified"
+    coverage_rows, coverage_counts, coverage_targets, coverage_templates = (
+        _nuclei_coverage_info(facts)
+    )
+    has_coverage = bool(facts.get("nuclei_coverage")) and bool(coverage_rows)
     matched_stacks = _matched_stack_names(facts)
     high_cves = [
         row for row in facts["cve_rows"]
@@ -1644,16 +1725,40 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         "review the findings and matched KEV candidates in this report"
     )
     if facts["nuclei_ran"]:
+        target_phrase = (
+            f"{coverage_targets} in-scope HTTP(S) endpoint(s)"
+            if coverage_targets else "the in-scope HTTP(S) endpoints"
+        )
         active_summary = (
-            f"<b>Active validation:</b> Nuclei KEV-tagged HTTP templates returned "
-            f"{facts['nuclei_total']} result(s) "
+            f"<b>Active validation:</b> Nuclei ran against {target_phrase} with "
+            f"KEV-tagged HTTP templates; {facts['nuclei_total']} match(es) "
             f"({facts['nuclei_by_sev'].get('Critical', 0)} Critical, "
             f"{facts['nuclei_by_sev'].get('High', 0)} High, "
             f"{facts['nuclei_by_sev'].get('Medium', 0)} Medium, "
             f"{facts['nuclei_by_sev'].get('Low', 0)} Low, "
-            f"{facts['nuclei_by_sev'].get('Info', 0)} Info). Each match is a "
-            "validation lead that still requires manual confirmation."
+            f"{facts['nuclei_by_sev'].get('Info', 0)} Info). "
         )
+        if has_coverage:
+            no_coverage = (
+                coverage_counts["no_template"] + coverage_counts["not_in_profile"]
+            )
+            active_summary += (
+                f"<b>Coverage is narrow:</b> of the {len(coverage_rows)} candidate "
+                f"CVE(s), {coverage_counts['eligible']} had an eligible template, "
+                f"{coverage_counts['excluded']} had a template skipped by the "
+                f"safety profile, and {no_coverage} have no eligible template. "
+                + (
+                    "A 0-match result therefore does not mean the hosts are patched "
+                    "or safe."
+                    if facts["nuclei_total"] == 0 else
+                    "Matches are validation leads; template coverage is still partial."
+                )
+            )
+        else:
+            active_summary += (
+                "Each match is a validation lead that still requires manual "
+                "confirmation."
+            )
     else:
         active_summary = (
             "<b>Active validation:</b> Nuclei template checks were not run for "
@@ -1840,8 +1945,11 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     # Hosts.
     story.append(Paragraph("Hosts to review first", styles["h3"]))
     story.append(Paragraph(
-        "Top hosts by issue score, plus the broadest service host and the host(s) "
-        "serving Tomcat.", styles["small"],
+        "One row per host, highest-risk first (plus the broadest service host and "
+        "the host(s) serving Tomcat). DNS names are shown first where available, "
+        "with the IP underneath. The counts are the number of observed findings, "
+        "unique candidate CVEs and active Nuclei matches recorded for each server, "
+        "broken down by severity.", styles["small"],
     ))
     ranked_hosts = sorted(
         facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
@@ -1870,22 +1978,33 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
 
     host_rows = []
     for host in review_hosts:
+        names = host.get("names") or []
+        if names:
+            server_html = f"<b>{_esc(', '.join(names))}</b><br/>{_esc(host['ip'])}"
+        else:
+            server_html = f"<b>{_esc(host['ip'])}</b><br/><i>No DNS name</i>"
+        server_html += (
+            f"<br/><i>Ports ({len(host['ports'])}): "
+            + _esc(", ".join(host["ports"]) or "none") + "</i>"
+        )
         sev_counts = host["finding_counts"]
+        cve_counts = Counter(host["cves"].values())
         nuclei_counts = host.get("nuclei_counts") or {}
-        critical_or_high = (
-            sev_counts.get("High", 0) + sev_counts.get("Critical", 0)
-            + nuclei_counts.get("Critical", 0) + nuclei_counts.get("High", 0)
-            + sum(
-                1 for severity in host["cves"].values()
-                if severity in ("Critical", "High")
-            )
+        active_total = sum(int(value or 0) for value in nuclei_counts.values())
+        counts_html = (
+            f"<b>Observed ({sum(sev_counts.values())}):</b> "
+            f"{_esc(_severity_count_text(sev_counts))}<br/>"
+            f"<b>CVE candidates ({len(host['cves'])}):</b> "
+            f"{_esc(_severity_count_text(cve_counts))}<br/>"
+            f"<b>Active hits:</b> {active_total}"
         )
         candidates = []
         for cve, severity in host["cves"].items():
             label = CVE_PLAIN.get(cve) or cve
             candidates.append((
                 SEVERITY_RANK.get(severity, 9),
-                f"{_sev(severity) or 'Unknown'}: {label} ({cve})",
+                _sev(severity) or "Unknown",
+                f"{label} ({cve})",
             ))
         for finding in host["findings"]:
             severity = _sev(finding.get("Severity"))
@@ -1894,7 +2013,8 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             if label:
                 candidates.append((
                     SEVERITY_RANK.get(severity, 9),
-                    f"{severity or 'Info'}: {label}",
+                    severity or "Info",
+                    label,
                 ))
         for row in host["nuclei"]:
             severity = _sev(row.get("Severity")) or "Info"
@@ -1905,28 +2025,38 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             )
             candidates.append((
                 SEVERITY_RANK.get(severity, 9),
-                f"{severity} (active): {label}",
+                severity,
+                f"{label} (active)",
             ))
-        unique_labels = []
-        for _, label in sorted(candidates, key=lambda item: (item[0], item[1])):
-            if label not in unique_labels:
-                unique_labels.append(label)
-        if unique_labels:
-            top_problems = "; ".join(unique_labels[:2])
-            if len(unique_labels) > 2:
-                top_problems += f" (+{len(unique_labels) - 2} more)"
+        unique_items = []
+        seen_labels = set()
+        for rank, severity, label in sorted(candidates, key=lambda item: (item[0], item[2])):
+            key = (severity, label)
+            if key in seen_labels:
+                continue
+            seen_labels.add(key)
+            unique_items.append((severity, label))
+        if unique_items:
+            top_problems_html = "<br/>".join(
+                f'<font color="{SEVERITY_COLORS.get(sev, "#475569")}">'
+                f"<b>{_esc(sev)}</b></font> {_esc(label)}"
+                for sev, label in unique_items[:3]
+            )
+            if len(unique_items) > 3:
+                top_problems_html += (
+                    f"<br/><i>+{len(unique_items) - 3} more issue(s)</i>"
+                )
         else:
-            top_problems = "-"
+            top_problems_html = "<i>None recorded</i>"
         host_rows.append([
-            _esc(host["ip"]),
-            _esc(_host_name_text(host)),
-            str(len(host["ports"])),
-            f"{critical_or_high} Critical/High",
-            _esc(top_problems),
+            _Markup(server_html),
+            _Markup(counts_html),
+            _Markup(top_problems_html),
         ])
     story.append(_table(
-        ["Host", "Server name(s)", "Ports", "Issues", "Top problem(s)"],
-        host_rows, [23 * mm, 39 * mm, 11 * mm, 21 * mm, 88 * mm],
+        ["Server (DNS name / IP, open ports)", "Issues by type and count",
+         "Top problems"],
+        host_rows, [56 * mm, 52 * mm, 74 * mm],
         styles, cell_style="table_cell_small",
     ))
     story.append(Spacer(1, 3))
@@ -2062,13 +2192,20 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         if not host["ports"]:
             continue
         names = host.get("names") or []
-        server_cell = _Markup(
-            f"<b>{_esc(host['ip'])}</b><br/>"
-            + (_esc(", ".join(names)) if names else "<i>No DNS name</i>")
-            + "<br/><i>Ports: "
-            + _esc(", ".join(host["ports"]) if host["ports"] else "none")
-            + "</i>"
-        )
+        if names:
+            server_cell = _Markup(
+                f"<b>{_esc(', '.join(names))}</b><br/>{_esc(host['ip'])}"
+                + "<br/><i>Ports: "
+                + _esc(", ".join(host["ports"]) if host["ports"] else "none")
+                + "</i>"
+            )
+        else:
+            server_cell = _Markup(
+                f"<b>{_esc(host['ip'])}</b><br/><i>No DNS name</i>"
+                + "<br/><i>Ports: "
+                + _esc(", ".join(host["ports"]) if host["ports"] else "none")
+                + "</i>"
+            )
         observed = _host_observed_rows(host)
         if observed:
             observed_html = "<br/>".join(
@@ -2115,10 +2252,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             _Markup(active_html),
         ])
     story.append(_table(
-        ["Server (IP, DNS name, open ports)", "Observed issues",
+        ["Server (DNS name, IP, open ports)", "Observed issues",
          "Vulnerability candidates", "Active check"],
         server_rows,
-        [38 * mm, 52 * mm, 62 * mm, 30 * mm],
+        [42 * mm, 52 * mm, 62 * mm, 26 * mm],
         styles, cell_style="table_cell_small",
     ))
     story.append(Spacer(1, 5))
@@ -2138,6 +2275,27 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             "as exploitable.",
             styles["small"],
         ))
+        meta_bits = []
+        if coverage_targets:
+            meta_bits.append(f"{coverage_targets} in-scope HTTP(S) endpoint(s)")
+        if coverage_templates:
+            meta_bits.append(
+                f"{coverage_templates} HTTP template(s) loaded in the active profile"
+            )
+        if facts["nuclei_ran"]:
+            meta_bits.append(f"{facts['nuclei_total']} match(es) returned")
+        if meta_bits:
+            excluded_tags_text = ", ".join(
+                (facts.get("nuclei_coverage") or {}).get("excluded_tags") or []
+            )
+            story.append(Spacer(1, 2))
+            story.append(_callout(
+                "<b>What ran:</b> " + _esc("; ".join(meta_bits)) + ". "
+                "Profile: tag <b>kev</b>; excluded tags: "
+                + _esc(excluded_tags_text or "not recorded") + ".",
+                styles,
+            ))
+            story.append(Spacer(1, 3))
         if facts["nuclei_rows"]:
             active_rows = []
             for row in facts["nuclei_rows"]:
@@ -2183,6 +2341,92 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             story.append(Paragraph(
                 "No Nuclei template matched any in-scope endpoint in this scan.",
                 styles["small"],
+            ))
+        if has_coverage:
+            no_coverage = (
+                coverage_counts["no_template"] + coverage_counts["not_in_profile"]
+            )
+            story.append(Spacer(1, 4))
+            story.append(Paragraph(
+                "Why the active check found nothing"
+                if facts["nuclei_total"] == 0
+                else "Active template coverage for the candidate CVEs",
+                styles["h3"],
+            ))
+            if facts["nuclei_total"] == 0:
+                lead = (
+                    "<b>0 active matches is not proof that these servers are safe.</b> "
+                )
+            else:
+                lead = (
+                    "<b>Active matches are validation leads, not full coverage.</b> "
+                )
+            story.append(Paragraph(
+                lead
+                + f"Of the {len(coverage_rows)} candidate CVE(s), "
+                f"{coverage_counts['eligible']} had an eligible template included in "
+                f"the active scan, {coverage_counts['excluded']} had a template that "
+                f"was skipped by the safety profile, and {no_coverage} have no "
+                "eligible template at all. Nuclei only tests the specific exploit "
+                "pattern encoded in each template; it does not read installed patch "
+                "levels, and the KEV-tagged HTTP subset covers only a small fraction "
+                "of known CVEs. The version-based vulnerability candidates in this "
+                "report remain open until the actual builds/patches are verified.",
+                styles["small"],
+            ))
+            coverage_table_rows = []
+            for item in coverage_rows:
+                status = item["status"]
+                template_ids = item["template_ids"]
+                template_text = ", ".join(template_ids)
+                if status == "eligible":
+                    status_text = "Template ran"
+                    outcome = (
+                        f"The {template_text or 'Nuclei'} template was included in "
+                        "the active KEV profile and returned no match."
+                        if facts["nuclei_total"] == 0 else
+                        f"The {template_text or 'Nuclei'} template was included in "
+                        "the active KEV profile; see results above."
+                    )
+                elif status == "excluded":
+                    status_text = "Skipped (safety)"
+                    tags_text = ", ".join(item["excluded_tags"]) or "intrusive"
+                    outcome = (
+                        f"The {template_text or 'Nuclei'} template exists but was "
+                        "excluded by the conservative profile "
+                        f"(safety tag(s): {tags_text}); intrusive templates may "
+                        "upload files or change server state, so they are not run "
+                        "automatically."
+                    )
+                elif status == "not_in_profile":
+                    status_text = "Not in profile"
+                    outcome = (
+                        "A template exists but it is not tagged for the selected "
+                        "active profile."
+                    )
+                elif status == "no_template":
+                    status_text = "No template"
+                    outcome = (
+                        "No Nuclei template for this CVE exists in the selected "
+                        "templates repository."
+                    )
+                else:
+                    status_text = "Unknown"
+                    outcome = (
+                        "Template coverage metadata is not available for this CVE."
+                    )
+                coverage_table_rows.append([
+                    _Markup(f"<b>{_esc(item['cve'])}</b>"),
+                    _Markup(_sev_markup(item["severity"])),
+                    _esc(status_text),
+                    _esc(outcome),
+                ])
+            story.append(_table(
+                ["Candidate CVE", "Severity", "Template coverage",
+                 "What happened in the active scan"],
+                coverage_table_rows,
+                [28 * mm, 17 * mm, 27 * mm, 110 * mm],
+                styles, cell_style="table_cell_small",
             ))
         story.append(Spacer(1, 5))
 

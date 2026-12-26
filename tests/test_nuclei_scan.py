@@ -231,5 +231,63 @@ class RunTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class CoverageTests(unittest.TestCase):
+    def _write_template(self, root, filename, text):
+        path = Path(root) / "http" / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_template_coverage_classifies_eligible_excluded_and_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_template(
+                tmp, "CVE-2024-0001.yaml",
+                "id: CVE-2024-0001\ninfo:\n  name: First\n  severity: high\n"
+                "  tags: cve,cve2024,kev,vuln\nhttp:\n  - method: GET\n",
+            )
+            self._write_template(
+                tmp, "CVE-2024-0002.yaml",
+                "id: CVE-2024-0002\ninfo:\n  name: Second\n  severity: critical\n"
+                "  tags: cve,cve2024,intrusive,kev\nhttp:\n  - method: PUT\n",
+            )
+            self._write_template(
+                tmp, "not-a-cve.yaml",
+                "id: something\ninfo:\n  name: Third\n  tags: kev,cve\n"
+                "http:\n  - method: GET\n",
+            )
+            result = nuclei_scan.template_coverage(
+                ["CVE-2024-0001", "CVE-2024-0002", "CVE-2024-9999"],
+                template_root=tmp, tags="kev",
+            )
+            self.assertEqual(result["template_count"], 2)
+            self.assertEqual(
+                result["cves"]["CVE-2024-0001"]["status"], "eligible"
+            )
+            self.assertEqual(
+                result["cves"]["CVE-2024-0002"]["status"], "excluded"
+            )
+            self.assertEqual(
+                result["cves"]["CVE-2024-0002"]["templates"][0]["excluded_by"],
+                ["intrusive"],
+            )
+            self.assertEqual(
+                result["cves"]["CVE-2024-9999"]["status"], "no_template"
+            )
+
+    def test_template_coverage_flags_templates_outside_selected_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_template(
+                tmp, "CVE-2024-0003.yaml",
+                "id: CVE-2024-0003\ninfo:\n  name: Other\n  severity: high\n"
+                "  tags: cve,cve2024,other\nhttp:\n  - method: GET\n",
+            )
+            result = nuclei_scan.template_coverage(
+                ["CVE-2024-0003"], template_root=tmp, tags="kev",
+            )
+            self.assertEqual(result["template_count"], 0)
+            self.assertEqual(
+                result["cves"]["CVE-2024-0003"]["status"], "not_in_profile"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

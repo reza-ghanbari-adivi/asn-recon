@@ -2,6 +2,7 @@
 
 import csv
 import ipaddress
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -307,10 +308,39 @@ class ReportBuildTests(unittest.TestCase):
                 "Timestamp": "2026-12-26T00:00:00Z", "Source": "nuclei",
             }],
         )
+        (self.reports / f"nuclei_coverage_{TAG}.json").write_text(
+            json.dumps({
+                "targets": 2,
+                "template_count": 384,
+                "excluded_tags": list(nuclei_scan.EXCLUDED_TAGS),
+                "cves": {
+                    "CVE-2026-105519": {
+                        "status": "no_template", "templates": [],
+                    },
+                    "CVE-2016-8735": {
+                        "status": "excluded",
+                        "templates": [{
+                            "template_id": "CVE-2016-8735",
+                            "excluded_by": ["intrusive"],
+                        }],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
         data = report.load_report_data(self.reports, TAG)
         self.assertTrue(data["nuclei_ran"])
+        self.assertEqual(data["nuclei_coverage"]["targets"], 2)
         facts = report.build_facts(data, NETWORKS)
         self.assertEqual(facts["nuclei_total"], 1)
+        rows, counts, targets, templates = report._nuclei_coverage_info(facts)
+        self.assertEqual(targets, 2)
+        self.assertEqual(templates, 384)
+        self.assertEqual(counts["eligible"], 0)
+        self.assertEqual(counts["excluded"], 1)
+        self.assertEqual(counts["no_template"], 1)
+        self.assertEqual(rows[0]["cve"], "CVE-2016-8735")
+        self.assertEqual(rows[0]["excluded_tags"], ["intrusive"])
         self.assertEqual(facts["nuclei_by_sev"]["High"], 1)
         self.assertEqual(facts["active_by_sev"]["High"], 1)
         self.assertEqual(facts["issues_total"], 5)

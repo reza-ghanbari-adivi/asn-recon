@@ -20,6 +20,7 @@ A hostname resolving to an IP does not grant authorization.
 import argparse
 import csv
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -1990,6 +1991,33 @@ def main():
         VULN_REPORT_COLUMNS,
         vulnerability_rows,
     )
+
+    if nuclei_ran:
+        try:
+            candidate_cves = [
+                row.get("CVE") for row in vulnerability_rows
+                if str(row.get("Applicability") or "").strip().lower()
+                != "not applicable"
+            ]
+            coverage = nuclei_scan.template_coverage(
+                candidate_cves,
+                template_root=args.nuclei_templates,
+                tags=args.nuclei_tags,
+            )
+            coverage.update({
+                "targets": len(nuclei_scan.build_targets(rows, networks)),
+                "results": len(nuclei_rows),
+                "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            })
+            (REPORTS / f"nuclei_coverage_{tag}.json").write_text(
+                json.dumps(coverage, indent=2), encoding="utf-8",
+            )
+            print(
+                f"[+] Nuclei coverage: {coverage['template_count']} template(s) in the "
+                f"active profile, {len(candidate_cves)} candidate CVE(s) checked"
+            )
+        except (nuclei_scan.NucleiUnavailable, OSError, ValueError) as exc:
+            print(f"[!] Nuclei coverage summary skipped: {exc}")
 
     print("\n[+] Initial inventory and hostname enumeration finished. Primary reports saved.")
     review_other_origins(mappings, asn, networks, tag, auto_save=args.yes)

@@ -12,6 +12,7 @@ import csv
 import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -168,6 +169,142 @@ def resolve_template_paths(template_root=None, template_paths=None):
             "with 'nuclei -update-templates' or set NUCLEI_TEMPLATES_DIR."
         )
     return [str(root)]
+
+
+def _template_tags(text):
+    """Best-effort extraction of info.tags from a Nuclei YAML template."""
+    match = re.search(r"(?m)^\s*tags:\s*(.*?)\s*$", str(text or ""))
+    if not match:
+        return []
+    raw = match.group(1).strip()
+    if raw.startswith("["):
+        raw = raw.strip("[]")
+    if raw:
+        values = raw.split(",")
+    else:
+        values = []
+        for line in text[match.end():].splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                values.append(stripped[2:].strip())
+            elif stripped:
+                break
+    cleaned = []
+    for value in values:
+        tag = str(value).strip().strip("'\"").lower()
+        if tag and tag not in cleaned:
+            cleaned.append(tag)
+    return cleaned
+
+
+def _template_id(text, fallback):
+    match = re.search(r"(?m)^id:\s*(\S+)", str(text or ""))
+    return match.group(1).strip("'\"") if match else str(fallback or "")
+
+
+def _is_http_template(text):
+    return bool(re.search(r"(?m)^http:\s*$", str(text or "")))
+
+
+def _template_cve_ids(text, stem):
+    ids = set()
+    if re.fullmatch(r"cve-\d{4}-\d+", str(stem or ""), re.IGNORECASE):
+        ids.add(str(stem).upper())
+    for match in re.finditer(
+        r"(?im)^\s*(?:id|cve-id)\s*:\s*(.+?)\s*$", str(text or "")
+    ):
+        for part in re.split(r"[,\s]+", match.group(1)):
+            part = part.strip().strip("'\"")
+            if re.fullmatch(r"(?i)cve-\d{4}-\d+", part):
+                ids.add(part.upper())
+    return ids
+
+
+def _iter_template_files(template_root=None, template_paths=None):
+    seen = set()
+    for path in resolve_template_paths(template_root, template_paths):
+        candidate = Path(path).expanduser()
+        if candidate.is_file():
+            files = [candidate]
+        elif candidate.is_dir():
+            files = list(candidate.rglob("*.yaml")) + list(candidate.rglob("*.yml"))
+        else:
+            continue
+        for file_path in files:
+            resolved = file_path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            yield file_path
+
+
+def template_coverage(
+    cve_ids, template_root=None, template_paths=None, tags=DEFAULT_TAGS,
+):
+    """Summarise whether each candidate CVE has an eligible Nuclei template.
+
+    Scans the local template checkout once. For every requested CVE it reports
+    whether a template exists and, if so, whether the active conservative
+    profile would run it or skip it because of an excluded safety tag.
+    """
+    selected = [
+        tag.lower() for tag in _split_list(tags)
+        if tag.lower() not in ("all", "*", "any")
+    ]
+    excluded = {tag.lower() for tag in EXCLUDED_TAGS}
+    wanted = sorted({
+        str(cve).strip().upper() for cve in (cve_ids or []) if str(cve).strip()
+    })
+    hits = {cve: [] for cve in wanted}
+    template_count = 0
+
+    for file_path in _iter_template_files(template_root, template_paths):
+        try:
+            text = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not _is_http_template(text):
+            continue
+        template_tags = _template_tags(text)
+        tag_set = set(template_tags)
+        excluded_by = sorted(tag_set & excluded)
+        selected_ok = (not selected) or any(tag in tag_set for tag in selected)
+        if selected_ok and not excluded_by:
+            template_count += 1
+        found_ids = _template_cve_ids(text, file_path.stem)
+        for cve in wanted:
+            if cve not in found_ids:
+                continue
+            hits[cve].append({
+                "template_id": _template_id(text, file_path.stem),
+                "file": file_path.name,
+                "tags": template_tags,
+                "excluded_by": excluded_by,
+                "selected_by_profile": selected_ok,
+            })
+
+    cves = {}
+    for cve in wanted:
+        templates = hits[cve]
+        if not templates:
+            status = "no_template"
+        elif any(
+            item["selected_by_profile"] and not item["excluded_by"]
+            for item in templates
+        ):
+            status = "eligible"
+        elif any(item["excluded_by"] for item in templates):
+            status = "excluded"
+        else:
+            status = "not_in_profile"
+        cves[cve] = {"status": status, "templates": templates}
+
+    return {
+        "cves": cves,
+        "template_count": template_count,
+        "tags": list(_split_list(tags)),
+        "excluded_tags": list(EXCLUDED_TAGS),
+    }
 
 
 def find_nuclei_binary(explicit=None):
