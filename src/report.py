@@ -2368,7 +2368,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             ["CVE", "Severity / CVSS", "Endpoints", "Matched product",
              "Why it is unverified and what to check"],
             advisory_rows,
-            [26 * mm, 16 * mm, 17 * mm, 30 * mm, 93 * mm],
+            [31 * mm, 15 * mm, 16 * mm, 29 * mm, 91 * mm],
             styles, cell_style="table_cell_small",
         ))
         story.append(Spacer(1, 5))
