@@ -1972,7 +1972,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                 ".NET, IIS or SQL Server) where the affected version or patch level "
                 "could not be read from the outside. They are not counted as "
                 "findings, scores or remediation priorities; they are listed for "
-                "owner validation in the advisory section."
+                "owner validation in the advisory section. Some are CISA KEV entries "
+                "under active exploitation and are highlighted separately as not "
+                "externally verifiable - do not read 'not counted' as 'not "
+                "vulnerable'."
             ]
             if facts["advisory_cves"] else []
         ),
@@ -2011,6 +2014,97 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     ]
     for bullet in summary_bullets:
         story.append(Paragraph(bullet, styles["bullet"], bulletText="-"))
+
+    # Actively exploited product-family advisories that cannot be ruled out from
+    # outside. This is deliberately prominent so a "not counted as a candidate"
+    # result is never read as "not vulnerable".
+    featured = [
+        row for row in facts["advisory_cve_rows"]
+        if str(row.get("Ransomware_Use") or "").strip().lower() == "known"
+        or str(row.get("CVE") or "").upper() in ("CVE-2026-142748", "CVE-2026-105519")
+    ]
+    if featured:
+        story.append(Spacer(1, 3))
+        story.append(Paragraph(
+            "Actively exploited and not externally verifiable", styles["h2"],
+        ))
+        story.append(Paragraph(
+            "These CISA KEV entries affect the product families observed on your "
+            "hosts, but the affected version/patch level cannot be read from the "
+            "banner. They are <b>not ruled out</b> by this scan: they sit in the "
+            "advisory watchlist because they could not be tied to a confirmed "
+            "vulnerable version, which is different from being safe. Verify the "
+            "installed build/patch on each host.",
+            styles["small"],
+        ))
+        for row in featured:
+            cve = str(row.get("CVE") or "")
+            endpoints = [
+                value.strip()
+                for value in str(row.get("Affected_endpoints") or "").split(";")
+                if value.strip()
+            ]
+            hosts = sorted({value.split(":")[0] for value in endpoints})
+            ransomware = (
+                " <b>Known ransomware use.</b>"
+                if str(row.get("Ransomware_Use") or "").strip().lower() == "known"
+                else ""
+            )
+            reason = str(row.get("Applicability_Reason") or "").strip()
+            reason = re.sub(
+                r"^the banner does not expose the patch level; verify the "
+                r"installed build and whether ",
+                "Confirm whether ",
+                reason,
+            )
+            if reason:
+                reason = reason[:1].upper() + reason[1:]
+            story.append(Paragraph(
+                f"<b>{_esc(cve)}</b> - {_esc(row.get('Vulnerability_Name') or cve)} "
+                f"({_esc(row.get('Severity') or '')} "
+                f"{_esc(str(row.get('CVSS') or '').strip())}). "
+                f"Observed on {len(hosts)} host(s) / {len(endpoints)} endpoint(s); "
+                f"KEV added {_esc(row.get('Date_Added') or 'n/a')}.{ransomware} "
+                f"<i>{_esc(reason)}</i>",
+                styles["bullet"], bulletText="-",
+            ))
+        nemesis = next(
+            (row for row in featured if str(row.get("CVE")) == "CVE-2026-142748"),
+            None,
+        )
+        if nemesis:
+            nemesis_endpoints = [
+                value.strip()
+                for value in str(nemesis.get("Affected_endpoints") or "").split(";")
+                if value.strip()
+            ]
+            nemesis_hosts = sorted({
+                value.split(":")[0] for value in nemesis_endpoints
+            })
+            story.append(Spacer(1, 2))
+            story.append(_callout(
+                "<b>NemesIIS (CVE-2026-142748) - urgent.</b> Classic ASP.NET on "
+                ".NET Framework (3.5, 4.6.2-4.7.2, 4.8, 4.8.1) allows "
+                "unauthenticated remote code execution through the ASP.NET dynamic "
+                "compilation pipeline. It was added to CISA KEV on 2026-12-09 and is "
+                "under mass exploitation. Your scan observed classic ASP.NET on "
+                f"{len(nemesis_hosts)} host(s): "
+                + _esc(_short_endpoints(nemesis_hosts, 8))
+                + ". The banner exposes the CLR version (4.0.30319), which is shared "
+                "by all .NET Framework 4.x builds, so the patch level cannot be "
+                "determined remotely. If the December 2026 .NET Framework "
+                "cumulative update is not installed, these hosts are affected. "
+                "Confirm the installed build on each host, for example in "
+                "PowerShell:<br/><font face='Courier'>Get-ItemProperty "
+                "'HKLM:\\SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full' "
+                "| Select-Object Version, Release</font><br/>and compare the release "
+                "against the Microsoft advisory (and confirm the December 2026 "
+                "update is present). Until that is done, treat these hosts as at "
+                "risk and consider virtual patching, WAF rules and request "
+                "filtering.",
+                styles, width=content_width,
+            ))
+        story.append(Spacer(1, 4))
 
     # Scope and method.
     story.append(Paragraph("Scope, method and data quality", styles["h2"]))
@@ -2425,7 +2519,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             "affected version or patch level could not be read from the outside. "
             "They are listed so an owner can verify them, but they are not counted "
             "as issues, version-gated candidates, scores or remediation priorities. "
-            "A match here is not evidence that the installed build is vulnerable.",
+            "A match here is not evidence that the installed build is vulnerable - "
+            "and, importantly, it is not evidence that it is safe either: entries "
+            "flagged above as actively exploited and not externally verifiable stay "
+            "open until the patch level is confirmed on the host.",
             styles["small"],
         ))
         advisory_rows = []
@@ -2928,6 +3025,18 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             + f" affecting {stack_text}: " + ", ".join(top_ids) + suffix +
             ". Confirm the installed build and the configuration prerequisite stated "
             "in the issue detail before treating the candidate as exploitable."
+        )
+    nemesis_open = any(
+        str(row.get("CVE") or "") == "CVE-2026-142748"
+        for row in facts["advisory_cve_rows"]
+    )
+    if nemesis_open:
+        immediate.append(
+            "NemesIIS (CVE-2026-142748): treat every host exposing classic ASP.NET "
+            "as potentially affected until the December 2026 .NET Framework update "
+            "is confirmed installed. Verify the .NET Framework build (for example "
+            "the NDP\\v4\\Full Release value), apply the update, and use WAF/virtual "
+            "patching until then."
         )
     if facts["exposed_findings"]:
         exposed_names = sorted({
