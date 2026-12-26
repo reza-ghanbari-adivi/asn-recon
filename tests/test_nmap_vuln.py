@@ -96,11 +96,64 @@ class ParseTests(unittest.TestCase):
             "Medium",
         )
         self.assertEqual(
+            nmap_vuln.classify_severity(
+                "http-phpmyadmin-dir-traversal", "State: LIKELY VULNERABLE"
+            ),
+            "Low",
+        )
+        self.assertEqual(
             nmap_vuln.classify_severity("ssl-enum-ciphers", "TLS 1.0 enabled"),
             "Low",
         )
         self.assertEqual(
             nmap_vuln.classify_severity("some-info", "hello"), "Info"
+        )
+
+    def test_classify_confidence(self):
+        self.assertEqual(
+            nmap_vuln.classify_confidence("x", "State: VULNERABLE"), "High"
+        )
+        self.assertEqual(
+            nmap_vuln.classify_confidence("x", "State: LIKELY VULNERABLE"),
+            "Low (heuristic)",
+        )
+        self.assertEqual(
+            nmap_vuln.classify_confidence("x", "references CVE-2024-0001"),
+            "Low (version reference)",
+        )
+        self.assertEqual(nmap_vuln.classify_confidence("x", "hello"), "Informational")
+
+    def test_noise_is_filtered(self):
+        for output in (
+            "ERROR: Script execution failed (use -d to debug)",
+            "The SMTP server is not Exim: NOT VULNERABLE",
+            "No reply from server (TIMEOUT)",
+            "Couldn't find any DOM based XSS.",
+            "State: UNKNOWN (unable to test)",
+            "Could not negotiate a connection",
+            "returned less data than it was supposed to",
+            "",
+        ):
+            self.assertTrue(nmap_vuln.is_noise(output), output)
+        self.assertFalse(nmap_vuln.is_noise("State: VULNERABLE"))
+        # litespeed false positive: script echoed an HTML page, not source code.
+        self.assertTrue(nmap_vuln.is_noise(
+            "<!DOCTYPE html><html>login</html>", "http-litespeed-sourcecode-download"
+        ))
+
+    def test_extra_classifications(self):
+        self.assertEqual(nmap_vuln.classify_severity("http-enum", "/blog/ Blog"), "Info")
+        self.assertEqual(
+            nmap_vuln.classify_severity(
+                "http-vuln-cve2010-0738", "/jmx-console/: Authentication was not required"
+            ),
+            "Medium",
+        )
+        self.assertEqual(
+            nmap_vuln.classify_confidence(
+                "http-vuln-cve2010-0738", "/jmx-console/: Authentication was not required"
+            ),
+            "High",
         )
 
 

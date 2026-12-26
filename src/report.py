@@ -2605,13 +2605,15 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                 ),
                 _esc(str(row.get("Script_ID") or "")),
                 _Markup(_sev_markup(row.get("Severity"))),
+                _esc(str(row.get("Confidence") or "")),
                 _esc(str(row.get("CVEs") or "")[:120]),
                 _esc(str(row.get("Output") or "")[:600]),
             ])
         story.append(_table(
-            ["Endpoint", "NSE script", "Severity", "CVEs in output", "Raw output (truncated)"],
+            ["Endpoint", "NSE script", "Severity", "Confidence",
+             "CVEs in output", "Raw output (truncated)"],
             nmap_rows,
-            [22 * mm, 30 * mm, 14 * mm, 34 * mm, 83 * mm],
+            [17 * mm, 29 * mm, 12 * mm, 20 * mm, 30 * mm, 73 * mm],
             styles, cell_style="table_cell_small",
         ))
         story.append(Spacer(1, 5))

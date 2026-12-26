@@ -19,10 +19,22 @@ from pathlib import Path
 
 NMAP_VULN_COLUMNS = [
     "IP", "Port", "Protocol", "Service", "Product", "Version",
-    "Script_ID", "Severity", "CVEs", "Output", "Source",
+    "Script_ID", "Severity", "Confidence", "CVEs", "Output", "Source",
 ]
 
 CVE_PATTERN = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
+
+# Nmap outputs that mean "nothing was found / the check could not run".
+NOISE_PATTERNS = (
+    re.compile(r"script execution failed", re.IGNORECASE),
+    re.compile(r"\bnot vulnerable\b", re.IGNORECASE),
+    re.compile(r"no reply from server", re.IGNORECASE),
+    re.compile(r"couldn'?t find any", re.IGNORECASE),
+    re.compile(r"state:\s*unknown", re.IGNORECASE),
+    re.compile(r"unable to test", re.IGNORECASE),
+    re.compile(r"could not negotiate", re.IGNORECASE),
+    re.compile(r"returned less data", re.IGNORECASE),
+)
 
 # Nmap script selector: all vulnerability checks except denial-of-service ones.
 DEFAULT_SCRIPT_EXPR = "vuln and not dos"
@@ -116,15 +128,51 @@ def run_scan(rows, networks, output_xml, nmap_bin=None,
     return Path(output_xml)
 
 
+def is_noise(output, script_id=""):
+    """True when an NSE result indicates no finding or a failed check."""
+    text = str(output or "").strip()
+    if not text:
+        return True
+    if any(pattern.search(text) for pattern in NOISE_PATTERNS):
+        return True
+    identifier = str(script_id or "").lower()
+    if identifier.startswith("http-litespeed") and re.search(
+        r"<!doctype|<html", text, re.IGNORECASE
+    ):
+        # The script echoed the HTML page, not PHP source: known false positive.
+        return True
+    return False
+
+
 def classify_severity(script_id, output):
     """Best-effort severity for one NSE result (always a review lead)."""
     text = str(output or "").upper()
     identifier = str(script_id or "").lower()
+    if identifier == "http-enum":
+        return "Info"
+    if "LIKELY VULNERABLE" in text:
+        return "Low"
+    if "AUTHENTICATION WAS NOT REQUIRED" in text:
+        return "Medium"
     if "VULNERABLE" in text or CVE_PATTERN.search(text or ""):
         return "Medium"
     if identifier.startswith(("http-vuln", "ssl-", "smb-vuln", "ftp-vuln")):
         return "Low"
     return "Info"
+
+
+def classify_confidence(script_id, output):
+    """How strongly the NSE output supports the result."""
+    text = str(output or "").upper()
+    if "LIKELY VULNERABLE" in text:
+        return "Low (heuristic)"
+    if "AUTHENTICATION WAS NOT REQUIRED" in text:
+        return "High"
+    if "VULNERABLE" in text:
+        return "High"
+    if CVE_PATTERN.search(text or ""):
+        return "Low (version reference)"
+    return "Informational"
 
 
 def _script_cves(output):
@@ -209,7 +257,7 @@ def _host_scripts(host):
 def _script_row(ip, port, protocol, service, product, version, script):
     script_id = str(script.get("id") or "").strip()
     output = str(script.get("output") or "").strip()
-    if not script_id or not output:
+    if not script_id or not output or is_noise(output, script_id):
         return None
     cves = _script_cves(output)
     return {
@@ -221,6 +269,7 @@ def _script_row(ip, port, protocol, service, product, version, script):
         "Version": version,
         "Script_ID": script_id,
         "Severity": classify_severity(script_id, output),
+        "Confidence": classify_confidence(script_id, output),
         "CVEs": "; ".join(cves),
         "Output": output[:8000],
         "Source": "nmap-nse",
