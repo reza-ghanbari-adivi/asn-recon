@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Run one authorized monthly attack-surface assessment for AS62367 and
 # produce one consolidated PDF report. Passive inventory/DNS/exposure checks
-# are followed by optional Nuclei active HTTP validation (KEV-tagged templates
-# by default, conservative excluded-tag profile). Extra arguments are passed
-# through to src/asn_recon.py (for example --rate 1500 or --ptr-all).
+# are followed by optional active validation: Nuclei HTTP templates and Nmap
+# NSE vulnerability scripts, plus a version-based NVD CVE match covering all
+# CVEs (not just CISA KEV). Extra arguments are passed through to
+# src/asn_recon.py (for example --rate 1500 or --ptr-all).
 #
 # Usage:
 #   ./monthly_report.sh
@@ -38,6 +39,8 @@ mkdir -p "$ROOT/logs" "$ROOT/reports/monthly"
     --ptr-all \
     --refresh-vuln-csv \
     --nuclei \
+    --nmap-vuln \
+    --nvd \
     --pdf-report \
     "$@"
 

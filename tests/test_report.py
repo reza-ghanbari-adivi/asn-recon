@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 from src import nuclei_scan
+from src import nmap_vuln
+from src import nvd_match
 from src import report
 
 try:
@@ -371,6 +373,56 @@ class ReportBuildTests(unittest.TestCase):
             "CVE-2026-0001",
         )
         output = self.reports / "report-nuclei.pdf"
+        path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
+        self.assertTrue(path.is_file())
+        self.assertGreater(path.stat().st_size, 2000)
+
+    def test_nvd_and_nmap_flow_into_facts_and_report(self):
+        write_csv(
+            self.reports / f"nvd_matches_{TAG}.csv",
+            nvd_match.NVD_MATCH_COLUMNS,
+            [
+                {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp",
+                 "Service": "http", "Product": "Apache Tomcat",
+                 "Version": "9.0.91", "CPE": "cpe:2.3:a:apache:tomcat:9.0.91",
+                 "CVE": "CVE-2025-24813", "Severity": "Critical", "CVSS": "9.8",
+                 "CVSS_Vector": "CVSS:3.1/AV:N", "CWE": "CWE-22",
+                 "Published": "2025-03-10", "VulnStatus": "Analyzed", "KEV": "Yes",
+                 "Description": "Tomcat partial PUT.", "Reference": "https://example.test",
+                 "Evidence_Level": "version", "Source": "NVD"},
+                {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp",
+                 "Service": "http", "Product": "Apache Tomcat",
+                 "Version": "9.0.91", "CPE": "cpe:2.3:a:apache:tomcat:9.0.91",
+                 "CVE": "CVE-2024-0001", "Severity": "Medium", "CVSS": "5.3",
+                 "CVSS_Vector": "CVSS:3.1/AV:N", "CWE": "CWE-79",
+                 "Published": "2024-01-01", "VulnStatus": "Analyzed", "KEV": "",
+                 "Description": "Example.", "Reference": "https://example.test",
+                 "Evidence_Level": "version", "Source": "NVD"},
+            ],
+        )
+        write_csv(
+            self.reports / f"nmap_vuln_{TAG}.csv",
+            nmap_vuln.NMAP_VULN_COLUMNS,
+            [{
+                "IP": "192.0.2.11", "Port": "80", "Protocol": "tcp",
+                "Service": "http", "Product": "Apache Tomcat",
+                "Version": "9.0.91", "Script_ID": "vulners",
+                "Severity": "Medium", "CVEs": "CVE-2025-24813",
+                "Output": "cpe:/a:apache:tomcat:9.0.91 ...",
+                "Source": "nmap-nse",
+            }],
+        )
+        data = report.load_report_data(self.reports, TAG)
+        self.assertTrue(data["nvd_ran"])
+        self.assertTrue(data["nmap_ran"])
+        facts = report.build_facts(data, NETWORKS)
+        self.assertEqual(facts["nvd_total"], 2)
+        self.assertEqual(facts["nvd_unique_count"], 2)
+        self.assertEqual(len(facts["nvd_kev"]), 1)
+        self.assertEqual(facts["nvd_by_sev"]["Critical"], 1)
+        self.assertEqual(facts["nmap_total"], 1)
+        self.assertIn("192.0.2.11", facts["nvd_by_host"])
+        output = self.reports / "report-nvd.pdf"
         path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
         self.assertTrue(path.is_file())
         self.assertGreater(path.stat().st_size, 2000)

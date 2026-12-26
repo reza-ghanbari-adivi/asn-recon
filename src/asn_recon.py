@@ -65,6 +65,16 @@ try:
 except ImportError:  # executed directly as src/asn_recon.py
     import nuclei_scan
 
+try:
+    from src import nvd_match
+except ImportError:  # executed directly as src/asn_recon.py
+    import nvd_match
+
+try:
+    from src import nmap_vuln
+except ImportError:  # executed directly as src/asn_recon.py
+    import nmap_vuln
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
@@ -1732,6 +1742,46 @@ def main():
         default=15,
         help="Nuclei template concurrency (default: 15)",
     )
+    parser.add_argument(
+        "--nmap-vuln",
+        action="store_true",
+        help=(
+            "Run Nmap NSE vulnerability checks (script category 'vuln', DoS "
+            "scripts excluded) on in-scope open ports and record raw output"
+        ),
+    )
+    parser.add_argument(
+        "--nmap-bin",
+        help="Nmap executable for --nmap-vuln (default: nmap on PATH)",
+    )
+    parser.add_argument(
+        "--nmap-vuln-scripts",
+        default=nmap_vuln.DEFAULT_SCRIPT_EXPR,
+        help="Nmap --script expression for --nmap-vuln (default: 'vuln and not dos')",
+    )
+    parser.add_argument(
+        "--nmap-vuln-script-timeout",
+        default="90s",
+        help="Per-script timeout for --nmap-vuln (default: 90s)",
+    )
+    parser.add_argument(
+        "--nmap-vuln-host-timeout",
+        default="20m",
+        help="Per-host timeout for --nmap-vuln (default: 20m)",
+    )
+    parser.add_argument(
+        "--nvd",
+        action="store_true",
+        help=(
+            "Match detected product/version pairs against ALL NVD CVEs using "
+            "CPE version ranges (not just CISA KEV); cached in state/"
+        ),
+    )
+    parser.add_argument(
+        "--skip-nvd",
+        action="store_true",
+        help="Explicitly skip the NVD version-based CVE match",
+    )
 
     args = parser.parse_args()
     env_dns_servers = os.getenv("IRAN_DNS_SERVERS", "").strip()
@@ -1846,6 +1896,30 @@ def main():
         except (nuclei_scan.NucleiUnavailable, RuntimeError, OSError) as exc:
             print(f"[!] Nuclei active scan skipped: {exc}")
 
+    nmap_rows = []
+    nmap_ran = False
+
+    if args.nmap_vuln:
+        print("\n[+] Running Nmap NSE active vulnerability checks on in-scope ports...")
+        try:
+            xml_path = REPORTS / f"nmap_vuln_{tag}.xml"
+            nmap_vuln.run_scan(
+                rows, networks, xml_path,
+                nmap_bin=args.nmap_bin,
+                script_expr=args.nmap_vuln_scripts,
+                script_timeout=args.nmap_vuln_script_timeout,
+                host_timeout=args.nmap_vuln_host_timeout,
+            )
+            nmap_rows = nmap_vuln.parse_results(xml_path, rows, networks)
+            nmap_ran = True
+            counts = Counter(row["Severity"] for row in nmap_rows)
+            print(
+                f"[+] Nmap NSE: {len(nmap_rows)} result(s) "
+                f"({', '.join(f'{sev}={counts.get(sev, 0)}' for sev in ('Medium', 'Low', 'Info'))})"
+            )
+        except (nmap_vuln.NmapUnavailable, OSError, ValueError) as exc:
+            print(f"[!] Nmap active scan skipped: {exc}")
+
     vuln_matches = []
 
     if args.skip_vuln_match:
@@ -1907,6 +1981,25 @@ def main():
             print(f"[!] Vulnerability CSV matching skipped: {exc}")
 
     vuln_matches = vuln_match.sort_matches(vuln_matches)
+
+    nvd_rows = []
+    if args.nvd and not args.skip_nvd:
+        print("\n[+] Matching detected versions against the full NVD CVE set...")
+        try:
+            kev_path = vuln_match.resolve_vulnerability_csv(None, state_dir=STATE)
+            nvd_rows = nvd_match.match_versions(
+                rows, networks,
+                api_key=os.getenv("NVD_API_KEY") or None,
+                cache_path=STATE / "nvd_cpe_cache.json",
+                kev_ids=nvd_match.load_kev_ids(kev_path),
+            )
+            unique, by_sev, _ = nvd_match.summarize(nvd_rows)
+            print(
+                f"[+] NVD: {len(nvd_rows)} row(s), {len(unique)} unique CVE(s) "
+                f"({', '.join(f'{k}={v}' for k, v in sorted(by_sev.items()))})"
+            )
+        except (nvd_match.NvdUnavailable, OSError, ValueError) as exc:
+            print(f"[!] NVD matching skipped: {exc}")
 
     candidates = candidate_apexes(rows)
 
@@ -1974,6 +2067,20 @@ def main():
             REPORTS / f"nuclei_findings_{tag}.csv",
             nuclei_scan.NUCLEI_COLUMNS,
             nuclei_rows,
+        )
+
+    if nmap_ran:
+        write_csv(
+            REPORTS / f"nmap_vuln_{tag}.csv",
+            nmap_vuln.NMAP_VULN_COLUMNS,
+            nmap_rows,
+        )
+
+    if args.nvd and not args.skip_nvd:
+        write_csv(
+            REPORTS / f"nvd_matches_{tag}.csv",
+            nvd_match.NVD_MATCH_COLUMNS,
+            nvd_rows,
         )
 
     write_csv(

@@ -220,6 +220,8 @@ def load_report_data(reports_dir, tag):
         "hostnames": f"subdomain_ip_map_{tag}.csv",
         "external": f"external_origin_review_{tag}.csv",
         "nuclei": f"nuclei_findings_{tag}.csv",
+        "nmap": f"nmap_vuln_{tag}.csv",
+        "nvd": f"nvd_matches_{tag}.csv",
     }
     data = {key: _read_csv(reports_dir / name) for key, name in files.items()}
     if not data["scan"] and not data["ports"]:
@@ -228,6 +230,8 @@ def load_report_data(reports_dir, tag):
             "Run the scanner first."
         )
     data["nuclei_ran"] = (reports_dir / files["nuclei"]).is_file()
+    data["nmap_ran"] = (reports_dir / files["nmap"]).is_file()
+    data["nvd_ran"] = (reports_dir / files["nvd"]).is_file()
     coverage = {}
     coverage_path = reports_dir / f"nuclei_coverage_{tag}.json"
     if coverage_path.is_file():
@@ -687,6 +691,21 @@ def build_facts(data, networks=None):
     nuclei_by_sev = Counter(
         _sev(row.get("Severity")) or "Info" for row in nuclei_rows
     )
+    nmap_rows = list(data.get("nmap") or [])
+    nvd_rows = list(data.get("nvd") or [])
+    nmap_by_sev = Counter(_sev(row.get("Severity")) or "Info" for row in nmap_rows)
+    nvd_by_sev = Counter(_sev(row.get("Severity")) or "Unknown" for row in nvd_rows)
+    nvd_unique = {}
+    for row in nvd_rows:
+        nvd_unique.setdefault(str(row.get("CVE") or ""), row)
+    nvd_by_host = {}
+    for row in nvd_rows:
+        nvd_by_host.setdefault(str(row.get("IP") or ""), set()).add(
+            str(row.get("CVE") or "")
+        )
+    nmap_by_host = {}
+    for row in nmap_rows:
+        nmap_by_host.setdefault(str(row.get("IP") or ""), []).append(row)
 
     scope_networks = _normalize_networks(networks)
 
@@ -737,6 +756,19 @@ def build_facts(data, networks=None):
         "nuclei_by_sev": nuclei_by_sev,
         "nuclei_ran": bool(data.get("nuclei_ran")),
         "nuclei_coverage": data.get("nuclei_coverage") or {},
+        "nmap_rows": nmap_rows,
+        "nmap_total": len(nmap_rows),
+        "nmap_by_sev": nmap_by_sev,
+        "nmap_ran": bool(data.get("nmap_ran")),
+        "nmap_by_host": nmap_by_host,
+        "nvd_rows": nvd_rows,
+        "nvd_total": len(nvd_rows),
+        "nvd_by_sev": nvd_by_sev,
+        "nvd_unique": nvd_unique,
+        "nvd_unique_count": len(nvd_unique),
+        "nvd_kev": [row for row in nvd_rows if str(row.get("KEV") or "").strip().lower() == "yes"],
+        "nvd_by_host": nvd_by_host,
+        "nvd_ran": bool(data.get("nvd_ran")),
         "ip_names": ip_name_rows,
         "named_open_hosts": named_open_hosts,
         "unnamed_open_hosts": unnamed_open_hosts,
@@ -839,6 +871,8 @@ def validate_scope(data, networks):
         ("matches", "vuln_matches"),
         ("ports", "port_report"),
         ("nuclei", "nuclei_findings"),
+        ("nmap", "nmap_vuln"),
+        ("nvd", "nvd_matches"),
     ):
         for index, row in enumerate(data.get(key) or [], start=2):
             ip = str(row.get("IP") or "").strip()
@@ -1746,6 +1780,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     candidate_label = (
         f"version-gated CVE {cve_noun} ({critical_cves} Critical)"
         + (f"; {advisory_total} unverified advisories" if advisory_total else "")
+        + (
+            f"; {facts['nvd_unique_count']} version-matched NVD CVEs"
+            if facts.get("nvd_ran") else ""
+        )
     )
     cards = [
         (str(facts["host_count"]), "in-scope hosts with open ports", "#12213F"),
@@ -1938,6 +1976,32 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             ]
             if facts["advisory_cves"] else []
         ),
+        *(
+            [
+                f"<b>NVD version review:</b> {facts['nvd_unique_count']} unique CVE(s) "
+                f"matched to observed product/version pairs across "
+                f"{len(facts['nvd_by_host'])} host(s) "
+                f"({facts['nvd_by_sev'].get('Critical', 0)} Critical, "
+                f"{facts['nvd_by_sev'].get('High', 0)} High, "
+                f"{facts['nvd_by_sev'].get('Medium', 0)} Medium, "
+                f"{facts['nvd_by_sev'].get('Low', 0)} Low); "
+                f"{len(facts['nvd_kev'])} row(s) are also in CISA KEV. This is "
+                "version-based NVD matching, not exploited-only KEV matching; the "
+                "full list is in the version-based CVE review section."
+            ]
+            if facts["nvd_ran"] else []
+        ),
+        *(
+            [
+                f"<b>Active service checks (Nmap NSE):</b> {facts['nmap_total']} "
+                f"result(s) "
+                f"({facts['nmap_by_sev'].get('Medium', 0)} Medium, "
+                f"{facts['nmap_by_sev'].get('Low', 0)} Low, "
+                f"{facts['nmap_by_sev'].get('Info', 0)} Info). Each result is a "
+                "review lead that needs manual confirmation."
+            ]
+            if facts["nmap_ran"] else []
+        ),
         active_summary,
         f"<b>Top priorities:</b> {_esc(top_priority_text)}.",
         f"<b>Scope assurance:</b> {facts['in_scope_names']} in-scope DNS mapping record(s); "
@@ -2010,6 +2074,22 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     if data_notes:
         method_bullets.append(
             "<b>Data quality note:</b> " + " ".join(_esc(note) for note in data_notes)
+        )
+    if facts["nmap_ran"]:
+        method_bullets.append(
+            "<b>Active service checks (Nmap NSE):</b> Nmap ran its vulnerability "
+            "script category (<font face='Courier'>vuln and not dos</font>) against "
+            "the in-scope open ports. Raw script output, including the "
+            "<font face='Courier'>vulners</font> version-to-CVE mapping, is a review "
+            "lead that still needs manual confirmation."
+        )
+    if facts["nvd_ran"]:
+        method_bullets.append(
+            "<b>NVD version review:</b> each detected product/version pair is mapped "
+            "to a CPE and matched against <b>all</b> NVD CVEs whose published version "
+            "range contains it (recent CVEs and non-KEV entries included). This is a "
+            "separate, broader review than the KEV candidate list and is not used for "
+            "host scoring."
         )
     for bullet in method_bullets:
         story.append(Paragraph(bullet, styles["bullet"], bulletText="-"))
@@ -2373,6 +2453,169 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         ))
         story.append(Spacer(1, 5))
 
+    # Version-based CVE review from the NVD (all CVEs, not just KEV).
+    if facts["nvd_ran"]:
+        story.append(Paragraph("Version-based CVE review (NVD, all CVEs)", styles["h2"]))
+        story.append(Paragraph(
+            "Unlike the KEV section above, this section matches each detected "
+            "product/version pair to its CPE and asks NVD for every non-rejected CVE "
+            "whose published version range contains that version (recent CVEs "
+            "included). A match means the installed version is in the affected "
+            "range, but a specific build/backport can still be fixed, so treat each "
+            "row as a candidate to confirm. The complete machine-readable list is in "
+            "<font face='Courier'>nvd_matches_&lt;tag&gt;.csv</font>. These counts are "
+            "reported separately and are deliberately not used for host scoring or "
+            "remediation priorities.",
+            styles["small"],
+        ))
+        nvd_counts = facts["nvd_by_sev"]
+        story.append(Paragraph(
+            f"<b>{facts['nvd_unique_count']}</b> unique CVE(s) matched "
+            f"{facts['nvd_total']} endpoint(s) across {len(facts['nvd_by_host'])} "
+            f"host(s): {nvd_counts.get('Critical', 0)} Critical, "
+            f"{nvd_counts.get('High', 0)} High, {nvd_counts.get('Medium', 0)} Medium, "
+            f"{nvd_counts.get('Low', 0)} Low. "
+            f"{len(facts['nvd_kev'])} endpoint row(s) are also in CISA KEV.",
+            styles["small"],
+        ))
+
+        # Per-endpoint inventory: IP, port, product/version, CVE counts.
+        inventory = {}
+        for row in facts["nvd_rows"]:
+            key = (
+                str(row.get("IP") or ""), str(row.get("Port") or ""),
+                str(row.get("Product") or ""), str(row.get("Version") or ""),
+            )
+            entry = inventory.setdefault(key, {"cves": set(), "kev": set(), "top": []})
+            cve = str(row.get("CVE") or "")
+            entry["cves"].add(cve)
+            if str(row.get("KEV") or "").lower() == "yes":
+                entry["kev"].add(cve)
+            entry["top"].append((row.get("CVSS") or "0", cve))
+        inventory_rows = []
+        for (ip, port, product, version), entry in sorted(
+            inventory.items(),
+            key=lambda item: (-len(item[1]["cves"]), item[0][0], item[0][1]),
+        )[:60]:
+            top = sorted(
+                entry["top"], key=lambda pair: -_num(pair[0], -1.0)
+            )[:6]
+            top_text = ", ".join(cve for _, cve in top)
+            if len(entry["cves"]) > len(top):
+                top_text += f" (+{len(entry['cves']) - len(top)} more)"
+            host = facts["hosts"].get(ip)
+            label = _host_primary_label(host) if host else ip
+            inventory_rows.append([
+                _Markup(f"<b>{_esc(label)}</b><br/>{_esc(port)}"),
+                _esc(" ".join(part for part in (product, version) if part) or "unknown"),
+                str(len(entry["cves"])),
+                str(len(entry["kev"])) if entry["kev"] else "-",
+                _esc(top_text or "-"),
+            ])
+        if inventory_rows:
+            story.append(_table(
+                ["Server (IP) / port", "Detected product / version",
+                 "CVE count", "KEV", "Top CVEs by CVSS"],
+                inventory_rows,
+                [40 * mm, 44 * mm, 15 * mm, 12 * mm, 72 * mm],
+                styles, cell_style="table_cell_small",
+            ))
+
+        # Detailed table for high-impact CVEs (CVSS >= 7 or KEV).
+        detail = sorted(
+            (
+                row for row in facts["nvd_unique"].values()
+                if _num(row.get("CVSS"), 0.0) >= 7.0
+                or str(row.get("KEV") or "").lower() == "yes"
+            ),
+            key=lambda row: (
+                -_num(row.get("CVSS"), -1.0), str(row.get("CVE") or "")
+            ),
+        )
+        if detail:
+            story.append(Spacer(1, 3))
+            story.append(Paragraph(
+                "High-impact version matches (CVSS 7.0+ or CISA KEV)", styles["h3"],
+            ))
+            detail_rows = []
+            for row in detail[:80]:
+                cve = str(row.get("CVE") or "")
+                severity = _sev(row.get("Severity")) or "Unknown"
+                cvss = str(row.get("CVSS") or "").strip()
+                kev = "Yes" if str(row.get("KEV") or "").lower() == "yes" else "-"
+                endpoints = sorted(
+                    f"{item.get('IP')}:{item.get('Port')}"
+                    for item in facts["nvd_rows"]
+                    if str(item.get("CVE") or "") == cve
+                )
+                products = sorted({
+                    " ".join(part for part in (
+                        str(item.get("Product") or ""), str(item.get("Version") or "")
+                    ) if part).strip()
+                    for item in facts["nvd_rows"]
+                    if str(item.get("CVE") or "") == cve
+                })
+                detail_rows.append([
+                    _Markup(f"<b>{_esc(cve)}</b>"),
+                    _Markup(f"{_sev_markup(severity)}<br/>{_esc(cvss) if cvss else 'n/a'}"),
+                    kev,
+                    _esc(_short_endpoints(endpoints, 4)),
+                    _esc(_short_values(products, 3)),
+                    _esc(str(row.get("Description") or "")[:220]),
+                ])
+            story.append(_table(
+                ["CVE", "Severity / CVSS", "KEV", "Affected endpoints",
+                 "Detected product / version", "Summary"],
+                detail_rows,
+                [23 * mm, 15 * mm, 9 * mm, 42 * mm, 40 * mm, 54 * mm],
+                styles, cell_style="table_cell_small",
+            ))
+            if len(detail) > 80:
+                story.append(Paragraph(
+                    f"{len(detail) - 80} additional high-impact match(es) are in "
+                    "the NVD CSV.", styles["small"],
+                ))
+        story.append(Spacer(1, 5))
+
+    # Active Nmap NSE service checks.
+    if facts["nmap_ran"]:
+        story.append(Paragraph("Active service checks (Nmap NSE)", styles["h2"]))
+        story.append(Paragraph(
+            "Nmap ran its vulnerability script category against the in-scope open "
+            "ports, excluding denial-of-service scripts. Results below are raw "
+            "script output; each is a review lead. The <font face='Courier'>vulners"
+            "</font> script maps the detected version to a CVE list, and the "
+            "<font face='Courier'>http-vuln-*</font>/<font face='Courier'>ssl-*"
+            "</font> scripts probe specific conditions.",
+            styles["small"],
+        ))
+        nmap_counts = facts["nmap_by_sev"]
+        story.append(Paragraph(
+            f"{facts['nmap_total']} script result(s): "
+            f"{nmap_counts.get('Medium', 0)} Medium, "
+            f"{nmap_counts.get('Low', 0)} Low, {nmap_counts.get('Info', 0)} Info.",
+            styles["small"],
+        ))
+        nmap_rows = []
+        for row in facts["nmap_rows"]:
+            nmap_rows.append([
+                _Markup(
+                    f"<b>{_esc(row.get('IP'))}</b><br/>"
+                    f"{_esc(row.get('Port') or '')}"
+                ),
+                _esc(str(row.get("Script_ID") or "")),
+                _Markup(_sev_markup(row.get("Severity"))),
+                _esc(str(row.get("CVEs") or "")[:120]),
+                _esc(str(row.get("Output") or "")[:600]),
+            ])
+        story.append(_table(
+            ["Endpoint", "NSE script", "Severity", "CVEs in output", "Raw output (truncated)"],
+            nmap_rows,
+            [22 * mm, 30 * mm, 14 * mm, 34 * mm, 83 * mm],
+            styles, cell_style="table_cell_small",
+        ))
+        story.append(Spacer(1, 5))
+
     # Server-by-server details.
     story.append(Paragraph("Server-by-server findings and vulnerabilities", styles["h2"]))
     story.append(Paragraph(
@@ -2453,6 +2696,22 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         else:
             active_html = (
                 "<i>No matches</i>" if facts["nuclei_ran"] else "<i>Not run</i>"
+            )
+        nvd_host = facts["nvd_by_host"].get(host["ip"]) or set()
+        if nvd_host:
+            cve_html += (
+                f"<br/><i>NVD version matches: {len(nvd_host)} "
+                "(not scored; see NVD section)</i>"
+            )
+        nmap_host = facts["nmap_by_host"].get(host["ip"]) or []
+        if nmap_host:
+            nmap_medium = sum(
+                1 for row in nmap_host if row.get("Severity") == "Medium"
+            )
+            active_html += (
+                f"<br/><i>Nmap NSE: {len(nmap_host)} result(s)"
+                + (f", {nmap_medium} Medium" if nmap_medium else "")
+                + "</i>"
             )
         server_rows.append([
             server_cell, _Markup(observed_html), _Markup(cve_html),
