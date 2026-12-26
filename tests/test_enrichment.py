@@ -99,11 +99,16 @@ class IpSummaryTests(unittest.TestCase):
             {"IP": "198.51.100.7", "Severity": "High"},
         ]
         matches = [
-            {"IP": "192.0.2.1", "CVE": "CVE-2025-24813", "Severity": "Critical", "CVSS": "9.8"},
-            {"IP": "192.0.2.1", "CVE": "CVE-2025-24813", "Severity": "Critical", "CVSS": "9.8"},
-            {"IP": "192.0.2.1", "CVE": "CVE-2024-0001", "Severity": "Medium", "CVSS": "5.3"},
-            {"IP": "192.0.2.3", "CVE": "CVE-2020-0000", "Severity": "", "CVSS": ""},
-            {"IP": "198.51.100.7", "CVE": "CVE-1999-0001", "Severity": "High", "CVSS": "7.5"},
+            {"IP": "192.0.2.1", "CVE": "CVE-2025-24813", "Severity": "Critical",
+             "CVSS": "9.8", "Evidence_Level": "version"},
+            {"IP": "192.0.2.1", "CVE": "CVE-2025-24813", "Severity": "Critical",
+             "CVSS": "9.8", "Evidence_Level": "version"},
+            {"IP": "192.0.2.1", "CVE": "CVE-2024-0001", "Severity": "Medium",
+             "CVSS": "5.3", "Evidence_Level": "version"},
+            {"IP": "192.0.2.3", "CVE": "CVE-2020-0000", "Severity": "", "CVSS": "",
+             "Evidence_Level": "version"},
+            {"IP": "198.51.100.7", "CVE": "CVE-1999-0001", "Severity": "High",
+             "CVSS": "7.5", "Evidence_Level": "version"},
         ]
         summary = scanner.build_ip_summary(
             rows, networks, dns_records, findings, matches
@@ -216,13 +221,13 @@ class PortAndVulnReportTests(unittest.TestCase):
         ]
         matches = [
             {"IP": "192.0.2.10", "Port": 80, "CVE": "CVE-2025-24813",
-             "Severity": "Critical", "CVSS": "9.8",
+             "Severity": "Critical", "CVSS": "9.8", "Evidence_Level": "version",
              "Vulnerability_Name": "Apache Tomcat RCE", "Product": "Apache Tomcat"},
             {"IP": "192.0.2.10", "Port": 443, "CVE": "CVE-2023-45648",
-             "Severity": "Medium", "CVSS": "5.3",
+             "Severity": "Medium", "CVSS": "5.3", "Evidence_Level": "version",
              "Vulnerability_Name": "Tomcat request smuggling", "Product": "Apache Tomcat"},
             {"IP": "198.51.100.5", "Port": 80, "CVE": "CVE-1999-0001",
-             "Severity": "High", "CVSS": "7.5"},
+             "Severity": "High", "CVSS": "7.5", "Evidence_Level": "version"},
         ]
         report = scanner.build_port_report(rows, networks, findings, matches)
         self.assertEqual(

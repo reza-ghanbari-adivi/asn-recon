@@ -17,6 +17,7 @@ They never authenticate, brute-force, submit forms, or send exploit payloads.
 A finding is a review lead, not proof that a service is vulnerable.
 """
 
+import gzip
 import http.client
 import ipaddress
 import json
@@ -24,6 +25,7 @@ import re
 import socket
 import ssl
 import warnings
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -131,9 +133,9 @@ RISK_INFO = {
         "Enable authentication, bind to internal interfaces, and restrict access.",
     ),
     "elasticsearch": (
-        "High", "Elasticsearch service exposed",
-        "Elasticsearch is reachable; open instances can expose or allow modification of data.",
-        "Enable security features and restrict access to trusted networks.",
+        "Medium", "Elasticsearch service exposed",
+        "The Elasticsearch HTTP API is reachable from the scanned address range.",
+        "Require authentication, restrict Elasticsearch API access to trusted hosts, and keep it patched.",
     ),
     "memcached": (
         "High", "Memcached service exposed",
@@ -456,6 +458,26 @@ def looks_html(headers, body):
     return any(hint in snippet for hint in HTML_HINTS)
 
 
+# Banner values that reveal nothing (placeholders or deliberate obfuscation).
+_PLACEHOLDER_BANNERS = re.compile(
+    r"^(?:x+|no\s+thanks|none|unknown|redacted|hidden|n/?a|not\s+set|"
+    r"removed|disabled|obfuscated|private)$",
+    re.IGNORECASE,
+)
+
+
+def _meaningful_banner(value):
+    """True when a Server/X-Powered-By value actually names software."""
+    text = str(value or "").strip().strip("\"'")
+    if not text:
+        return False
+    if _PLACEHOLDER_BANNERS.fullmatch(text):
+        return False
+    if re.fullmatch(r"[\W_]+", text):
+        return False
+    return bool(re.search(r"[A-Za-z]", text))
+
+
 def analyze_http(status, headers, body, tls):
     """Return findings for a single harmless GET / response."""
     headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -480,7 +502,7 @@ def analyze_http(status, headers, body, tls):
     banners = []
     for key in ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"):
         value = headers.get(key, "").strip()
-        if value:
+        if value and _meaningful_banner(value):
             banners.append(f"{key}: {value}")
 
     if banners:
@@ -488,7 +510,12 @@ def analyze_http(status, headers, body, tls):
         has_version = bool(re.search(r"\d", evidence))
         results.append(item(
             "Low" if has_version else "Info",
-            "Information disclosure", "Server banner discloses software",
+            "Information disclosure",
+            (
+                "Server banner discloses software and version"
+                if has_version else
+                "Server banner discloses software name"
+            ),
             evidence + ".",
             "Suppress or genericize version banners where practical.",
         ))
@@ -519,22 +546,43 @@ def _header(headers, name):
     return ""
 
 
-def analyze_http_methods(status, headers):
-    """Report risky HTTP methods advertised by OPTIONS / (read-only)."""
+def _allowed_methods(headers):
     allow = _header(headers, "allow")
     if not allow:
-        return None
+        return []
+    return [part.strip().upper() for part in allow.split(",") if part.strip()]
 
-    methods = [part.strip().upper() for part in allow.split(",") if part.strip()]
-    risky = [method for method in methods if method in RISKY_HTTP_METHODS]
-    if not risky:
+
+def analyze_http_methods(status, headers):
+    """Report write-capable HTTP methods OPTIONS advertises (never exercised)."""
+    advertised = [
+        method for method in _allowed_methods(headers)
+        if method in RISKY_HTTP_METHODS and method != "TRACE"
+    ]
+    if not advertised:
         return None
 
     return item(
-        "Medium", "HTTP configuration", "Risky HTTP methods advertised",
-        f"OPTIONS / returned HTTP {status} with Allow: {allow}.",
-        "Disable unnecessary methods such as PUT/DELETE/PROPFIND/TRACE; restrict write methods to authenticated applications.",
+        "Low", "HTTP configuration", "Write-capable HTTP methods advertised",
+        f"OPTIONS / returned HTTP {status} advertising {', '.join(advertised)}; "
+        "these methods were not exercised.",
+        "Confirm these methods are required; disable WebDAV/write methods that are "
+        "not needed and require authentication for the rest.",
     )
+
+
+def analyze_trace_response(status, headers, body):
+    """Report TRACE only when a single safe TRACE request is actually echoed."""
+    text = str(body or "")
+    echoed = "TRACE /" in text or "TRACE *" in text
+    if int(status or 0) == 200 and echoed:
+        return item(
+            "Medium", "HTTP configuration", "HTTP TRACE method enabled",
+            "TRACE / returned HTTP 200 and echoed the request, confirming the "
+            "method is enabled.",
+            "Disable TRACE at the web server or reverse proxy.",
+        )
+    return None
 
 
 def analyze_path_response(path, status, headers, body):
@@ -927,6 +975,7 @@ def _http_json_probe(ip, port, path, tls=False, timeout=5, limit=65536):
         "Host": ip,
         "User-Agent": "asn-recon/1.0 (authorized exposure checks)",
         "Accept": "application/json, */*",
+        "Accept-Encoding": "identity",
         "Connection": "close",
     }
     connection = None
@@ -941,7 +990,8 @@ def _http_json_probe(ip, port, path, tls=False, timeout=5, limit=65536):
             connection = http.client.HTTPConnection(ip, port, timeout=timeout)
         connection.request("GET", path, headers=headers)
         response = connection.getresponse()
-        body = response.read(limit).decode("utf-8", errors="replace")
+        raw = response.read(limit)
+        encoding = str(response.getheader("content-encoding") or "").lower()
         status = response.status
     except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
         return None, None, ""
@@ -951,6 +1001,22 @@ def _http_json_probe(ip, port, path, tls=False, timeout=5, limit=65536):
                 connection.close()
             except OSError:
                 pass
+
+    if "gzip" in encoding:
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error):
+            pass
+    elif "deflate" in encoding:
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            try:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+            except zlib.error:
+                pass
+
+    body = raw.decode("utf-8", errors="replace")
 
     try:
         parsed = json.loads(body)
@@ -1031,6 +1097,17 @@ def probe_web_surface(ip, port, tls, sni=None, timeout=5):
         entry = analyze_http_methods(options["status"], options["headers"])
         if entry:
             results.append(entry)
+        advertised = set(_allowed_methods(options["headers"]))
+        if "TRACE" in advertised:
+            trace = _http_request(
+                ip, port, tls, "TRACE", "/", sni=sni, timeout=timeout, limit=4096
+            )
+            if trace:
+                entry = analyze_trace_response(
+                    trace["status"], trace["headers"], trace["body"]
+                )
+                if entry:
+                    results.append(entry)
 
     return results
 
@@ -1386,21 +1463,57 @@ def _probe_docker(ip, port, timeout):
 
 
 def _probe_elasticsearch(ip, port, timeout):
-    status, data, _ = _http_json_probe(ip, port, "/", timeout=timeout)
-    if status != 200 or not isinstance(data, dict) or not data.get("version"):
-        return []
+    status, data = None, None
+    scheme = "HTTP"
+    body = ""
+    for tls in (False, True):
+        status, data, body = _http_json_probe(
+            ip, port, "/", tls=tls, timeout=timeout
+        )
+        if status is not None:
+            scheme = "HTTPS" if tls else "HTTP"
+            break
 
-    version = data.get("version")
-    number = version.get("number", "") if isinstance(version, dict) else str(version)
-    evidence = (
-        f"GET / returned 200: cluster_name={data.get('cluster_name', '')}, "
-        f"version={number}."
-    )
-    return [item(
-        "High", "Anonymous access", "Elasticsearch HTTP API accessible without authentication",
-        evidence,
-        "Enable Elasticsearch security features, require authentication, and restrict network access.",
-    )]
+    if status == 200 and isinstance(data, dict) and data.get("version"):
+        version = data.get("version")
+        number = version.get("number", "") if isinstance(version, dict) else str(version)
+        evidence = (
+            f"GET / over {scheme} returned 200: cluster_name="
+            f"{data.get('cluster_name', '')}, version={number}."
+        )
+        return [item(
+            "High", "Anonymous access",
+            "Elasticsearch HTTP API accessible without authentication",
+            evidence,
+            "Enable Elasticsearch security features, require authentication, and "
+            "restrict network access.",
+        )]
+
+    lowered = (body or "").lower()
+    if status in (401, 403) and (
+        "security_exception" in lowered
+        or "elasticsearch" in lowered
+        or "security" in _header_from_probe(data)
+    ):
+        return [item(
+            "Info", "Exposed service", "Elasticsearch API requires authentication",
+            f"GET / over {scheme} returned HTTP {status} with an Elasticsearch "
+            "security response; no credentials were submitted.",
+            "Keep authentication enabled and restrict the Elasticsearch API to "
+            "trusted hosts.",
+        )]
+
+    return []
+
+
+def _header_from_probe(data):
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            header = error.get("header") or {}
+            if isinstance(header, dict):
+                return " ".join(str(value) for value in header.values())
+    return ""
 
 
 def _probe_couchdb(ip, port, timeout):

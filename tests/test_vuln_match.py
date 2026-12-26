@@ -535,6 +535,14 @@ class ApplicabilityGatingTests(unittest.TestCase):
         for entry in fixed:
             self.assertEqual(entry["Applicability"], "Not applicable")
 
+    def test_version_gated_match_records_evidence_level(self):
+        rows = [{"IP": "192.0.2.10", "Port": 80, "Service": "http",
+                 "Product": "Apache Tomcat", "Version": "9.0.91"}]
+        results = vuln_match.match_vulnerabilities(rows, self.networks, self.records)
+        entry = next(item for item in results if item["CVE"] == "CVE-2025-24813")
+        self.assertEqual(entry["Evidence_Level"], "version")
+        self.assertIn("Evidence_Level", vuln_match.MATCH_COLUMNS)
+
     def test_iis_6_only_cve_is_excluded_on_modern_iis(self):
         rows = [{"IP": "192.0.2.20", "Port": 443, "Service": "https",
                  "Product": "Microsoft IIS httpd", "Version": "10.0"}]

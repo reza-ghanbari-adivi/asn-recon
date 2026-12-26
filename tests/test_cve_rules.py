@@ -122,5 +122,45 @@ class ObservationTests(unittest.TestCase):
         self.assertFalse(cve_rules.is_reportable(cve_rules.NOT_APPLICABLE))
 
 
+class EvidenceLevelTests(unittest.TestCase):
+    def test_version_rule_with_detected_version_is_version_level(self):
+        obs = observation({"tomcat": (9, 0, 91)})
+        self.assertEqual(
+            cve_rules.evidence_level("CVE-2025-24813", obs),
+            cve_rules.EVIDENCE_VERSION,
+        )
+
+    def test_family_only_match_is_family_level(self):
+        obs = observation({}, families=("dotnet", "iis", "sqlserver"))
+        for cve in (
+            "CVE-2026-142748", "CVE-2020-0646", "CVE-2026-105519",
+            "CVE-2019-1068",
+        ):
+            self.assertEqual(
+                cve_rules.evidence_level(cve, obs), cve_rules.EVIDENCE_FAMILY, cve
+            )
+
+    def test_version_rule_without_detected_version_is_family_level(self):
+        self.assertEqual(
+            cve_rules.evidence_level("CVE-2025-24813", observation({})),
+            cve_rules.EVIDENCE_FAMILY,
+        )
+
+    def test_row_evidence_level_tolerates_old_csv(self):
+        self.assertEqual(
+            cve_rules.row_evidence_level({
+                "CVE": "CVE-2025-24813",
+                "Applicability_Reason": "detected tomcat 9.0.91 is in the affected range",
+            }),
+            cve_rules.EVIDENCE_VERSION,
+        )
+        self.assertEqual(
+            cve_rules.row_evidence_level({"CVE": "CVE-2020-0646"}),
+            cve_rules.EVIDENCE_FAMILY,
+        )
+        self.assertTrue(cve_rules.is_version_candidate({"Evidence_Level": "version"}))
+        self.assertFalse(cve_rules.is_version_candidate({"Evidence_Level": "family"}))
+
+
 if __name__ == "__main__":
     unittest.main()

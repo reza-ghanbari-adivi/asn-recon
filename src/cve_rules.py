@@ -297,5 +297,43 @@ def evaluate(cve, observation):
     )
 
 
+EVIDENCE_VERSION = "version"
+EVIDENCE_FAMILY = "family"
+
+
+def evidence_level(cve, observation):
+    """How strongly a match is tied to a detected version.
+
+    ``version`` means an affected-version rule was evaluated against a version
+    the banner exposed (for example Tomcat 9.0.91). ``family`` means only the
+    product/technology family was observed and the affected version or patch
+    level could not be read from the outside (for example ASP.NET/IIS hosts
+    where the .NET Framework patch level is unknown). Family-level matches are
+    advisory leads, not version-gated candidates.
+    """
+    rule = VERSION_RULES.get(str(cve or "").strip().upper())
+    if rule and observation:
+        versions = observation.get("versions") or {}
+        if versions.get(rule["family"]) is not None:
+            return EVIDENCE_VERSION
+    return EVIDENCE_FAMILY
+
+
+def row_evidence_level(row):
+    """Evidence level for a match row, tolerating CSVs written before the column."""
+    level = str((row or {}).get("Evidence_Level") or "").strip().lower()
+    if level in (EVIDENCE_VERSION, EVIDENCE_FAMILY):
+        return level
+    cve = str((row or {}).get("CVE") or "").strip().upper()
+    reason = str((row or {}).get("Applicability_Reason") or "").lower()
+    if cve in VERSION_RULES and "affected range" in reason:
+        return EVIDENCE_VERSION
+    return EVIDENCE_FAMILY
+
+
+def is_version_candidate(row):
+    return row_evidence_level(row) == EVIDENCE_VERSION
+
+
 def is_reportable(status):
     return status != NOT_APPLICABLE

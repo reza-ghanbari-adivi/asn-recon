@@ -85,13 +85,32 @@ class HttpAnalysisTests(unittest.TestCase):
     def test_banner_with_version_is_low(self):
         headers = dict(CLEAN_HTTPS_HEADERS, Server="nginx/1.18.0")
         result = findings.analyze_http(200, headers, "<html>ok</html>", True)
-        self.assertEqual(result[0]["Finding"], "Server banner discloses software")
+        self.assertEqual(
+            result[0]["Finding"], "Server banner discloses software and version"
+        )
         self.assertEqual(result[0]["Severity"], "Low")
 
     def test_banner_without_version_is_info(self):
         headers = dict(CLEAN_HTTPS_HEADERS, Server="cloudflare")
         result = findings.analyze_http(200, headers, "<html>ok</html>", True)
+        self.assertEqual(
+            result[0]["Finding"], "Server banner discloses software name"
+        )
         self.assertEqual(result[0]["Severity"], "Info")
+
+    def test_placeholder_banners_are_not_findings(self):
+        headers = dict(CLEAN_HTTPS_HEADERS, Server="no thanks")
+        headers["X-Powered-By"] = "XXXXXXXX"
+        self.assertEqual(
+            findings.analyze_http(200, headers, "<html>ok</html>", True), []
+        )
+
+    def test_real_banner_kept_when_other_values_are_placeholders(self):
+        headers = dict(CLEAN_HTTPS_HEADERS, Server="Microsoft-IIS/10.0")
+        headers["X-Powered-By"] = "XXXXXXXX"
+        result = findings.analyze_http(200, headers, "<html>ok</html>", True)
+        self.assertEqual(len(result), 1)
+        self.assertNotIn("XXXXXXXX", result[0]["Evidence"])
 
 
 class WebSurfaceTests(unittest.TestCase):
@@ -150,16 +169,27 @@ class WebSurfaceTests(unittest.TestCase):
         self.assertEqual(entry["Finding"], "API documentation exposed")
         self.assertEqual(entry["Severity"], "Low")
 
-    def test_risky_http_methods_advertised(self):
+    def test_write_capable_methods_are_reported_as_low(self):
         entry = findings.analyze_http_methods(
             200, {"Allow": "GET, HEAD, POST, PUT, DELETE, OPTIONS"}
         )
-        self.assertEqual(entry["Finding"], "Risky HTTP methods advertised")
-        self.assertEqual(entry["Severity"], "Medium")
+        self.assertEqual(entry["Finding"], "Write-capable HTTP methods advertised")
+        self.assertEqual(entry["Severity"], "Low")
         self.assertIsNone(findings.analyze_http_methods(
             200, {"Allow": "GET, HEAD, POST, OPTIONS"}
         ))
         self.assertIsNone(findings.analyze_http_methods(200, {}))
+
+    def test_advertised_trace_is_not_reported_without_echo(self):
+        self.assertIsNone(findings.analyze_trace_response(501, {}, "not implemented"))
+        self.assertIsNone(findings.analyze_trace_response(200, {}, "hello"))
+
+    def test_echoed_trace_is_medium(self):
+        entry = findings.analyze_trace_response(
+            200, {}, "TRACE / HTTP/1.1\r\nHost: example\r\n"
+        )
+        self.assertEqual(entry["Finding"], "HTTP TRACE method enabled")
+        self.assertEqual(entry["Severity"], "Medium")
 
     @patch.object(findings, "_http_request")
     def test_probe_web_surface_checks_paths_and_options(self, request_mock):
@@ -178,9 +208,32 @@ class WebSurfaceTests(unittest.TestCase):
         self.assertEqual(names, {
             "Git repository metadata exposed",
             "Environment file (.env) exposed",
-            "Risky HTTP methods advertised",
+            "Write-capable HTTP methods advertised",
         })
         self.assertEqual(request_mock.call_count, len(findings.PATH_PROBES) + 1)
+
+    @patch.object(findings, "_http_request")
+    def test_probe_web_surface_confirms_advertised_trace(self, request_mock):
+        def response(ip, port, tls, method, path, sni=None, timeout=5, limit=16384):
+            if method == "OPTIONS":
+                return {
+                    "status": 200,
+                    "headers": {"Allow": "GET, POST, OPTIONS, TRACE"},
+                    "body": "",
+                }
+            if method == "TRACE":
+                return {
+                    "status": 200,
+                    "headers": {},
+                    "body": "TRACE / HTTP/1.1\r\nHost: app.example\r\n",
+                }
+            return {"status": 404, "headers": {}, "body": "not found"}
+
+        request_mock.side_effect = response
+        results = findings.probe_web_surface("192.0.2.10", 443, True, "app.example")
+        names = {entry["Finding"] for entry in results}
+        self.assertEqual(names, {"HTTP TRACE method enabled"})
+        self.assertEqual(request_mock.call_count, len(findings.PATH_PROBES) + 2)
 
 
 class VncTests(unittest.TestCase):
@@ -404,6 +457,40 @@ class ServiceProbeTests(unittest.TestCase):
             result[0]["Finding"], "Elasticsearch HTTP API accessible without authentication"
         )
         self.assertIn("version=8.11.0", result[0]["Evidence"])
+
+    @patch.object(
+        findings, "_http_json_probe",
+        return_value=(
+            401,
+            {
+                "error": {
+                    "type": "security_exception",
+                    "reason": "unable to authenticate user [] for REST request [/]",
+                    "header": {
+                        "WWW-Authenticate": 'Basic realm="security" charset="UTF-8"'
+                    },
+                },
+                "status": 401,
+            },
+            '{"error": {"type": "security_exception"}}',
+        ),
+    )
+    def test_elasticsearch_authentication_is_reported_as_info(self, _):
+        result = findings.probe_service("192.0.2.10", 9200, ["elasticsearch"])
+        self.assertEqual(
+            result[0]["Finding"], "Elasticsearch API requires authentication"
+        )
+        self.assertEqual(result[0]["Severity"], "Info")
+        self.assertIn("401", result[0]["Evidence"])
+
+    @patch.object(
+        findings, "_http_json_probe",
+        side_effect=[(None, None, ""), (403, {"message": "forbidden"}, "forbidden")],
+    )
+    def test_elasticsearch_https_fallback_is_used(self, probe_mock):
+        result = findings.probe_service("192.0.2.10", 9200, ["elasticsearch"])
+        self.assertEqual(probe_mock.call_count, 2)
+        self.assertEqual(result, [])
 
     @patch.object(
         findings, "_http_json_probe",

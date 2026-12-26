@@ -40,7 +40,7 @@ MATCH_COLUMNS = [
     "Severity", "CVSS", "CVSS_Vector", "Severity_Source",
     "Date_Added", "Due_Date", "Published", "Ransomware_Use", "CWE",
     "Affected_Versions", "Version_Check", "Confidence", "Match_Basis",
-    "Applicability", "Applicability_Reason",
+    "Applicability", "Applicability_Reason", "Evidence_Level",
     "Required_Action", "Description", "Reference", "Source",
 ]
 
@@ -592,6 +592,7 @@ def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
             applicability, applicability_reason = cve_rules.evaluate(
                 record["cve"], observation
             )
+            evidence_level = cve_rules.evidence_level(record["cve"], observation)
 
             results[key] = {
                 "IP": ip,
@@ -619,6 +620,7 @@ def match_vulnerabilities(rows, networks, records, source="", tech_hints=None):
                 "Match_Basis": match["basis"],
                 "Applicability": applicability,
                 "Applicability_Reason": applicability_reason,
+                "Evidence_Level": evidence_level,
                 "Required_Action": record["required_action"],
                 "Description": record["description"],
                 "Reference": record["reference"] or (

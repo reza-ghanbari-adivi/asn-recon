@@ -30,7 +30,7 @@ MATCH_COLUMNS = [
     "CSV_Product", "Vulnerability_Name", "Severity", "CVSS", "CVSS_Vector",
     "Severity_Source", "Date_Added", "Due_Date", "Published", "Ransomware_Use",
     "CWE", "Affected_Versions", "Version_Check", "Confidence", "Match_Basis",
-    "Applicability", "Applicability_Reason",
+    "Applicability", "Applicability_Reason", "Evidence_Level",
     "Required_Action", "Description", "Reference", "Source",
 ]
 PORT_COLUMNS = [
@@ -45,7 +45,7 @@ VULN_COLUMNS = [
     "Date_Added", "Due_Date", "Published", "Reference", "Affected_IP_count",
     "Affected_endpoint_count", "Affected_endpoints", "Vendors", "Products",
     "KEV_Products", "Confidence", "Match_Basis", "Version_Check",
-    "Applicability", "Applicability_Reason", "Source",
+    "Applicability", "Applicability_Reason", "Evidence_Level", "Source",
 ]
 MAP_COLUMNS = ["Hostname", "IP", "Record_type", "In_ASN_scope", "Source"]
 DNS_COLUMNS = ["IP", "PTR_names", "Forward_confirmed_PTR"]
@@ -87,6 +87,7 @@ def build_fixture(directory):
          "Match_Basis": "observed IIS/ASP.NET technology matched IIS named in advisory description",
          "Applicability": "Needs validation",
          "Applicability_Reason": "the banner does not expose the patch level; verify the installed build and whether an ASP.NET Forms-authenticated endpoint with configuration-based restrictions is present",
+         "Evidence_Level": "family",
          "Products": "Microsoft IIS httpd"},
         {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp", "Service": "http",
          "Product": "Apache Tomcat", "Version": "9.0.91",
@@ -97,6 +98,7 @@ def build_fixture(directory):
          "Match_Basis": "product phrase 'Tomcat'; vendor 'Apache'",
          "Applicability": "Needs validation",
          "Applicability_Reason": "detected tomcat 9.0.91 is in the affected range; verify that a write-enabled Default Servlet and partial PUT support applies",
+         "Evidence_Level": "version",
          "Products": "Apache Tomcat"},
         {"IP": "192.0.2.12", "Port": "443", "Protocol": "tcp", "Service": "https",
          "Product": "Microsoft IIS httpd", "Version": "10.0",
@@ -108,6 +110,7 @@ def build_fixture(directory):
          "Match_Basis": "product token(s) iis; vendor 'Microsoft'",
          "Applicability": "Not applicable",
          "Applicability_Reason": "detected iis 10.0 is outside the affected version range for this KEV entry",
+         "Evidence_Level": "version",
          "Products": "Microsoft IIS httpd"},
     ]
     port_rows = [
@@ -139,6 +142,7 @@ def build_fixture(directory):
          "Match_Basis": "observed IIS/ASP.NET technology matched IIS named in advisory description",
          "Applicability": "Needs validation",
          "Applicability_Reason": "the banner does not expose the patch level; verify the installed build",
+         "Evidence_Level": "family",
          "Date_Added": "2026-12-10", "Ransomware_Use": "Unknown",
          "Description": "Microsoft Windows IIS path equivalence."},
         {"CVE": "CVE-2016-8735", "Severity": "Critical", "CVSS": "9.8",
@@ -149,6 +153,7 @@ def build_fixture(directory):
          "Match_Basis": "product phrase 'Tomcat'; vendor 'Apache'",
          "Applicability": "Needs validation",
          "Applicability_Reason": "detected tomcat 9.0.91 is in the affected range",
+         "Evidence_Level": "version",
          "Date_Added": "2023-05-12", "Ransomware_Use": "Unknown",
          "Description": "Apache Tomcat JMX RCE."},
         {"CVE": "CVE-2017-7269", "Severity": "Critical", "CVSS": "9.8",
@@ -160,6 +165,7 @@ def build_fixture(directory):
          "Match_Basis": "product token(s) iis; vendor 'Microsoft'",
          "Applicability": "Not applicable",
          "Applicability_Reason": "detected iis 10.0 is outside the affected version range for this KEV entry",
+         "Evidence_Level": "version",
          "Date_Added": "2021-11-03", "Ransomware_Use": "Unknown",
          "Description": "IIS 6.0 WebDAV buffer overflow."},
     ]
@@ -252,13 +258,17 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(facts["host_count"], 3)
         self.assertEqual(facts["endpoint_count"], 3)
         self.assertEqual(facts["findings_total"], 2)
-        self.assertEqual(facts["unique_cves"], 2)
+        self.assertEqual(facts["unique_cves"], 1)
+        self.assertEqual(facts["advisory_cves"], 1)
         self.assertEqual(facts["excluded_cves"], 1)
         self.assertEqual(facts["raw_match_rows"], 3)
         self.assertEqual(facts["match_rows"], 2)
+        self.assertEqual(facts["candidate_match_rows"], 1)
+        self.assertEqual(facts["advisory_match_rows"], 1)
         self.assertEqual(facts["excluded_match_rows"], 1)
         self.assertEqual(facts["cve_by_sev"]["Critical"], 1)
-        self.assertEqual(facts["cve_by_sev"]["High"], 1)
+        self.assertEqual(facts["cve_by_sev"].get("High", 0), 0)
+        self.assertEqual(facts["advisory_by_sev"]["High"], 1)
         self.assertEqual(len(facts["exposed_findings"]), 1)
         self.assertEqual(
             sorted(facts["hosts"]), ["192.0.2.10", "192.0.2.11", "192.0.2.12"]
@@ -266,12 +276,17 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(
             [row["CVE"] for row in facts["excluded_cve_rows"]], ["CVE-2017-7269"]
         )
-        self.assertEqual(facts["issues_total"], 4)
-        self.assertEqual(facts["high_issue_count"], 4)
+        self.assertEqual(facts["issues_total"], 3)
+        self.assertEqual(facts["high_issue_count"], 3)
         self.assertEqual(facts["observed_by_sev"]["High"], 2)
         self.assertEqual(facts["software_by_sev"]["Critical"], 1)
-        self.assertEqual(facts["software_by_sev"]["High"], 1)
+        self.assertEqual(facts["software_by_sev"].get("High", 0), 0)
         self.assertIn("Tomcat", report._matched_stack_names(facts))
+        # Product-family matches are kept as advisories and not counted.
+        self.assertEqual(
+            facts["hosts"]["192.0.2.10"]["advisories"],
+            {"CVE-2026-105519": "High"},
+        )
         self.assertFalse(facts["nuclei_ran"])
         self.assertEqual(facts["nuclei_total"], 0)
         # IP -> DNS name mapping combines PTR and in-scope forward names.
@@ -338,12 +353,12 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(templates, 384)
         self.assertEqual(counts["eligible"], 0)
         self.assertEqual(counts["excluded"], 1)
-        self.assertEqual(counts["no_template"], 1)
+        self.assertEqual(counts["no_template"], 0)
         self.assertEqual(rows[0]["cve"], "CVE-2016-8735")
         self.assertEqual(rows[0]["excluded_tags"], ["intrusive"])
         self.assertEqual(facts["nuclei_by_sev"]["High"], 1)
         self.assertEqual(facts["active_by_sev"]["High"], 1)
-        self.assertEqual(facts["issues_total"], 5)
+        self.assertEqual(facts["issues_total"], 4)
         active = [item for item in facts["issues"] if item["kind"] == "Active check"]
         self.assertEqual(len(active), 1)
         self.assertEqual(active[0]["title"], "Apache Tomcat example check")

@@ -23,6 +23,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+try:
+    from src import cve_rules
+except ImportError:  # executed directly as src/report.py
+    import cve_rules
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REPORTS = ROOT / "reports"
 
@@ -93,9 +98,13 @@ SERVICE_RISK_TEXT = {
 # Plain-language issue titles so the unified issue list reads without jargon.
 FINDING_PLAIN = {
     "Missing HTTP security headers": "Web responses lack security headers",
-    "Server banner discloses software": "Server reveals software name and version",
+    "Server banner discloses software": "Server reveals software details",
+    "Server banner discloses software and version": "Server reveals software name and version",
+    "Server banner discloses software name": "Server reveals software name",
     "Legacy TLS protocol enabled": "Old TLS versions (1.0/1.1) still accepted",
-    "Risky HTTP methods advertised": "Risky HTTP methods (such as TRACE) enabled",
+    "Risky HTTP methods advertised": "Risky HTTP methods advertised (not exercised)",
+    "Write-capable HTTP methods advertised": "Write-capable HTTP methods advertised (not exercised)",
+    "HTTP TRACE method enabled": "HTTP TRACE method enabled",
     "Default IIS page exposed": "Default IIS placeholder page still online",
     "Default nginx page exposed": "Default nginx placeholder page still online",
     "VNC requires authentication": "VNC is protected by a single password",
@@ -103,6 +112,7 @@ FINDING_PLAIN = {
     "Telnet service exposed": "Telnet reachable (passwords sent in clear text)",
     "FTP service exposed": "FTP reachable (credentials sent in clear text)",
     "Elasticsearch service exposed": "Elasticsearch API reachable from the internet",
+    "Elasticsearch API requires authentication": "Elasticsearch API requires authentication",
     "LDAP service exposed": "LDAP service reachable",
     "SMB service exposed": "SMB file sharing reachable",
     "MSSQL service exposed": "Microsoft SQL Server reachable",
@@ -250,6 +260,7 @@ def _host_groups(data):
             hosts[ip] = {
                 "ip": ip, "ports": set(), "rows": [], "findings": [],
                 "matches": [], "cves": {}, "cve_details": {},
+                "advisory_matches": [], "advisories": {},
                 "nuclei": [], "names": set(), "ptr_names": set(),
                 "forward_names": set(), "technologies": set(),
             }
@@ -318,11 +329,17 @@ def _host_groups(data):
         if _is_excluded(match):
             continue
         entry = host(ip)
-        entry["matches"].append(match)
         cve = str(match.get("CVE") or "").strip()
+        severity = _sev(match.get("Severity")) or "Unknown"
+        if cve and not cve_rules.is_version_candidate(match):
+            entry["advisory_matches"].append(match)
+            previous = entry["advisories"].get(cve)
+            if previous is None or SEVERITY_RANK.get(severity, 9) < SEVERITY_RANK.get(previous, 9):
+                entry["advisories"][cve] = severity
+            continue
+        entry["matches"].append(match)
         if cve:
             previous = entry["cves"].get(cve)
-            severity = _sev(match.get("Severity")) or "Unknown"
             if previous is None or SEVERITY_RANK.get(severity, 9) < SEVERITY_RANK.get(previous, 9):
                 entry["cves"][cve] = severity
             detail = entry["cve_details"].setdefault(cve, {
@@ -387,15 +404,33 @@ def build_facts(data, networks=None):
             str(row.get("CVE") or ""),
         ),
     )
-    cve_rows = [row for row in all_cve_rows if not _is_excluded(row)]
+    reportable_cve_rows = [row for row in all_cve_rows if not _is_excluded(row)]
+    cve_rows = [
+        row for row in reportable_cve_rows if cve_rules.is_version_candidate(row)
+    ]
+    advisory_cve_rows = [
+        row for row in reportable_cve_rows if not cve_rules.is_version_candidate(row)
+    ]
     excluded_cve_rows = [row for row in all_cve_rows if _is_excluded(row)]
     cve_by_sev = Counter(_sev(row.get("Severity")) or "Unknown" for row in cve_rows)
+    advisory_by_sev = Counter(
+        _sev(row.get("Severity")) or "Unknown" for row in advisory_cve_rows
+    )
     cve_by_id = {str(row.get("CVE") or ""): row for row in cve_rows}
+    advisory_by_id = {str(row.get("CVE") or ""): row for row in advisory_cve_rows}
     applicability_counts = Counter(
         str(row.get("Applicability") or "Unknown").strip() or "Unknown"
         for row in cve_rows
     )
     reportable_matches = [match for match in matches if not _is_excluded(match)]
+    candidate_matches = [
+        match for match in reportable_matches
+        if cve_rules.is_version_candidate(match)
+    ]
+    advisory_matches = [
+        match for match in reportable_matches
+        if not cve_rules.is_version_candidate(match)
+    ]
     excluded_matches = [match for match in matches if _is_excluded(match)]
     port_sev = Counter(_sev(p.get("Severity")) or "Unrated" for p in ports)
     hosts = _host_groups(data)
@@ -664,13 +699,19 @@ def build_facts(data, networks=None):
         "findings_by_cat": findings_by_cat,
         "cat_sev": cat_sev,
         "cve_rows": cve_rows,
+        "advisory_cve_rows": advisory_cve_rows,
         "excluded_cve_rows": excluded_cve_rows,
         "cve_by_sev": cve_by_sev,
+        "advisory_by_sev": advisory_by_sev,
         "cve_by_id": cve_by_id,
+        "advisory_by_id": advisory_by_id,
         "applicability_counts": applicability_counts,
         "unique_cves": len(cve_rows),
+        "advisory_cves": len(advisory_cve_rows),
         "excluded_cves": len(excluded_cve_rows),
         "match_rows": len(reportable_matches),
+        "candidate_match_rows": len(candidate_matches),
+        "advisory_match_rows": len(advisory_matches),
         "excluded_match_rows": len(excluded_matches),
         "raw_match_rows": len(matches),
         "port_count": len(ports),
@@ -705,6 +746,22 @@ def build_facts(data, networks=None):
             str(r.get("Service") or "unknown") for r in scan if r.get("Service")
         ),
     }
+
+
+def _endpoint_count_text(row):
+    try:
+        ips = int(row.get("Affected_IP_count") or 0)
+    except (TypeError, ValueError):
+        ips = 0
+    try:
+        ports = int(row.get("Affected_endpoint_count") or 0)
+    except (TypeError, ValueError):
+        ports = 0
+    return (
+        f"{ips} IP" + ("" if ips == 1 else "s")
+        + " / "
+        + f"{ports} port" + ("" if ports == 1 else "s")
+    )
 
 
 def _short_endpoints(values, limit=6):
@@ -873,45 +930,38 @@ def _build_attack_paths(data, facts):
     hosts = facts["hosts"]
     paths = []
 
-    # 1) RCE-capable web/database stacks.
+    # 1) Version-gated RCE-capable candidates only. Product-family advisories are
+    # deliberately excluded here: without an observed affected version they are not
+    # evidence of an exploitable build.
     rce_cves = [
         row for row in facts["cve_rows"]
         if _sev(row.get("Severity")) in ("Critical", "High") and _is_rce_issue(row)
     ]
     if rce_cves:
         rce_ids = {str(row.get("CVE") or "") for row in rce_cves}
-        rce_matches = [m for m in matches if str(m.get("CVE") or "") in rce_ids]
+        rce_matches = [
+            match for match in matches
+            if cve_rules.is_version_candidate(match)
+            and str(match.get("CVE") or "") in rce_ids
+        ]
+        labels = (
+            ("tomcat", "Tomcat"), ("dotnet", "ASP.NET/.NET"),
+            ("iis", "IIS"), ("sqlserver", "SQL Server"),
+        )
         grouped_eps = defaultdict(set)
         for match in rce_matches:
             group = _rce_group(match)
             if group:
                 grouped_eps[group].add(f"{match.get('IP')}:{match.get('Port')}")
-        tomcat_eps = sorted(grouped_eps["tomcat"], key=_endpoint_sort_key)
-        dotnet_eps = sorted(grouped_eps["dotnet"], key=_endpoint_sort_key)
-        iis_eps = sorted(grouped_eps["iis"], key=_endpoint_sort_key)
-        sql_eps = sorted(grouped_eps["sqlserver"], key=_endpoint_sort_key)
 
         parts = []
-        if tomcat_eps:
-            parts.append(f"Tomcat endpoints {_short_endpoints(tomcat_eps)}")
-        if dotnet_eps:
-            dotnet_hosts = len({ep.split(":")[0] for ep in dotnet_eps})
-            parts.append(
-                f"ASP.NET/.NET hosts ({len(dotnet_eps)} endpoint(s) on {dotnet_hosts} host(s))"
-            )
-        if iis_eps:
-            iis_hosts = len({ep.split(":")[0] for ep in iis_eps})
-            parts.append(
-                f"IIS endpoints ({len(iis_eps)} endpoint(s) on {iis_hosts} host(s))"
-            )
-        if sql_eps:
-            parts.append(f"SQL Server endpoint(s) {_short_endpoints(sql_eps)}")
+        for group, label in labels:
+            endpoints = sorted(grouped_eps[group], key=_endpoint_sort_key)
+            if endpoints:
+                parts.append(f"{label} endpoint(s) {_short_endpoints(endpoints)}")
 
         examples = []
-        for group, label in (
-            ("tomcat", "Tomcat"), ("dotnet", ".NET"),
-            ("iis", "IIS"), ("sqlserver", "SQL Server"),
-        ):
+        for group, label in labels:
             group_cves = {
                 str(match.get("CVE") or "") for match in rce_matches
                 if _rce_group(match) == group
@@ -919,71 +969,47 @@ def _build_attack_paths(data, facts):
             ranked = sorted(
                 group_cves,
                 key=lambda cve: (
-                    SEVERITY_RANK.get(_sev(facts["cve_by_id"].get(cve, {}).get("Severity")), 9),
+                    SEVERITY_RANK.get(
+                        _sev(facts["cve_by_id"].get(cve, {}).get("Severity")), 9
+                    ),
                     -_num(facts["cve_by_id"].get(cve, {}).get("CVSS"), -1),
                 ),
             )
             if ranked:
-                top = ranked[:3]
                 examples.append(f"{label}: " + ", ".join(
                     f"{cve} ({_sev(facts['cve_by_id'].get(cve, {}).get('Severity'))} "
                     f"{facts['cve_by_id'].get(cve, {}).get('CVSS', '?')})"
-                    for cve in top
-                ) + (f" (+{len(ranked) - len(top)} more)" if len(ranked) > len(top) else ""))
+                    for cve in ranked
+                ))
 
-        affected = "; ".join(parts) + ". Top KEV entries include " + "; ".join(examples) + "."
-
-        how_parts = []
-        if tomcat_eps:
-            how_parts.append(
-                "For Tomcat, the KEV-listed flaws include path-equivalence/partial-PUT, "
-                "AJP and deserialization issues that can lead to code execution under "
-                "the Tomcat service account."
-            )
-        if dotnet_eps:
-            how_parts.append(
-                "For ASP.NET/.NET, a crafted request path against the ASP.NET dynamic "
-                "compilation pipeline or an ASP.NET Forms-authenticated endpoint can "
-                "execute code."
-            )
-        if iis_eps and not dotnet_eps and not tomcat_eps:
-            how_parts.append(
-                "For IIS, a crafted request path or WebDAV request can execute code "
-                "under the web server service account."
-            )
-        if sql_eps:
-            how_parts.append(
-                "For SQL Server, an exposed database port lets a remote attacker target "
-                "the matched SQL Server / Reporting Services flaws."
-            )
-        how_parts.append(
-            "A successful exploit gives an initial foothold on the exposed host, which "
-            "can then be used to reach internal systems that trust it."
+        affected = (
+            "; ".join(parts) + ". Version-gated candidate(s): "
+            + "; ".join(examples) + "."
         )
-        how = " ".join(how_parts)
-
-        targets = []
-        if tomcat_eps:
-            targets.append("Tomcat")
-        if dotnet_eps or iis_eps:
-            targets.append("IIS/.NET Framework")
-        if sql_eps:
-            targets.append("SQL Server")
+        how = (
+            "For these candidates the observed product version falls inside the "
+            "published affected range, but a configuration prerequisite must still be "
+            "confirmed (for example a write-enabled Default Servlet with partial PUT "
+            "support for Tomcat, or a reachable database engine running an affected "
+            "build). No exploit was attempted, so this is a candidate that still needs "
+            "validation, not a demonstrated compromise. If the prerequisites are "
+            "present, a successful exploit would give an initial foothold on the "
+            "exposed host that could be used to reach internal systems that trust it."
+        )
+        targets = [
+            label for group, label in labels if grouped_eps[group]
+        ]
         action = (
-            f"Patch or upgrade {_join_words(targets)} immediately (use a virtual "
-            "patch/WAF block only as a temporary control). Validate the exact build "
-            "and patch level, disable unused connectors/servlets and management "
-            "features, restrict admin paths, and review logs for prior exploitation "
-            "attempts."
+            f"Patch or upgrade {_join_words(targets)} first, and confirm the installed "
+            "build plus the stated configuration prerequisite before treating the "
+            "candidate as exploitable. As a temporary control only, restrict or "
+            "virtual-patch the affected interface, disable unused "
+            "connectors/servlets/features, restrict admin paths, and review logs for "
+            "prior exploitation attempts."
         )
-        if "CVE-2017-7269" in rce_ids and (iis_eps or dotnet_eps):
-            action += (
-                " Treat CVE-2017-7269 as unverified until the actual IIS/OS version "
-                "is confirmed (the KEV entry is specific to IIS 6.0)."
-            )
         paths.append({
             "severity": "Critical",
-            "title": "1. Remote code execution through outdated web or database platforms",
+            "title": "1. Version-gated remote code execution candidate (requires confirmation)",
             "affected": affected,
             "how": how,
             "action": action,
@@ -1062,10 +1088,20 @@ def _build_attack_paths(data, facts):
                 + "); VNC relies on a single password and legacy SSH algorithms were flagged"
             )
         if "elasticsearch" in service_ports:
-            reasons.append(
-                "Elasticsearch is exposed; the anonymous probe did not confirm open "
-                "access, but an unauthenticated API is still a risk"
-            )
+            if any(
+                str(f.get("Finding") or "") == "Elasticsearch API requires authentication"
+                for f in facts["findings"]
+            ):
+                reasons.append(
+                    "Elasticsearch is exposed but enforces authentication (the "
+                    "anonymous probe received HTTP 401); restrict API access to "
+                    "trusted hosts regardless"
+                )
+            else:
+                reasons.append(
+                    "Elasticsearch is exposed and the anonymous probe confirmed open "
+                    "access; enable authentication and restrict API access"
+                )
         if "socks5" in service_ports:
             reasons.append("an open SOCKS5 proxy can be abused for pivoting")
         if not reasons:
@@ -1138,35 +1174,76 @@ def _build_attack_paths(data, facts):
             "action": action,
         })
 
-    # 4) Risky HTTP methods / web hardening.
+    # 4) HTTP method and header hardening.
     http_conf = [
         f for f in data["findings"]
-        if str(f.get("Category") or "") == "HTTP configuration"
+        if str(f.get("Category") or "") in ("HTTP configuration", "HTTP hardening")
     ]
     if http_conf:
-        risky = [
+        trace_enabled = [
             f for f in http_conf
-            if "risky http methods" in str(f.get("Finding") or "").lower()
+            if str(f.get("Finding") or "") == "HTTP TRACE method enabled"
         ]
-        eps = [f"{f.get('IP')}:{f.get('Port')}" for f in risky]
-        affected = (
-            f"{len(http_conf)} HTTP configuration issue(s) were recorded"
-            + (f"; {len(risky)} endpoint(s) advertise risky methods (for example TRACE): "
-               + _short_endpoints(eps) if eps else "")
-            + "."
+        write_advertised = [
+            f for f in http_conf
+            if str(f.get("Finding") or "") == "Write-capable HTTP methods advertised"
+        ]
+        hardening = [
+            f for f in http_conf
+            if str(f.get("Finding") or "") == "Missing HTTP security headers"
+        ]
+        details = []
+        if trace_enabled:
+            trace_eps = [
+                "{ip}:{port}".format(ip=f.get("IP"), port=f.get("Port"))
+                for f in trace_enabled
+            ]
+            details.append(
+                f"{len(trace_enabled)} endpoint(s) confirmed as echoing TRACE "
+                f"({_short_endpoints(trace_eps)})"
+            )
+        if write_advertised:
+            details.append(
+                f"{len(write_advertised)} endpoint(s) advertise write-capable methods "
+                "in OPTIONS (not exercised)"
+            )
+        if hardening:
+            details.append(
+                f"{len(hardening)} endpoint(s) are missing recommended security headers"
+            )
+        affected = "; ".join(details) + "."
+        how_parts = []
+        if trace_enabled:
+            how_parts.append(
+                "A confirmed TRACE response can enable cross-site tracing."
+            )
+        if write_advertised:
+            how_parts.append(
+                "Write-capable methods are advertised in OPTIONS but were not "
+                "exercised, so they are a configuration observation to confirm."
+            )
+        if hardening:
+            how_parts.append(
+                "Missing security headers make client-side attacks such as "
+                "clickjacking and cross-site scripting easier."
+            )
+        how = " ".join(how_parts) or (
+            "These are configuration hardening observations, not confirmed "
+            "exploitable conditions."
         )
-        how = (
-            "Advertised methods such as TRACE can enable cross-site tracing and "
-            "method abuse, while missing security headers make client-side attacks "
-            "such as clickjacking and cross-site scripting easier."
-        )
-        action = (
-            "Disable TRACE and any unused WebDAV/write methods at the web server "
-            "or reverse proxy, and add CSP, X-Content-Type-Options, X-Frame-Options, "
-            "Referrer-Policy and Strict-Transport-Security headers centrally."
-        )
+        action_parts = []
+        if trace_enabled:
+            action_parts.append("Disable TRACE where it is confirmed enabled")
+        if write_advertised:
+            action_parts.append("confirm whether the advertised write methods are required")
+        if hardening:
+            action_parts.append(
+                "add CSP, X-Content-Type-Options, X-Frame-Options, Referrer-Policy "
+                "and Strict-Transport-Security headers centrally"
+            )
+        action = "; ".join(action_parts).capitalize() + "."
         paths.append({
-            "severity": "Medium",
+            "severity": "Medium" if trace_enabled else "Low",
             "title": "4. HTTP method and header hardening gaps",
             "affected": affected,
             "how": how,
@@ -1425,16 +1502,37 @@ def _path_box(path, styles, width):
     return table
 
 
-def _port_issue(row, styles):
-    cves = [part.strip() for part in str(row.get("CVEs") or "").split(";") if part.strip()]
-    findings = [part.strip() for part in str(row.get("Findings") or "").split(";") if part.strip()]
-    parts = []
-    if cves:
-        parts.append("; ".join(cves[:2]) + (f" (+{len(cves) - 2} more)" if len(cves) > 2 else ""))
-    if findings:
-        label = re.sub(r"^\[[^\]]+\]\s*", "", findings[0])
-        parts.append(label)
-    return "; ".join(parts) or "-"
+def _endpoint_candidate_summary(host, port):
+    """Highest severity and top issue labels for one endpoint, candidates only."""
+    items = []
+    for finding in (host or {}).get("findings") or []:
+        if str(finding.get("Port") or "") != str(port):
+            continue
+        severity = _sev(finding.get("Severity")) or "Info"
+        raw = str(finding.get("Finding") or "").strip()
+        if raw:
+            items.append((SEVERITY_RANK.get(severity, 9), severity, FINDING_PLAIN.get(raw, raw)))
+    for detail in ((host or {}).get("cve_details") or {}).values():
+        if str(port) not in {str(p) for p in (detail.get("ports") or [])}:
+            continue
+        severity = _sev(detail.get("severity")) or "Unknown"
+        label = CVE_PLAIN.get(detail.get("cve")) or detail.get("cve") or "CVE"
+        items.append((
+            SEVERITY_RANK.get(severity, 9), severity,
+            f"{label} ({detail.get('cve')})",
+        ))
+    if not items:
+        return "", "-"
+    items.sort(key=lambda item: (item[0], item[2]))
+    severity = items[0][1]
+    labels = []
+    for _, _, label in items:
+        if label and label not in labels:
+            labels.append(label)
+    text = "; ".join(labels[:2])
+    if len(labels) > 2:
+        text += f" (+{len(labels) - 2} more)"
+    return severity, text
 
 
 def _host_name_text(host):
@@ -1557,6 +1655,20 @@ def _host_cve_rows(host):
     return rows
 
 
+def _host_advisory_rows(host):
+    rows = []
+    for cve, severity in (host.get("advisories") or {}).items():
+        rows.append({
+            "cve": cve,
+            "severity": severity,
+            "plain": CVE_PLAIN.get(cve) or cve,
+        })
+    rows.sort(key=lambda row: (
+        SEVERITY_RANK.get(row["severity"], 9), row["cve"],
+    ))
+    return rows
+
+
 def _host_nuclei_rows(host):
     rows = []
     for row in host.get("nuclei") or []:
@@ -1629,14 +1741,19 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     high_count = facts["findings_by_sev"].get("High", 0)
     medium_count = facts["findings_by_sev"].get("Medium", 0)
     critical_cves = facts["cve_by_sev"].get("Critical", 0)
+    advisory_total = facts["advisory_cves"]
+    cve_noun = "candidate" if facts["unique_cves"] == 1 else "candidates"
+    candidate_label = (
+        f"version-gated CVE {cve_noun} ({critical_cves} Critical)"
+        + (f"; {advisory_total} unverified advisories" if advisory_total else "")
+    )
     cards = [
         (str(facts["host_count"]), "in-scope hosts with open ports", "#12213F"),
         (str(facts["endpoint_count"]), "open endpoints (ports)", "#12213F"),
         (str(facts["high_issue_count"]),
          "top issues to fix (Critical/High)", "#B42318"),
         (str(facts["issues_total"]), "grouped issues in total", "#C2410C"),
-        (str(facts["unique_cves"]),
-         f"software vulnerability candidates ({critical_cves} Critical)", "#B42318"),
+        (str(facts["unique_cves"]), candidate_label, "#B42318"),
     ]
     # Wrap each KPI card in its own bordered table for a clean card look.
     card_gap = 4
@@ -1690,8 +1807,14 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
     )[:3]
     primary_text = "; ".join(
-        f"{_host_primary_label(h)}"
-        + f" - {len(h['ports'])} port(s), {len(h['cves'])} CVE candidate(s)"
+        f"{_host_primary_label(h)} - {len(h['ports'])} port(s), "
+        + (
+            f"{len(h['cves'])} version-gated CVE candidate"
+            + ("" if len(h["cves"]) == 1 else "s")
+            if h["cves"] else "no version-gated CVE candidate"
+        )
+        + (f", {len(h.get('advisories') or {})} unverified advisory lead(s)"
+           if h.get("advisories") else "")
         for h in primary_hosts
     ) or "none identified"
     coverage_rows, coverage_counts, coverage_targets, coverage_templates = (
@@ -1708,9 +1831,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         stack_suffix = (
             f" on {_join_words(matched_stacks)}" if matched_stacks else ""
         )
+        cve_word = "candidate CVE" if len(high_cves) == 1 else "candidate CVEs"
         priority_steps.append(
-            f"validate and patch the {len(high_cves)} Critical/High KEV candidate "
-            f"CVE(s){stack_suffix}"
+            f"validate and patch the {len(high_cves)} Critical/High KEV "
+            f"{cve_word}{stack_suffix}"
         )
     if facts["exposed_hosts"]:
         priority_steps.append(
@@ -1742,10 +1866,13 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             no_coverage = (
                 coverage_counts["no_template"] + coverage_counts["not_in_profile"]
             )
+            candidate_word = (
+                "candidate CVE" if len(coverage_rows) == 1 else "candidate CVEs"
+            )
             active_summary += (
-                f"<b>Coverage is narrow:</b> of the {len(coverage_rows)} candidate "
-                f"CVE(s), {coverage_counts['eligible']} had an eligible template, "
-                f"{coverage_counts['excluded']} had a template skipped by the "
+                f"<b>Coverage is narrow:</b> of the {len(coverage_rows)} version-gated "
+                f"{candidate_word}, {coverage_counts['eligible']} had an eligible "
+                f"template, {coverage_counts['excluded']} had a template skipped by the "
                 f"safety profile, and {no_coverage} have no eligible template. "
                 + (
                     "A 0-match result therefore does not mean the hosts are patched "
@@ -1781,17 +1908,36 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         f"{facts['issues_by_sev'].get('Medium', 0)} Medium, "
         f"{facts['issues_by_sev'].get('Low', 0)} Low, "
         f"{facts['issues_by_sev'].get('Info', 0)} Info. "
-        f"Most are observed configuration/exposure issues; "
-        f"{facts['unique_cves']} are software vulnerability candidates.",
+        "Most are observed configuration/exposure issues. "
+        f"Version-gated vulnerability candidates: {facts['unique_cves']}."
+        + (
+            f" Unverified product-family advisories (not counted): "
+            f"{facts['advisory_cves']}."
+            if facts["advisory_cves"] else ""
+        ),
         f"<b>Vulnerabilities:</b> {facts['raw_match_rows']} raw product-level "
-        f"matches were reduced to {facts['unique_cves']} candidate CVE(s) after "
-        "version/component gating. These are candidates, not confirmed exploits: "
-        "each row in the issue list states what still has to be checked.",
+        f"matches were reduced to {facts['unique_cves']} version-gated candidate "
+        + ("CVE" if facts["unique_cves"] == 1 else "CVEs")
+        + f" after version and component gating; {facts['advisory_cves']} "
+        "product-family advisory leads remain unverified because the affected version "
+        "or patch level was not observed. These are candidates, not confirmed "
+        "exploits: each row states what still has to be checked.",
         f"<b>False-positive control:</b> {facts['excluded_cves']} unique CVE(s) "
         f"({facts['excluded_match_rows']} match row(s)) were excluded as not "
         "applicable because the detected version is outside the affected range or "
         "a required component is missing (for example the IIS 6.0-only CVE-2017-7269 "
         "and fixed Tomcat builds). See Appendix B for the full list.",
+        *(
+            [
+                f"<b>Unverified advisory watchlist:</b> {facts['advisory_cves']} "
+                "CVE(s) matched only at product-family level (for example ASP.NET/"
+                ".NET, IIS or SQL Server) where the affected version or patch level "
+                "could not be read from the outside. They are not counted as "
+                "findings, scores or remediation priorities; they are listed for "
+                "owner validation in the advisory section."
+            ]
+            if facts["advisory_cves"] else []
+        ),
         active_summary,
         f"<b>Top priorities:</b> {_esc(top_priority_text)}.",
         f"<b>Scope assurance:</b> {facts['in_scope_names']} in-scope DNS mapping record(s); "
@@ -1835,9 +1981,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         + (f" ({network_addresses} IPv4 address(es))." if network_addresses else "."),
         "<b>Checks performed:</b> port discovery, service/version detection, TLS "
         "certificate and protocol checks, one HTTP GET for sensitive paths and admin "
-        "consoles, OPTIONS method discovery, and single read-only protocol probes for "
-        "Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet, Kubernetes, "
-        "VNC, SSH and SMB.",
+        "consoles, OPTIONS method discovery (with one read-only TRACE request only "
+        "when TRACE is advertised, to confirm it), and single read-only protocol "
+        "probes for Redis, Memcached, Docker, Elasticsearch, CouchDB, etcd, Kubelet, "
+        "Kubernetes, VNC, SSH and SMB.",
         "<b>Defensive only:</b> no credential attacks, brute force or destructive "
         "actions were used. Active template checks are limited to the conservative "
         "profile below and require manual confirmation. WAF/EDR testing requires "
@@ -1845,16 +1992,20 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         active_method,
         "<b>Vulnerability source:</b> CISA Known Exploited Vulnerabilities (KEV) with "
         "NVD CVSS scores. KEV has no version ranges, so matches are first treated as "
-        "candidates, then gated against the detected product version and required "
-        "components. Only candidates that pass version/component gating appear in the "
-        "vulnerability table; ruled-out matches are listed in Appendix B with the "
-        "reason. ASP.NET/IIS detections are matched from observed HTTP "
-        "headers/banners to the relevant .NET Framework/IIS KEV entries.",
+        "candidates, then separated into two groups. <b>Version-gated candidates</b> "
+        "are matches where the banner exposed a version that could be checked against "
+        "the affected range (for example Tomcat 9.0.91); only these are counted as "
+        "vulnerability candidates. <b>Product-family advisories</b> are matches where "
+        "only the product or technology family was observed and the affected version "
+        "or patch level could not be read from outside (for example ASP.NET/.NET, IIS "
+        "or SQL Server); they are listed separately as unverified and are not counted. "
+        "Matches ruled out by version/component gating are in Appendix B.",
         "<b>Verification status:</b> <i>Applicable</i> means the detected version is "
         "inside the published affected range; <i>Needs validation</i> means the "
-        "version is plausible but a patch level or configuration prerequisite cannot "
-        "be confirmed from outside (for example an enabled AJP connector, the "
-        "installed .NET Framework patch, or an ASP.NET Forms-authenticated endpoint).",
+        "version is inside the range but a configuration prerequisite cannot be "
+        "confirmed from outside (for example a write-enabled Default Servlet). Only "
+        "version-gated candidates appear in the issue counts and remediation "
+        "priorities; product-family advisories are never scored as findings.",
     ]
     if data_notes:
         method_bullets.append(
@@ -1869,11 +2020,13 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         "<b>One list, three kinds of issue.</b> "
         "<b>Observed</b> = something the scan saw directly on the system, such as an "
         "open Telnet port, a missing security header or an expired certificate. "
-        "<b>Vulnerability</b> = a known exploited software flaw matched to the version "
-        "we detected; because the scanner cannot see the installed patch level, these "
-        "are candidates that still need confirmation. <b>Active check</b> = a match "
+        "<b>Vulnerability</b> = a known exploited software flaw where the observed "
+        "version falls inside the published affected range; a configuration "
+        "prerequisite may still need confirmation. <b>Active check</b> = a match "
         "from the optional Nuclei KEV-tagged HTTP templates, which is a validation "
-        "lead rather than proof of compromise.",
+        "lead rather than proof of compromise. Product-family advisory leads that "
+        "could not be tied to an affected version are kept in a separate, clearly "
+        "labelled watchlist and are not counted here.",
         styles, width=content_width,
     ))
     story.append(Spacer(1, 4))
@@ -1947,9 +2100,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     story.append(Paragraph(
         "One row per host, highest-risk first (plus the broadest service host and "
         "the host(s) serving Tomcat). DNS names are shown first where available, "
-        "with the IP underneath. The counts are the number of observed findings, "
-        "unique candidate CVEs and active Nuclei matches recorded for each server, "
-        "broken down by severity.", styles["small"],
+        "with the IP underneath. The counts are the number of observed findings and "
+        "version-gated candidate CVEs recorded for each server, broken down by "
+        "severity; product-family advisory leads are counted separately as an "
+        "unverified watchlist and do not affect the ranking.", styles["small"],
     ))
     ranked_hosts = sorted(
         facts["hosts"].values(), key=lambda h: (-h["score"], _ip_key(h["ip"]))
@@ -1991,6 +2145,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         cve_counts = Counter(host["cves"].values())
         nuclei_counts = host.get("nuclei_counts") or {}
         active_total = sum(int(value or 0) for value in nuclei_counts.values())
+        advisory_total = len(host.get("advisories") or {})
         counts_html = (
             f"<b>Observed ({sum(sev_counts.values())}):</b> "
             f"{_esc(_severity_count_text(sev_counts))}<br/>"
@@ -1998,6 +2153,11 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             f"{_esc(_severity_count_text(cve_counts))}<br/>"
             f"<b>Active hits:</b> {active_total}"
         )
+        if advisory_total:
+            counts_html += (
+                f"<br/><b>Advisory watchlist:</b> {advisory_total} "
+                "<i>(unverified, not counted)</i>"
+            )
         candidates = []
         for cve, severity in host["cves"].items():
             label = CVE_PLAIN.get(cve) or cve
@@ -2121,10 +2281,11 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     story.append(Paragraph("Vulnerability candidates in detail (KEV/NVD)", styles["h2"]))
     story.append(Paragraph(
         "Technical backing for the 'Vulnerability' rows above. One row per unique "
-        "candidate CVE; candidates that fail version/component gating are in "
+        "version-gated candidate CVE; product-family advisory leads are in the "
+        "watchlist section, and candidates that fail version/component gating are in "
         "Appendix B with the reason. <b>Applicable</b>: detected version is inside "
-        "the published affected range. <b>Needs validation</b>: version is plausible "
-        "but a patch level or configuration prerequisite must be confirmed. No "
+        "the published affected range. <b>Needs validation</b>: the detected version "
+        "is inside the range but a configuration prerequisite must be confirmed. No "
         "manual exploitation was attempted, so even Applicable rows still need the "
         "stated verification.",
         styles["small"],
@@ -2145,10 +2306,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         sev_cell = _Markup(
             f"{_sev_markup(severity)}<br/>{_esc(cvss) if cvss else 'n/a'}"
         )
-        affected = (
-            f"{row.get('Affected_IP_count', '?')} IPs / "
-            f"{row.get('Affected_endpoint_count', '?')} ports"
-        )
+        affected = _endpoint_count_text(row)
         products = str(row.get("Products") or "").strip() or "not reported"
         confidence = str(row.get("Confidence") or "").strip()
         confidence = confidence.replace("; ", " / ")
@@ -2175,14 +2333,56 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         styles, cell_style="table_cell_small",
     ))
 
+    # Unverified product-family advisory watchlist (not counted as findings).
+    if facts["advisory_cve_rows"]:
+        story.append(Paragraph(
+            "Unverified product-family advisory watchlist (not counted)",
+            styles["h2"],
+        ))
+        story.append(Paragraph(
+            f"These {facts['advisory_cves']} CVE(s) matched an observed product or "
+            "technology family (for example ASP.NET/.NET, IIS or SQL Server) but the "
+            "affected version or patch level could not be read from the outside. "
+            "They are listed so an owner can verify them, but they are not counted "
+            "as issues, version-gated candidates, scores or remediation priorities. "
+            "A match here is not evidence that the installed build is vulnerable.",
+            styles["small"],
+        ))
+        advisory_rows = []
+        for row in facts["advisory_cve_rows"]:
+            cve = str(row.get("CVE") or "")
+            severity = _sev(row.get("Severity")) or "Unknown"
+            cvss = str(row.get("CVSS") or "").strip()
+            products = str(row.get("Products") or "").strip() or "not reported"
+            reason = str(row.get("Applicability_Reason") or "").strip()
+            advisory_rows.append([
+                _Markup(f"<b>{_esc(cve)}</b>"),
+                _Markup(
+                    f"{_sev_markup(severity)}<br/>{_esc(cvss) if cvss else 'n/a'}"
+                ),
+                _endpoint_count_text(row),
+                _esc(products),
+                _esc(reason or _cve_verification(row)),
+            ])
+        story.append(_table(
+            ["CVE", "Severity / CVSS", "Endpoints", "Matched product",
+             "Why it is unverified and what to check"],
+            advisory_rows,
+            [26 * mm, 16 * mm, 17 * mm, 30 * mm, 93 * mm],
+            styles, cell_style="table_cell_small",
+        ))
+        story.append(Spacer(1, 5))
+
     # Server-by-server details.
     story.append(Paragraph("Server-by-server findings and vulnerabilities", styles["h2"]))
     story.append(Paragraph(
         "Every in-scope host with an open port is listed below, highest-risk first. "
         "For each server the table shows its DNS name(s), open ports, directly "
-        "observed issues, applicability-gated vulnerability candidates and any "
-        "active Nuclei matches. 'None observed' / 'No candidate CVE' means that "
-        "class of issue was not reported for that server in this run.",
+        "observed issues, version-gated vulnerability candidates and any active "
+        "Nuclei matches. Unverified product-family advisory leads are summarised as "
+        "a watchlist line so they are visible without being counted as findings. "
+        "'None observed' / 'No candidate CVE' means that class of issue was not "
+        "reported for that server in this run.",
         styles["small"],
     ))
     server_rows = []
@@ -2234,7 +2434,14 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                 )
             cve_html = "<br/>".join(cve_lines)
         else:
-            cve_html = "<i>No candidate CVE</i>"
+            cve_html = "<i>No version-gated candidate</i>"
+        advisories = _host_advisory_rows(host)
+        if advisories:
+            advisory_ids = ", ".join(row["cve"] for row in advisories)
+            cve_html += (
+                f"<br/><i>Advisory watchlist ({len(advisories)}, unverified): "
+                f"{_esc(advisory_ids)}</i>"
+            )
         nuclei_host_rows = _host_nuclei_rows(host)
         if nuclei_host_rows:
             active_html = "<br/>".join(
@@ -2285,13 +2492,14 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         if facts["nuclei_ran"]:
             meta_bits.append(f"{facts['nuclei_total']} match(es) returned")
         if meta_bits:
-            excluded_tags_text = ", ".join(
-                (facts.get("nuclei_coverage") or {}).get("excluded_tags") or []
-            )
+            coverage_meta = facts.get("nuclei_coverage") or {}
+            profile_tags = ", ".join(coverage_meta.get("tags") or ["kev"])
+            excluded_tags_text = ", ".join(coverage_meta.get("excluded_tags") or [])
             story.append(Spacer(1, 2))
             story.append(_callout(
                 "<b>What ran:</b> " + _esc("; ".join(meta_bits)) + ". "
-                "Profile: tag <b>kev</b>; excluded tags: "
+                "Profile: tag(s) <b>" + _esc(profile_tags or "kev")
+                + "</b>; excluded tags: "
                 + _esc(excluded_tags_text or "not recorded") + ".",
                 styles,
             ))
@@ -2350,7 +2558,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             story.append(Paragraph(
                 "Why the active check found nothing"
                 if facts["nuclei_total"] == 0
-                else "Active template coverage for the candidate CVEs",
+                else "Active template coverage for the version-gated candidate CVEs",
                 styles["h3"],
             ))
             if facts["nuclei_total"] == 0:
@@ -2363,15 +2571,18 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                 )
             story.append(Paragraph(
                 lead
-                + f"Of the {len(coverage_rows)} candidate CVE(s), "
-                f"{coverage_counts['eligible']} had an eligible template included in "
-                f"the active scan, {coverage_counts['excluded']} had a template that "
+                + f"Of the {len(coverage_rows)} version-gated "
+                + ("candidate CVE" if len(coverage_rows) == 1 else "candidate CVEs")
+                + f", {coverage_counts['eligible']} had an eligible template included "
+                f"in the active scan, {coverage_counts['excluded']} had a template that "
                 f"was skipped by the safety profile, and {no_coverage} have no "
                 "eligible template at all. Nuclei only tests the specific exploit "
                 "pattern encoded in each template; it does not read installed patch "
                 "levels, and the KEV-tagged HTTP subset covers only a small fraction "
-                "of known CVEs. The version-based vulnerability candidates in this "
-                "report remain open until the actual builds/patches are verified.",
+                "of known CVEs. The version-gated candidates in this report remain "
+                "open until the actual builds and prerequisites are verified. The "
+                "product-family advisories in the watchlist are not included in this "
+                "active coverage because no affected version was observed.",
                 styles["small"],
             ))
             coverage_table_rows = []
@@ -2422,10 +2633,10 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                     _esc(outcome),
                 ])
             story.append(_table(
-                ["Candidate CVE", "Severity", "Template coverage",
+                ["Version-gated candidate CVE", "Severity", "Template coverage",
                  "What happened in the active scan"],
                 coverage_table_rows,
-                [28 * mm, 17 * mm, 27 * mm, 110 * mm],
+                [32 * mm, 15 * mm, 25 * mm, 110 * mm],
                 styles, cell_style="table_cell_small",
             ))
         story.append(Spacer(1, 5))
@@ -2451,10 +2662,11 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             if len(high_cves) > len(top_ids) else ""
         )
         immediate.append(
-            f"Validate and patch the {len(high_cves)} Critical/High KEV candidate "
-            f"CVE(s) affecting {stack_text}: " + ", ".join(top_ids) + suffix + ". "
-            "Record the actual OS, runtime and application build/patch level; banners "
-            "such as CLR 4.0.30319 do not show patch status."
+            f"Validate and patch the {len(high_cves)} Critical/High version-gated KEV "
+            + ("candidate" if len(high_cves) == 1 else "candidates")
+            + f" affecting {stack_text}: " + ", ".join(top_ids) + suffix +
+            ". Confirm the installed build and the configuration prerequisite stated "
+            "in the issue detail before treating the candidate as exploitable."
         )
     if facts["exposed_findings"]:
         exposed_names = sorted({
@@ -2482,9 +2694,12 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             "1.0/1.1 on internet-facing services; terminate TLS on a centrally "
             "managed proxy where possible."
         )
-    if any("TRACE" in str(f.get("Evidence") or "") for f in data["findings"]):
+    if any(
+        str(f.get("Finding") or "") == "HTTP TRACE method enabled"
+        for f in data["findings"]
+    ):
         immediate.append(
-            "Disable HTTP TRACE and other unused write methods at the web server or "
+            "Disable HTTP TRACE where it was confirmed enabled at the web server or "
             "reverse-proxy layer."
         )
     if not immediate:
@@ -2494,12 +2709,19 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         )
     if facts["cve_rows"]:
         short_term = [
-            "Confirm or close every candidate against the vendor advisory; "
-            "product- and technology-level matches are not proof that the detected "
-            "build is exploitable."
+            "Confirm or close every version-gated candidate against the vendor "
+            "advisory; the observed version being in range is not proof that the "
+            "configuration prerequisite is present."
         ]
     else:
         short_term = []
+    if facts["advisory_cve_rows"]:
+        short_term.append(
+            f"Verify the {facts['advisory_cves']} unverified product-family advisory "
+            "lead(s) by recording the actual runtime/application build and patch "
+            "level; they are not counted as findings until an affected version is "
+            "confirmed."
+        )
     special_notes = []
     if "CVE-2017-7269" in excluded_ids:
         special_notes.append(
@@ -2549,7 +2771,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     story.append(Paragraph(
         "All in-scope open endpoints observed during the scan, sorted by IP and "
         "port, with the DNS name(s) mapped to each IP. Severity is the highest "
-        "finding/CVE rating for that endpoint.",
+        "observed finding or version-gated candidate rating for that endpoint.",
         styles["small"],
     ))
     inventory_rows = []
@@ -2562,14 +2784,14 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         ) if part) or "-"
         service = str(row.get("Service") or "-").strip()
         port = str(row.get("Port") or "").strip()
-        severity = _sev(row.get("Severity"))
         host_entry = facts["hosts"].get(str(row.get("IP") or ""))
+        severity, issue = _endpoint_candidate_summary(host_entry, port)
         inventory_rows.append([
             str(row.get("IP") or ""),
             _host_name_text(host_entry) if host_entry else "No DNS name",
             port, service, product,
             _sev_markup(severity) if severity else "-",
-            _port_issue(row, styles),
+            issue,
         ])
     story.append(_table(
         ["IP", "Server name(s)", "Port", "Service", "Product / version",
@@ -2615,7 +2837,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         excluded_rows.append([
             _Markup(cve_markup),
             _Markup(f"{_sev_markup(severity)}<br/>{_esc(cvss) if cvss else 'n/a'}"),
-            f"{row.get('Affected_IP_count', '?')} IPs / {row.get('Affected_endpoint_count', '?')} ports",
+            _endpoint_count_text(row),
             _esc(products),
             _esc(reason),
         ])

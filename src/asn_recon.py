@@ -51,6 +51,11 @@ except ImportError:  # executed directly as src/asn_recon.py
     import vuln_match
 
 try:
+    from src import cve_rules
+except ImportError:  # executed directly as src/asn_recon.py
+    import cve_rules
+
+try:
     from src import report as pdf_report
 except ImportError:  # executed directly as src/asn_recon.py
     import report as pdf_report
@@ -116,7 +121,8 @@ VULN_REPORT_COLUMNS = [
     "Date_Added", "Due_Date", "Published", "Reference",
     "Affected_IP_count", "Affected_endpoint_count", "Affected_endpoints",
     "Vendors", "Products", "KEV_Products", "Confidence", "Match_Basis",
-    "Version_Check", "Applicability", "Applicability_Reason", "Source",
+    "Version_Check", "Applicability", "Applicability_Reason",
+    "Evidence_Level", "Source",
 ]
 
 SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
@@ -1105,6 +1111,8 @@ def build_ip_summary(
         ip = in_scope_ip(match.get("IP"))
         if ip is None:
             continue
+        if not cve_rules.is_version_candidate(match):
+            continue
         cve = str(match.get("CVE") or "").strip()
         if not cve:
             continue
@@ -1301,6 +1309,8 @@ def build_port_report(rows, networks, findings_rows=None, vuln_matches=None):
         key = (ip, str(match.get("Port") or ""))
         if ip is None or key not in entries:
             continue
+        if not cve_rules.is_version_candidate(match):
+            continue
         cve = str(match.get("CVE") or "").strip()
         if cve:
             entries[key]["cves"].setdefault(cve, match)
@@ -1384,7 +1394,7 @@ def build_vulnerability_report(vuln_matches):
             "match": match, "ips": set(), "endpoints": set(), "vendors": set(),
             "products": set(), "csv_products": set(), "confidences": set(),
             "bases": set(), "version_checks": set(), "applicabilities": set(),
-            "reasons": set(),
+            "reasons": set(), "evidence_levels": set(),
         })
         entry["ips"].add(str(match.get("IP") or ""))
         entry["endpoints"].add(f"{match.get('IP', '')}:{match.get('Port', '')}")
@@ -1398,6 +1408,7 @@ def build_vulnerability_report(vuln_matches):
             value = str(match.get(field) or "").strip()
             if value:
                 entry[target].add(value)
+        entry["evidence_levels"].add(cve_rules.row_evidence_level(match))
 
         current_rank = (
             SEVERITY_RANK.get(severity_label(entry["match"].get("Severity")), 9),
@@ -1465,6 +1476,9 @@ def build_vulnerability_report(vuln_matches):
             "Version_Check": "; ".join(sorted(entry["version_checks"])),
             "Applicability": applicability,
             "Applicability_Reason": reason_text,
+            "Evidence_Level": (
+                "version" if "version" in entry["evidence_levels"] else "family"
+            ),
             "Source": match.get("Source", ""),
         })
 
@@ -1998,6 +2012,8 @@ def main():
                 row.get("CVE") for row in vulnerability_rows
                 if str(row.get("Applicability") or "").strip().lower()
                 != "not applicable"
+                and str(row.get("Evidence_Level") or "").strip().lower()
+                == "version"
             ]
             coverage = nuclei_scan.template_coverage(
                 candidate_cves,
