@@ -75,6 +75,11 @@ try:
 except ImportError:  # executed directly as src/asn_recon.py
     import nmap_vuln
 
+try:
+    from src import cve_inventory
+except ImportError:  # executed directly as src/asn_recon.py
+    import cve_inventory
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
@@ -2001,6 +2006,29 @@ def main():
         except (nvd_match.NvdUnavailable, OSError, ValueError) as exc:
             print(f"[!] NVD matching skipped: {exc}")
 
+    scope_pairs = {
+        (str(row.get("IP") or "").strip(), str(row.get("Port") or "").strip())
+        for row in rows
+        if str(row.get("IP") or "").strip()
+        and inside(str(row.get("IP") or "").strip(), networks)
+    }
+    inventory_rows = cve_inventory.build_inventory(
+        kev_matches=vuln_matches,
+        nvd_rows=nvd_rows,
+        nmap_rows=nmap_rows,
+        nuclei_rows=nuclei_rows,
+        scope=scope_pairs,
+    )
+    if inventory_rows:
+        unique_inventory, by_host, by_severity, sources = (
+            cve_inventory.summarize_inventory(inventory_rows)
+        )
+        print(
+            f"[+] CVE inventory: {len(inventory_rows)} row(s), "
+            f"{len(unique_inventory)} unique CVE(s) across {len(by_host)} host(s), "
+            f"sources: {', '.join(sorted(sources))}"
+        )
+
     candidates = candidate_apexes(rows)
 
     print(f"\n[+] Candidate apex domains: {candidates}")
@@ -2082,6 +2110,12 @@ def main():
             nvd_match.NVD_MATCH_COLUMNS,
             nvd_rows,
         )
+
+    write_csv(
+        REPORTS / f"cve_inventory_{tag}.csv",
+        cve_inventory.INVENTORY_COLUMNS,
+        inventory_rows,
+    )
 
     write_csv(
         REPORTS / f"vuln_matches_{tag}.csv",

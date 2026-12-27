@@ -28,6 +28,11 @@ try:
 except ImportError:  # executed directly as src/report.py
     import cve_rules
 
+try:
+    from src import nvd_match
+except ImportError:  # executed directly as src/report.py
+    import nvd_match
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REPORTS = ROOT / "reports"
 
@@ -222,6 +227,7 @@ def load_report_data(reports_dir, tag):
         "nuclei": f"nuclei_findings_{tag}.csv",
         "nmap": f"nmap_vuln_{tag}.csv",
         "nvd": f"nvd_matches_{tag}.csv",
+        "inventory": f"cve_inventory_{tag}.csv",
     }
     data = {key: _read_csv(reports_dir / name) for key, name in files.items()}
     if not data["scan"] and not data["ports"]:
@@ -232,6 +238,7 @@ def load_report_data(reports_dir, tag):
     data["nuclei_ran"] = (reports_dir / files["nuclei"]).is_file()
     data["nmap_ran"] = (reports_dir / files["nmap"]).is_file()
     data["nvd_ran"] = (reports_dir / files["nvd"]).is_file()
+    data["inventory_ran"] = (reports_dir / files["inventory"]).is_file()
     coverage = {}
     coverage_path = reports_dir / f"nuclei_coverage_{tag}.json"
     if coverage_path.is_file():
@@ -694,18 +701,82 @@ def build_facts(data, networks=None):
     nmap_rows = list(data.get("nmap") or [])
     nvd_rows = list(data.get("nvd") or [])
     nmap_by_sev = Counter(_sev(row.get("Severity")) or "Info" for row in nmap_rows)
-    nvd_by_sev = Counter(_sev(row.get("Severity")) or "Unknown" for row in nvd_rows)
-    nvd_unique = {}
-    for row in nvd_rows:
-        nvd_unique.setdefault(str(row.get("CVE") or ""), row)
+
+    def _unique_by_cve(rows):
+        unique = {}
+        for row in rows:
+            cve = str(row.get("CVE") or "")
+            if not cve:
+                continue
+            existing = unique.get(cve)
+            if existing is None or (
+                _num(row.get("CVSS"), -1.0) > _num(existing.get("CVSS"), -1.0)
+            ):
+                unique[cve] = row
+        return unique
+
+    nvd_version_rows = [
+        row for row in nvd_rows
+        if str(row.get("Evidence_Level") or "version").strip().lower() != "product"
+    ]
+    nvd_product_rows = [
+        row for row in nvd_rows
+        if str(row.get("Evidence_Level") or "").strip().lower() == "product"
+    ]
+    nvd_unique = _unique_by_cve(nvd_rows)
+    nvd_version_unique = _unique_by_cve(nvd_version_rows)
+    nvd_product_unique = _unique_by_cve(nvd_product_rows)
+    nvd_by_sev = Counter(
+        _sev(row.get("Severity")) or "Unknown"
+        for row in nvd_version_unique.values()
+    )
+    nvd_product_by_sev = Counter(
+        _sev(row.get("Severity")) or "Unknown"
+        for row in nvd_product_unique.values()
+    )
     nvd_by_host = {}
+    nvd_version_by_host = {}
+    nvd_product_by_host = {}
     for row in nvd_rows:
-        nvd_by_host.setdefault(str(row.get("IP") or ""), set()).add(
-            str(row.get("CVE") or "")
-        )
+        ip = str(row.get("IP") or "")
+        cve = str(row.get("CVE") or "")
+        nvd_by_host.setdefault(ip, set()).add(cve)
+        if str(row.get("Evidence_Level") or "").strip().lower() == "product":
+            nvd_product_by_host.setdefault(ip, set()).add(cve)
+        else:
+            nvd_version_by_host.setdefault(ip, set()).add(cve)
     nmap_by_host = {}
     for row in nmap_rows:
         nmap_by_host.setdefault(str(row.get("IP") or ""), []).append(row)
+    inventory_rows = list(data.get("inventory") or [])
+    inventory_unique = {}
+    inventory_by_host = {}
+    inventory_by_sev = Counter()
+    inventory_sources = Counter()
+    for row in inventory_rows:
+        cve = str(row.get("CVE") or "")
+        if not cve:
+            continue
+        severity = _sev(row.get("Severity")) or "Unknown"
+        inventory_by_sev[severity] += 1
+        if cve not in inventory_unique or (
+            SEVERITY_RANK.get(severity, 9)
+            < SEVERITY_RANK.get(_sev(inventory_unique[cve].get("Severity")), 9)
+        ):
+            inventory_unique[cve] = row
+        inventory_by_host.setdefault(str(row.get("IP") or ""), set()).add(cve)
+        for source in str(row.get("Sources") or "").split(";"):
+            source = source.strip()
+            if source:
+                inventory_sources[source] += 1
+    coverage_rows = []
+    if data.get("nvd_ran"):
+        try:
+            coverage_rows = nvd_match.coverage_targets(
+                scan, _normalize_networks(networks), matches=nvd_rows
+            )
+        except (ValueError, TypeError):
+            coverage_rows = []
 
     scope_networks = _normalize_networks(networks)
 
@@ -766,9 +837,30 @@ def build_facts(data, networks=None):
         "nvd_by_sev": nvd_by_sev,
         "nvd_unique": nvd_unique,
         "nvd_unique_count": len(nvd_unique),
+        "nvd_version_rows": nvd_version_rows,
+        "nvd_version_total": len(nvd_version_rows),
+        "nvd_version_unique": nvd_version_unique,
+        "nvd_version_unique_count": len(nvd_version_unique),
+        "nvd_product_rows": nvd_product_rows,
+        "nvd_product_total": len(nvd_product_rows),
+        "nvd_product_unique": nvd_product_unique,
+        "nvd_product_unique_count": len(nvd_product_unique),
+        "nvd_product_by_sev": nvd_product_by_sev,
         "nvd_kev": [row for row in nvd_rows if str(row.get("KEV") or "").strip().lower() == "yes"],
         "nvd_by_host": nvd_by_host,
+        "nvd_version_by_host": nvd_version_by_host,
+        "nvd_product_by_host": nvd_product_by_host,
+        "nvd_version_host_count": len(nvd_version_by_host),
+        "nvd_product_host_count": len(nvd_product_by_host),
         "nvd_ran": bool(data.get("nvd_ran")),
+        "inventory_rows": inventory_rows,
+        "inventory_unique": inventory_unique,
+        "inventory_unique_count": len(inventory_unique),
+        "inventory_by_host": inventory_by_host,
+        "inventory_by_sev": inventory_by_sev,
+        "inventory_sources": inventory_sources,
+        "inventory_ran": bool(data.get("inventory_ran")),
+        "coverage_rows": coverage_rows,
         "ip_names": ip_name_rows,
         "named_open_hosts": named_open_hosts,
         "unnamed_open_hosts": unnamed_open_hosts,
@@ -873,6 +965,7 @@ def validate_scope(data, networks):
         ("nuclei", "nuclei_findings"),
         ("nmap", "nmap_vuln"),
         ("nvd", "nvd_matches"),
+        ("inventory", "cve_inventory"),
     ):
         for index, row in enumerate(data.get(key) or [], start=2):
             ip = str(row.get("IP") or "").strip()
@@ -1781,8 +1874,12 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         f"version-gated CVE {cve_noun} ({critical_cves} Critical)"
         + (f"; {advisory_total} unverified advisories" if advisory_total else "")
         + (
-            f"; {facts['nvd_unique_count']} version-matched NVD CVEs"
+            f"; {facts['nvd_version_unique_count']} version-matched NVD CVEs"
             if facts.get("nvd_ran") else ""
+        )
+        + (
+            f"; {facts['nvd_product_unique_count']} product-level NVD CVEs to review"
+            if facts.get("nvd_ran") and facts.get("nvd_product_unique_count") else ""
         )
     )
     cards = [
@@ -1981,18 +2078,67 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         ),
         *(
             [
-                f"<b>NVD version review:</b> {facts['nvd_unique_count']} unique CVE(s) "
-                f"matched to observed product/version pairs across "
-                f"{len(facts['nvd_by_host'])} host(s) "
+                f"<b>NVD version review:</b> {facts['nvd_version_unique_count']} "
+                f"unique CVE(s) matched by exact product/version CPE across "
+                f"{facts['nvd_version_host_count']} host(s) "
                 f"({facts['nvd_by_sev'].get('Critical', 0)} Critical, "
                 f"{facts['nvd_by_sev'].get('High', 0)} High, "
                 f"{facts['nvd_by_sev'].get('Medium', 0)} Medium, "
                 f"{facts['nvd_by_sev'].get('Low', 0)} Low); "
-                f"{len(facts['nvd_kev'])} row(s) are also in CISA KEV. This is "
-                "version-based NVD matching, not exploited-only KEV matching; the "
-                "full list is in the version-based CVE review section."
+                f"{len(facts['nvd_kev'])} endpoint row(s) are also in CISA KEV. "
+                "This is version-based NVD matching, not exploited-only KEV matching."
             ]
             if facts["nvd_ran"] else []
+        ),
+        *(
+            [
+                f"<b>NVD product-level fallback:</b> "
+                f"{facts['nvd_product_unique_count']} unique CVE(s) "
+                f"({facts['nvd_product_total']} endpoint row(s) on "
+                f"{facts['nvd_product_host_count']} host(s)) come from "
+                "products where the exact version returned nothing, so the whole "
+                "product family was queried. They are not version-confirmed, not "
+                "scored, and listed for manual review "
+                f"({facts['nvd_product_by_sev'].get('Critical', 0)} Critical, "
+                f"{facts['nvd_product_by_sev'].get('High', 0)} High in NVD)."
+            ]
+            if facts["nvd_ran"] and facts.get("nvd_product_unique_count") else []
+        ),
+        *(
+            [
+                "<b>NVD coverage gaps:</b> "
+                + str(sum(
+                    item["endpoints"] for item in facts["coverage_rows"]
+                    if item["status"] == "version_not_exposed"
+                ))
+                + " endpoint(s) exposed no version, "
+                + str(sum(
+                    item["endpoints"] for item in facts["coverage_rows"]
+                    if item["status"] == "no_cpe_mapping"
+                ))
+                + " had no NVD CPE mapping, and "
+                + str(sum(
+                    item["endpoints"] for item in facts["coverage_rows"]
+                    if item["status"] == "product_not_detected"
+                ))
+                + " exposed no product at all. These could not be version-matched "
+                "and cannot be ruled out; every entry is listed in the NVD coverage "
+                "and gaps table."
+            ]
+            if (facts["coverage_rows"] and any(
+                item["status"] != "queried_by_version"
+                for item in facts["coverage_rows"]
+            )) else []
+        ),
+        *(
+            [
+                f"<b>All-source CVE inventory:</b> {facts['inventory_unique_count']} "
+                f"unique CVE(s) in {len(facts['inventory_rows'])} endpoint row(s), "
+                f"merged from KEV, NVD, Nmap NSE and Nuclei across "
+                f"{len(facts['inventory_by_host'])} host(s). The complete inventory "
+                "appendix lists every CVE and the per-host counts."
+            ]
+            if facts["inventory_ran"] and facts["inventory_unique_count"] else []
         ),
         *(
             [
@@ -2183,7 +2329,11 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             "to a CPE and matched against <b>all</b> NVD CVEs whose published version "
             "range contains it (recent CVEs and non-KEV entries included). This is a "
             "separate, broader review than the KEV candidate list and is not used for "
-            "host scoring."
+            "host scoring. Where the exact version CPE returns no CVE, the whole "
+            "product is queried as a fallback and labelled product-level "
+            "(not version-confirmed). Products with no exposed version, no CPE "
+            "mapping, or no detected product are listed as coverage gaps and cannot "
+            "be ruled out from the outside."
         )
     for bullet in method_bullets:
         story.append(Paragraph(bullet, styles["bullet"], bulletText="-"))
@@ -2559,29 +2709,44 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             "whose published version range contains that version (recent CVEs "
             "included). A match means the installed version is in the affected "
             "range, but a specific build/backport can still be fixed, so treat each "
-            "row as a candidate to confirm. The complete machine-readable list is in "
-            "<font face='Courier'>nvd_matches_&lt;tag&gt;.csv</font>. These counts are "
-            "reported separately and are deliberately not used for host scoring or "
-            "remediation priorities.",
+            "row as a candidate to confirm. When the exact CPE returns nothing, the "
+            "whole product is queried as a <b>product-level fallback</b>; those rows "
+            "are labelled 'product-level' and 'not version-confirmed' and are kept "
+            "separate below from version-matched rows. The complete "
+            "machine-readable list, including the fallback rows and the reason for "
+            "each, is in <font face='Courier'>nvd_matches_&lt;tag&gt;.csv</font>. "
+            "None of these counts are used for host scoring or remediation "
+            "priorities.",
             styles["small"],
         ))
         nvd_counts = facts["nvd_by_sev"]
         story.append(Paragraph(
-            f"<b>{facts['nvd_unique_count']}</b> unique CVE(s) matched "
-            f"{facts['nvd_total']} endpoint(s) across {len(facts['nvd_by_host'])} "
-            f"host(s): {nvd_counts.get('Critical', 0)} Critical, "
-            f"{nvd_counts.get('High', 0)} High, {nvd_counts.get('Medium', 0)} Medium, "
+            f"<b>{facts['nvd_version_unique_count']}</b> unique CVE(s) version-matched "
+            f"{facts['nvd_version_total']} endpoint row(s) across "
+            f"{facts['nvd_version_host_count']} host(s): "
+            f"{nvd_counts.get('Critical', 0)} Critical, "
+            f"{nvd_counts.get('High', 0)} High, "
+            f"{nvd_counts.get('Medium', 0)} Medium, "
             f"{nvd_counts.get('Low', 0)} Low. "
-            f"{len(facts['nvd_kev'])} endpoint row(s) are also in CISA KEV.",
+            f"{len(facts['nvd_kev'])} endpoint row(s) are also in CISA KEV."
+            + (
+                f" In addition, <b>{facts['nvd_product_unique_count']}</b> unique "
+                f"CVE(s) in {facts['nvd_product_total']} endpoint row(s) come from "
+                "the product-level fallback (not version-confirmed; see the "
+                "product-level table below)."
+                if facts["nvd_product_unique_count"] else ""
+            ),
             styles["small"],
         ))
 
-        # Per-endpoint inventory: IP, port, product/version, CVE counts.
+        # Per-endpoint inventory: IP, port, product/version, evidence, CVE counts.
         inventory = {}
         for row in facts["nvd_rows"]:
             key = (
                 str(row.get("IP") or ""), str(row.get("Port") or ""),
                 str(row.get("Product") or ""), str(row.get("Version") or ""),
+                "product" if str(row.get("Evidence_Level") or "").strip().lower()
+                == "product" else "version",
             )
             entry = inventory.setdefault(key, {"cves": set(), "kev": set(), "top": []})
             cve = str(row.get("CVE") or "")
@@ -2590,7 +2755,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                 entry["kev"].add(cve)
             entry["top"].append((row.get("CVSS") or "0", cve))
         inventory_rows = []
-        for (ip, port, product, version), entry in sorted(
+        for (ip, port, product, version, level), entry in sorted(
             inventory.items(),
             key=lambda item: (-len(item[1]["cves"]), item[0][0], item[0][1]),
         )[:60]:
@@ -2605,6 +2770,7 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             inventory_rows.append([
                 _Markup(f"<b>{_esc(label)}</b><br/>{_esc(port)}"),
                 _esc(" ".join(part for part in (product, version) if part) or "unknown"),
+                "Product-level (unverified)" if level == "product" else "Version-matched",
                 str(len(entry["cves"])),
                 str(len(entry["kev"])) if entry["kev"] else "-",
                 _esc(top_text or "-"),
@@ -2612,16 +2778,16 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
         if inventory_rows:
             story.append(_table(
                 ["Server (IP) / port", "Detected product / version",
-                 "CVE count", "KEV", "Top CVEs by CVSS"],
+                 "Evidence", "CVE count", "KEV", "Top CVEs by CVSS"],
                 inventory_rows,
-                [40 * mm, 44 * mm, 15 * mm, 12 * mm, 72 * mm],
+                [36 * mm, 34 * mm, 24 * mm, 13 * mm, 10 * mm, 63 * mm],
                 styles, cell_style="table_cell_small",
             ))
 
         # Detailed table for high-impact CVEs (CVSS >= 7 or KEV).
         detail = sorted(
             (
-                row for row in facts["nvd_unique"].values()
+                row for row in facts["nvd_version_unique"].values()
                 if _num(row.get("CVSS"), 0.0) >= 7.0
                 or str(row.get("KEV") or "").lower() == "yes"
             ),
@@ -2642,14 +2808,14 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                 kev = "Yes" if str(row.get("KEV") or "").lower() == "yes" else "-"
                 endpoints = sorted(
                     f"{item.get('IP')}:{item.get('Port')}"
-                    for item in facts["nvd_rows"]
+                    for item in facts["nvd_version_rows"]
                     if str(item.get("CVE") or "") == cve
                 )
                 products = sorted({
                     " ".join(part for part in (
                         str(item.get("Product") or ""), str(item.get("Version") or "")
                     ) if part).strip()
-                    for item in facts["nvd_rows"]
+                    for item in facts["nvd_version_rows"]
                     if str(item.get("CVE") or "") == cve
                 })
                 detail_rows.append([
@@ -2671,6 +2837,171 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
                 story.append(Paragraph(
                     f"{len(detail) - 80} additional high-impact match(es) are in "
                     "the NVD CSV.", styles["small"],
+                ))
+        # Product-level fallback: not version-confirmed, kept separate.
+        if facts["nvd_product_rows"]:
+            story.append(Spacer(1, 3))
+            story.append(Paragraph(
+                "Product-level fallback matches (not version-confirmed)",
+                styles["h3"],
+            ))
+            story.append(Paragraph(
+                "For these products the exact CPE/version query returned no NVD "
+                "CVE, so the whole product was queried instead. These rows are "
+                "<b>not</b> version-confirmed: the list can contain CVEs that only "
+                "affect older or newer builds, so treat it as a review checklist "
+                "after confirming the installed build and patch level. They are "
+                "not scored and are labelled 'product-level' in the CSV and the "
+                "all-source inventory. The list can include CVEs already ruled out "
+                "for the observed version (for example the IIS 6.0-only "
+                "CVE-2017-7269 shown against IIS 10.0); use it as a checklist, "
+                "not as proof of exposure.",
+                styles["small"],
+            ))
+            groups = {}
+            for row in facts["nvd_product_rows"]:
+                key = (
+                    str(row.get("Product") or "unknown"),
+                    str(row.get("Version") or ""),
+                )
+                entry = groups.setdefault(key, {
+                    "endpoints": set(), "cves": {},
+                })
+                entry["endpoints"].add(
+                    f"{row.get('IP')}:{row.get('Port')}"
+                )
+                cve = str(row.get("CVE") or "")
+                if cve:
+                    existing = entry["cves"].get(cve)
+                    if existing is None or _num(row.get("CVSS"), -1.0) > _num(
+                        existing.get("CVSS"), -1.0
+                    ):
+                        entry["cves"][cve] = row
+            group_rows = []
+            for (product, version), entry in sorted(
+                groups.items(),
+                key=lambda item: (
+                    -sum(
+                        1 for row in item[1]["cves"].values()
+                        if _sev(row.get("Severity")) == "Critical"
+                    ),
+                    -sum(
+                        1 for row in item[1]["cves"].values()
+                        if _sev(row.get("Severity")) == "High"
+                    ),
+                    -len(item[1]["endpoints"]),
+                    item[0][0],
+                ),
+            ):
+                cves = list(entry["cves"].values())
+                critical = sum(
+                    1 for row in cves if _sev(row.get("Severity")) == "Critical"
+                )
+                high = sum(
+                    1 for row in cves if _sev(row.get("Severity")) == "High"
+                )
+                top = sorted(
+                    cves,
+                    key=lambda row: (
+                        SEVERITY_RANK.get(_sev(row.get("Severity")), 9),
+                        -_num(row.get("CVSS"), -1.0),
+                        str(row.get("CVE") or ""),
+                    ),
+                )[:8]
+                top_text = ", ".join(
+                    f"{row.get('CVE')} ({_num(row.get('CVSS'), 0.0):.1f})"
+                    for row in top
+                )
+                if len(cves) > len(top):
+                    top_text += f" (+{len(cves) - len(top)} more in CSV)"
+                label = " ".join(part for part in (product, version) if part)
+                group_rows.append([
+                    _Markup(f"<b>{_esc(label)}</b>"),
+                    str(len(entry["endpoints"])),
+                    str(len(cves)),
+                    f"{critical} / {high}",
+                    _esc(top_text or "-"),
+                ])
+            story.append(_table(
+                ["Detected product / version", "Endpoints", "Unique CVEs",
+                 "Critical / High", "Highest-impact CVEs (CVSS)"],
+                group_rows,
+                [35 * mm, 15 * mm, 16 * mm, 20 * mm, 94 * mm],
+                styles, cell_style="table_cell_small",
+            ))
+
+        if facts["coverage_rows"]:
+            story.append(Spacer(1, 3))
+            story.append(Paragraph("NVD coverage and gaps", styles["h3"]))
+            story.append(Paragraph(
+                "Every in-scope detected product/version entry is listed here so "
+                "nothing is silently skipped. <b>Version-matched</b>: a CPE mapping "
+                "and version existed and NVD returned CVEs. <b>Queried, no CVE</b>: "
+                "queried at version and product level with no result. <b>GAP - no "
+                "version</b>, <b>GAP - no CPE mapping</b> and <b>GAP - no product "
+                "detected</b>: the service could not be matched to NVD at all. A "
+                "gap is <b>not</b> a clean result - it means the CVE status of "
+                "those endpoints cannot be ruled out from the outside and their "
+                "version/patch level must be confirmed manually.",
+                styles["small"],
+            ))
+            gap_endpoints = {
+                status: sum(
+                    item["endpoints"] for item in facts["coverage_rows"]
+                    if item["status"] == status
+                )
+                for status in (
+                    "version_not_exposed", "no_cpe_mapping",
+                    "product_not_detected",
+                )
+            }
+            story.append(Paragraph(
+                f"<b>{len(facts['coverage_rows'])}</b> product/version entries: "
+                f"{sum(1 for item in facts['coverage_rows'] if item['status'] == 'queried_by_version')} "
+                f"queried by version; gaps cover "
+                f"{gap_endpoints['version_not_exposed']} endpoint(s) with no version, "
+                f"{gap_endpoints['no_cpe_mapping']} endpoint(s) with no CPE mapping, "
+                f"{gap_endpoints['product_not_detected']} endpoint(s) with no product "
+                "detected.",
+                styles["small"],
+            ))
+            status_label = {
+                "queried_by_version": "Queried",
+                "version_not_exposed": "GAP - no version",
+                "no_cpe_mapping": "GAP - no CPE mapping",
+                "product_not_detected": "GAP - no product detected",
+            }
+            coverage_table = []
+            for item in facts["coverage_rows"][:80]:
+                outcome = status_label.get(item["status"], item["status"])
+                if item["status"] == "queried_by_version":
+                    if item["version_cve_count"]:
+                        outcome = "Version-matched"
+                    elif item["product_cve_count"]:
+                        outcome = "No version match; product-level only"
+                    else:
+                        outcome = "Queried; no CVE found"
+                product = item["product"] or "(no product detected)"
+                coverage_table.append([
+                    _esc(product),
+                    _esc(item["version"] or "-"),
+                    _esc(outcome),
+                    str(item["endpoints"]),
+                    str(item["version_cve_count"]) if item["version_cve_count"] else "-",
+                    str(item["product_cve_count"]) if item["product_cve_count"] else "-",
+                    _esc(str(item.get("note") or "")[:180]),
+                ])
+            story.append(_table(
+                ["Detected product", "Version", "Outcome", "Endpoints",
+                 "Version CVEs", "Product CVEs", "Coverage note"],
+                coverage_table,
+                [33 * mm, 15 * mm, 30 * mm, 17 * mm, 16 * mm, 17 * mm, 52 * mm],
+                styles, cell_style="table_cell_small",
+            ))
+            if len(facts["coverage_rows"]) > 80:
+                story.append(Paragraph(
+                    f"{len(facts['coverage_rows']) - 80} additional coverage "
+                    "entry(ies) are not shown.", styles["small"],
                 ))
         story.append(Spacer(1, 5))
 
@@ -2711,6 +3042,125 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
              "CVEs in output", "Raw output (truncated)"],
             nmap_rows,
             [17 * mm, 29 * mm, 12 * mm, 20 * mm, 30 * mm, 73 * mm],
+            styles, cell_style="table_cell_small",
+        ))
+        story.append(Spacer(1, 5))
+
+    # Complete, merged CVE inventory across every source.
+    if facts["inventory_ran"]:
+        story.append(Paragraph("Complete CVE inventory (all sources)", styles["h2"]))
+        story.append(Paragraph(
+            "Every CVE the assessment touched, from every source, merged into one "
+            "list so nothing is missed: CISA KEV version-gated candidates and "
+            "product-family advisories, NVD version and product-level matches, CVEs "
+            "named in Nmap NSE output, and Nuclei template CVEs. One row per "
+            "endpoint/CVE with the union of sources, the highest severity/CVSS seen "
+            "and a KEV flag. The table below lists every unique CVE sorted by "
+            "severity (Evidence shows the strongest source: version-matched, or "
+            "product/family-level unverified); 'Nh / Ne' means N hosts / N "
+            "endpoints affected. Per-endpoint detail and titles are in "
+            "<font face='Courier'>cve_inventory_&lt;tag&gt;.csv</font>.",
+            styles["small"],
+        ))
+        inv_sev = facts["inventory_by_sev"]
+        story.append(Paragraph(
+            f"<b>{facts['inventory_unique_count']}</b> unique CVE(s), "
+            f"{len(facts['inventory_rows'])} endpoint row(s), "
+            f"{len(facts['inventory_by_host'])} host(s). "
+            f"Sources: "
+            + _esc(", ".join(
+                f"{name} ({count})"
+                for name, count in sorted(
+                    facts["inventory_sources"].items(), key=lambda kv: -kv[1]
+                )
+            ))
+            + f". Severity (endpoint rows): {inv_sev.get('Critical', 0)} Critical, "
+            f"{inv_sev.get('High', 0)} High, {inv_sev.get('Medium', 0)} Medium, "
+            f"{inv_sev.get('Low', 0)} Low.",
+            styles["small"],
+        ))
+        level_labels = {
+            "version": "version", "product": "product (unverified)",
+            "family": "family (unverified)", "unknown": "lead",
+        }
+        inventory_table = []
+        for row in sorted(
+            facts["inventory_unique"].values(),
+            key=lambda item: (
+                SEVERITY_RANK.get(_sev(item.get("Severity")), 9),
+                0 if str(item.get("KEV") or "").strip() == "Yes" else 1,
+                {"version": 0, "product": 1, "family": 2}.get(
+                    str(item.get("Evidence_Level") or "").strip().lower(), 3
+                ),
+                -_num(item.get("CVSS"), -1.0),
+                str(item.get("CVE") or ""),
+            ),
+        ):
+            cve = str(row.get("CVE") or "")
+            endpoints = sorted(
+                f"{item.get('IP')}:{item.get('Port')}"
+                for item in facts["inventory_rows"]
+                if str(item.get("CVE") or "") == cve
+            )
+            hosts = sorted({value.split(":")[0] for value in endpoints})
+            level = str(row.get("Evidence_Level") or "unknown").strip().lower()
+            inventory_table.append([
+                _Markup(f"<b>{_esc(cve)}</b>"),
+                _Markup(
+                    f"{_sev_markup(row.get('Severity'))} "
+                    f"{_esc(str(row.get('CVSS') or '').strip() or 'n/a')}"
+                ),
+                "Yes" if str(row.get("KEV") or "").strip() == "Yes" else "-",
+                _esc(level_labels.get(level, level)),
+                _esc(str(row.get("Sources") or "-")),
+                _esc(f"{len(hosts)}h / {len(endpoints)}e"),
+            ])
+        story.append(_table(
+            ["CVE", "Severity / CVSS", "KEV", "Evidence", "Source(s)",
+             "Affected"],
+            inventory_table,
+            [25 * mm, 22 * mm, 9 * mm, 27 * mm, 68 * mm, 21 * mm],
+            styles, cell_style="table_cell_small",
+        ))
+        story.append(Spacer(1, 4))
+        story.append(Paragraph("CVE count per host (all sources)", styles["h3"]))
+        host_rows = []
+        for ip, cves in sorted(
+            facts["inventory_by_host"].items(),
+            key=lambda item: (-len(item[1]), _ip_key(item[0])),
+        ):
+            kev_count = sum(
+                1 for row in facts["inventory_rows"]
+                if str(row.get("IP") or "") == ip
+                and str(row.get("KEV") or "").strip() == "Yes"
+            )
+            host = facts["hosts"].get(ip)
+            label = _host_primary_label(host) if host else ip
+            source_names = sorted({
+                source.strip()
+                for row in facts["inventory_rows"]
+                if str(row.get("IP") or "") == ip
+                for source in str(row.get("Sources") or "").split(";")
+                if source.strip()
+            })
+            host_rows.append([
+                _Markup(f"<b>{_esc(label)}</b>"),
+                str(len(cves)),
+                str(kev_count) if kev_count else "-",
+                _esc(", ".join(source_names)),
+                _esc(_short_endpoints(
+                    sorted(
+                        f"{row.get('IP')}:{row.get('Port')}"
+                        for row in facts["inventory_rows"]
+                        if str(row.get("IP") or "") == ip
+                    ),
+                    4,
+                )),
+            ])
+        story.append(_table(
+            ["Host", "Unique CVEs", "KEV", "Sources", "Example endpoints"],
+            host_rows,
+            [44 * mm, 22 * mm, 12 * mm, 46 * mm, 42 * mm],
             styles, cell_style="table_cell_small",
         ))
         story.append(Spacer(1, 5))
@@ -2796,11 +3246,23 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
             active_html = (
                 "<i>No matches</i>" if facts["nuclei_ran"] else "<i>Not run</i>"
             )
-        nvd_host = facts["nvd_by_host"].get(host["ip"]) or set()
-        if nvd_host:
+        nvd_version_host = facts["nvd_version_by_host"].get(host["ip"]) or set()
+        nvd_product_host = facts["nvd_product_by_host"].get(host["ip"]) or set()
+        if nvd_version_host:
             cve_html += (
-                f"<br/><i>NVD version matches: {len(nvd_host)} "
+                f"<br/><i>NVD version-matched CVEs: {len(nvd_version_host)} "
                 "(not scored; see NVD section)</i>"
+            )
+        if nvd_product_host:
+            cve_html += (
+                f"<br/><i>NVD product-level CVEs to review: "
+                f"{len(nvd_product_host)} (not version-confirmed)</i>"
+            )
+        inventory_host = facts["inventory_by_host"].get(host["ip"]) or set()
+        if inventory_host:
+            cve_html += (
+                f"<br/><i>All-source CVEs: {len(inventory_host)} "
+                "(merged inventory)</i>"
             )
         nmap_host = facts["nmap_by_host"].get(host["ip"]) or []
         if nmap_host:

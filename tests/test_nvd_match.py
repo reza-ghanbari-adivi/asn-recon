@@ -3,6 +3,7 @@
 import ipaddress
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 
 from src import nvd_match
@@ -141,6 +142,127 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(len(unique), 2)
         self.assertEqual(by_severity["High"], 2)
         self.assertEqual(by_ip["192.0.2.10"], {"CVE-2024-0001", "CVE-2024-0002"})
+
+    def test_product_level_fallback_marks_rows_unverified(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                 "Service": "https", "Product": "Microsoft IIS httpd",
+                 "Version": "10.0"}]
+        original_cpe = nvd_match.fetch_cpe
+        original_product = nvd_match.fetch_product
+        nvd_match.fetch_cpe = lambda *args, **kwargs: {"vulnerabilities": []}
+        nvd_match.fetch_product = lambda *args, **kwargs: _payload()
+        self.addCleanup(setattr, nvd_match, "fetch_cpe", original_cpe)
+        self.addCleanup(setattr, nvd_match, "fetch_product", original_product)
+
+        results = nvd_match.match_versions(rows, networks, cache_path=None)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["Version_Matched"], "no")
+        self.assertEqual(results[0]["Evidence_Level"], "product")
+        self.assertIn("product-level fallback", results[0]["Coverage_Note"])
+
+    def test_product_level_fallback_can_be_disabled(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                 "Service": "https", "Product": "Microsoft IIS httpd",
+                 "Version": "10.0"}]
+        original_cpe = nvd_match.fetch_cpe
+        original_product = nvd_match.fetch_product
+
+        def fail(*args, **kwargs):  # noqa: ARG001
+            raise AssertionError("product-level query should be skipped")
+
+        nvd_match.fetch_cpe = lambda *args, **kwargs: {"vulnerabilities": []}
+        nvd_match.fetch_product = fail
+        self.addCleanup(setattr, nvd_match, "fetch_cpe", original_cpe)
+        self.addCleanup(setattr, nvd_match, "fetch_product", original_product)
+
+        results = nvd_match.match_versions(
+            rows, networks, cache_path=None, include_product_level=False
+        )
+        self.assertEqual(results, [])
+
+    def test_exact_match_does_not_query_product_fallback(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{"IP": "192.0.2.10", "Port": "80", "Protocol": "tcp",
+                 "Service": "http", "Product": "Apache Tomcat", "Version": "9.0.91"}]
+        original_cpe = nvd_match.fetch_cpe
+        original_product = nvd_match.fetch_product
+
+        def fail(*args, **kwargs):  # noqa: ARG001
+            raise AssertionError("fallback should not run when version matches")
+
+        nvd_match.fetch_cpe = lambda *args, **kwargs: _payload()
+        nvd_match.fetch_product = fail
+        self.addCleanup(setattr, nvd_match, "fetch_cpe", original_cpe)
+        self.addCleanup(setattr, nvd_match, "fetch_product", original_product)
+
+        results = nvd_match.match_versions(rows, networks, cache_path=None)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["Version_Matched"], "yes")
+
+    def test_product_queries_are_cached_and_paginated(self):
+        calls = []
+
+        def fake_get(url, api_key=None, timeout=30):  # noqa: ARG001
+            calls.append(url)
+            start = int(urllib.parse.parse_qs(
+                urllib.parse.urlparse(url).query
+            ).get("startIndex", ["0"])[0])
+            cve = "CVE-2024-0001" if start == 0 else "CVE-2024-0002"
+            return {
+                "totalResults": 2, "resultsPerPage": 1,
+                "vulnerabilities": _payload(cve)["vulnerabilities"],
+            }
+
+        original_get = nvd_match._api_get
+        nvd_match._api_get = fake_get
+        self.addCleanup(setattr, nvd_match, "_api_get", original_get)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache.json"
+            first = nvd_match.fetch_product(
+                "cpe:2.3:a:example:widget", api_key="k", cache_path=cache_path,
+                sleep=lambda _: None,
+            )
+            self.assertEqual(len(first["vulnerabilities"]), 2)
+            self.assertIn("virtualMatchString=", calls[0].replace("%3A", ":"))
+            self.assertEqual(len(calls), 2)
+            again = nvd_match.fetch_product(
+                "cpe:2.3:a:example:widget", api_key="k", cache_path=cache_path,
+                sleep=lambda _: None,
+            )
+            self.assertEqual(len(again["vulnerabilities"]), 2)
+            self.assertEqual(len(calls), 2)  # second call served from cache
+
+    def test_coverage_targets_classifies_gaps(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [
+            {"IP": "192.0.2.10", "Product": "Apache Tomcat", "Version": "9.0.91"},
+            {"IP": "192.0.2.11", "Product": "nginx", "Version": ""},
+            {"IP": "192.0.2.12", "Product": "Mystery Daemon", "Version": "1.0"},
+            {"IP": "192.0.2.13", "Product": "Microsoft HTTPAPI httpd", "Version": "2.0"},
+            {"IP": "192.0.2.14", "Product": "", "Version": ""},
+            {"IP": "198.51.100.9", "Product": "Apache Tomcat", "Version": "9.0.91"},
+        ]
+        matches = [
+            {"IP": "192.0.2.10", "Product": "Apache Tomcat", "Version": "9.0.91",
+             "CVE": "CVE-2024-0001", "Evidence_Level": "version"},
+            {"IP": "198.51.100.9", "Product": "Apache Tomcat", "Version": "9.0.91",
+             "CVE": "CVE-2024-9999", "Evidence_Level": "version"},
+        ]
+        coverage = {item["product"]: item for item in nvd_match.coverage_targets(
+            rows, networks, matches=matches
+        )}
+        self.assertEqual(coverage["Apache Tomcat"]["status"], "queried_by_version")
+        # Out-of-scope rows are not counted.
+        self.assertEqual(coverage["Apache Tomcat"]["endpoints"], 1)
+        self.assertEqual(coverage["Apache Tomcat"]["version_cve_count"], 1)
+        self.assertEqual(coverage["nginx"]["status"], "version_not_exposed")
+        self.assertTrue(coverage["nginx"]["cpe_known"])
+        self.assertEqual(coverage["Mystery Daemon"]["status"], "no_cpe_mapping")
+        self.assertEqual(coverage["Microsoft HTTPAPI httpd"]["status"], "no_cpe_mapping")
+        self.assertIn("Windows OS CPE", coverage["Microsoft HTTPAPI httpd"]["note"])
+        self.assertEqual(coverage[""]["status"], "product_not_detected")
 
 
 if __name__ == "__main__":

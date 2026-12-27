@@ -11,6 +11,7 @@ from src import nuclei_scan
 from src import nmap_vuln
 from src import nvd_match
 from src import report
+from src import cve_inventory
 
 try:
     import reportlab  # noqa: F401
@@ -423,6 +424,70 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(facts["nmap_total"], 1)
         self.assertIn("192.0.2.11", facts["nvd_by_host"])
         output = self.reports / "report-nvd.pdf"
+        path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
+        self.assertTrue(path.is_file())
+        self.assertGreater(path.stat().st_size, 2000)
+
+    def test_product_level_fallback_coverage_and_inventory_render(self):
+        write_csv(
+            self.reports / f"nvd_matches_{TAG}.csv",
+            nvd_match.NVD_MATCH_COLUMNS,
+            [
+                {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp",
+                 "Service": "http", "Product": "Apache Tomcat",
+                 "Version": "9.0.91", "CPE": "cpe:2.3:a:apache:tomcat:9.0.91",
+                 "CVE": "CVE-2025-24813", "Severity": "Critical", "CVSS": "9.8",
+                 "KEV": "Yes", "Version_Matched": "yes",
+                 "Coverage_Note": "version-specific", "Description": "Tomcat.",
+                 "Evidence_Level": "version", "Source": "NVD"},
+                {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                 "Service": "https", "Product": "Microsoft IIS httpd",
+                 "Version": "10.0", "CPE":
+                 "cpe:2.3:a:microsoft:internet_information_services:10.0:*:*:*:*:*:*:*",
+                 "CVE": "CVE-2024-9999", "Severity": "High", "CVSS": "7.5",
+                 "KEV": "", "Version_Matched": "no",
+                 "Coverage_Note": "product-level fallback",
+                 "Description": "IIS product-level example.",
+                 "Evidence_Level": "product", "Source": "NVD"},
+            ],
+        )
+        write_csv(
+            self.reports / f"cve_inventory_{TAG}.csv",
+            cve_inventory.INVENTORY_COLUMNS,
+            [
+                {"IP": "192.0.2.11", "Port": "80", "CVE": "CVE-2025-24813",
+                 "Severity": "Critical", "CVSS": "9.8", "KEV": "Yes",
+                 "Sources": "NVD version; KEV version-gated",
+                 "Evidence_Level": "version", "Title": "Tomcat",
+                 "Reference": "https://example.test"},
+                {"IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2024-9999",
+                 "Severity": "High", "CVSS": "7.5", "KEV": "",
+                 "Sources": "NVD product-level", "Evidence_Level": "product",
+                 "Title": "IIS product-level example",
+                 "Reference": "https://example.test"},
+            ],
+        )
+        data = report.load_report_data(self.reports, TAG)
+        self.assertTrue(data["inventory_ran"])
+        facts = report.build_facts(data, NETWORKS)
+        self.assertEqual(facts["nvd_total"], 2)
+        self.assertEqual(facts["nvd_unique_count"], 2)
+        self.assertEqual(facts["nvd_version_unique_count"], 1)
+        self.assertEqual(facts["nvd_product_unique_count"], 1)
+        self.assertEqual(facts["nvd_by_sev"]["Critical"], 1)
+        self.assertEqual(facts["nvd_product_by_sev"]["High"], 1)
+        self.assertEqual(facts["inventory_unique_count"], 2)
+        self.assertEqual(facts["inventory_by_host"]["192.0.2.10"], {"CVE-2024-9999"})
+        coverage = {
+            (item["product"], item["version"]): item
+            for item in facts["coverage_rows"]
+        }
+        iis = coverage[("Microsoft IIS httpd", "10.0")]
+        self.assertEqual(iis["status"], "queried_by_version")
+        self.assertEqual(iis["version_cve_count"], 0)
+        self.assertEqual(iis["product_cve_count"], 1)
+        self.assertEqual(iis["endpoints"], 2)
+        output = self.reports / "report-fallback.pdf"
         path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
         self.assertTrue(path.is_file())
         self.assertGreater(path.stat().st_size, 2000)

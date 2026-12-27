@@ -31,8 +31,8 @@ NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 NVD_MATCH_COLUMNS = [
     "IP", "Port", "Protocol", "Service", "Product", "Version", "CPE",
     "CVE", "Severity", "CVSS", "CVSS_Vector", "CWE", "Published",
-    "VulnStatus", "KEV", "Description", "Reference", "Evidence_Level",
-    "Source",
+    "VulnStatus", "KEV", "Version_Matched", "Coverage_Note",
+    "Description", "Reference", "Evidence_Level", "Source",
 ]
 
 SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "None": 4}
@@ -44,8 +44,8 @@ CPE_PATTERNS = (
      (("apache", "tomcat"),)),
     (re.compile(r"microsoft iis|\biis httpd\b", re.I),
      (("microsoft", "internet_information_services"),)),
-    (re.compile(r"microsoft httpapi|http\.sys", re.I),
-     (("microsoft", "http.sys"),)),
+    # Microsoft HTTPAPI/HTTP.sys has no standalone NVD CPE product: NVD files
+    # HTTP.sys CVEs against Windows OS CPEs (see PRODUCT_NOTES).
     (re.compile(r"\basp\.?net\b", re.I), (("microsoft", "asp.net"),)),
     (re.compile(r"apache httpd|apache-coyote|apache http server", re.I),
      (("apache", "http_server"),)),
@@ -77,6 +77,16 @@ CPE_PATTERNS = (
     (re.compile(r"couchdb", re.I), (("apache", "couchdb"),)),
 )
 
+# Detected products that intentionally have no application CPE, with the
+# reason shown in the coverage/gaps table so the gap is explicit.
+PRODUCT_NOTES = (
+    (re.compile(r"microsoft httpapi|http\.sys", re.I),
+     "NVD files HTTP.sys under Windows OS CPEs, not a standalone product; "
+     "confirm the Windows patch level."),
+    (re.compile(r"python smtp proxy", re.I),
+     "No NVD CPE mapping for this banner; confirm the software/version manually."),
+)
+
 VERSION_SPLIT = re.compile(r"[^0-9A-Za-z._-]+")
 
 
@@ -103,18 +113,34 @@ def normalize_version(version):
     return ".".join(parts) or text
 
 
-def product_cpes(product, version):
-    """Return ``[(vendor, product, version)]`` for a detected software pair."""
+def product_pairs(product):
+    """Return mapped ``[(vendor, product)]`` pairs for a detected product name."""
     text = str(product or "").strip()
     if not text:
         return []
+    for pattern, pairs in CPE_PATTERNS:
+        if pattern.search(text):
+            return list(pairs)
+    return []
+
+
+def product_cpes(product, version):
+    """Return ``[(vendor, product, version)]`` for a detected software pair."""
     version = normalize_version(version)
     if not version:
         return []
-    for pattern, pairs in CPE_PATTERNS:
+    return [(vendor, name, version) for vendor, name in product_pairs(product)]
+
+
+def product_gap_note(product):
+    """Return a human explanation when a detected product has no usable CPE."""
+    text = str(product or "").strip()
+    for pattern, note in PRODUCT_NOTES:
         if pattern.search(text):
-            return [(vendor, name, version) for vendor, name in pairs]
-    return []
+            return note
+    if not text:
+        return "No product name detected in the banner."
+    return "No NVD CPE mapping yet; confirm the software and version manually."
 
 
 def product_cpe(product, version):
@@ -126,6 +152,100 @@ def product_cpe(product, version):
 def build_cpe(vendor, product, version):
     return (
         f"cpe:2.3:a:{vendor}:{product}:{version}:*:*:*:*:*:*:*"
+    )
+
+
+def build_product_string(vendor, product):
+    return f"cpe:2.3:a:{vendor}:{product}"
+
+
+def coverage_targets(rows, networks, matches=None):
+    """Every distinct detected product/version with its coverage status.
+
+    Used to prove nothing was silently skipped. ``status`` is one of:
+
+    * ``queried_by_version`` - a CPE mapping exists and a version was detected,
+      so NVD was queried by exact CPE (a product-level fallback is also tried
+      if that query returns nothing);
+    * ``version_not_exposed`` - the banner exposed no version, so no version
+      query was possible (a real gap: cannot be ruled out);
+    * ``no_cpe_mapping`` - no NVD CPE mapping is known for this product;
+    * ``product_not_detected`` - the banner exposed neither product nor version,
+      so there is nothing to map to NVD (a real gap: cannot be ruled out).
+
+    ``matches`` optionally supplies NVD result rows to count how many distinct
+    CVEs were matched at version level and at product (fallback) level.
+    """
+    seen = {}
+    for row in rows or []:
+        ip = str(row.get("IP") or "").strip()
+        if not ip or not _in_scope(ip, networks):
+            continue
+        product = str(row.get("Product") or "").strip()
+        version = str(row.get("Version") or "").strip()
+        cpe_known = bool(product_pairs(product))
+        has_version = bool(normalize_version(version))
+        key = (product, version)
+        entry = seen.setdefault(key, {
+            "product": product,
+            "version": version,
+            "cpe_known": cpe_known,
+            "mapped": cpe_known and has_version,
+            "has_version": has_version,
+            "endpoints": 0,
+            "version_cves": set(),
+            "product_cves": set(),
+        })
+        entry["endpoints"] += 1
+    for row in matches or []:
+        ip = str(row.get("IP") or "").strip()
+        if not ip or not _in_scope(ip, networks):
+            continue
+        key = (
+            str(row.get("Product") or "").strip(),
+            str(row.get("Version") or "").strip(),
+        )
+        entry = seen.get(key)
+        if not entry:
+            continue
+        cve = str(row.get("CVE") or "").strip().upper()
+        if not cve:
+            continue
+        level = str(row.get("Evidence_Level") or "version").strip().lower()
+        if level == "product":
+            entry["product_cves"].add(cve)
+        else:
+            entry["version_cves"].add(cve)
+    for entry in seen.values():
+        if not entry["product"]:
+            entry["status"] = "product_not_detected"
+        elif not entry["has_version"]:
+            entry["status"] = "version_not_exposed"
+        elif entry["mapped"]:
+            entry["status"] = "queried_by_version"
+        else:
+            entry["status"] = "no_cpe_mapping"
+        entry["version_cve_count"] = len(entry.pop("version_cves"))
+        entry["product_cve_count"] = len(entry.pop("product_cves"))
+        if entry["status"] == "queried_by_version":
+            entry["note"] = ""
+        elif entry["status"] == "product_not_detected":
+            entry["note"] = "No product name detected in the banner."
+        elif entry["status"] == "version_not_exposed":
+            if entry["cpe_known"]:
+                entry["note"] = (
+                    "Banner exposed no version; the product has a known CPE "
+                    "(no version query possible). Confirm the version manually."
+                )
+            else:
+                entry["note"] = (
+                    "Banner exposed no version and no NVD CPE mapping is known; "
+                    "confirm the software and version manually."
+                )
+        else:
+            entry["note"] = product_gap_note(entry["product"])
+    return sorted(
+        seen.values(), key=lambda item: (-item["endpoints"], item["product"])
     )
 
 
@@ -188,12 +308,13 @@ def _api_get(url, api_key=None, timeout=30):
         raise NvdUnavailable(f"NVD request failed: {exc}") from exc
 
 
-def fetch_cpe(cpe, api_key=None, cache=None, cache_path=None, min_interval=None,
-              timeout=30, sleep=time.sleep, force=False):
-    """Return the NVD payload for one CPE, using and updating the local cache."""
+def _fetch_query(key, param_name, param_value, api_key=None, cache=None,
+                 cache_path=None, min_interval=None, timeout=30,
+                 sleep=time.sleep, force=False):
+    """Return the NVD payload for one query, using and updating the local cache."""
     cache = cache if cache is not None else _load_cache(cache_path)
     if not force:
-        cached = cache.get(cpe)
+        cached = cache.get(key)
         if cached and isinstance(cached.get("vulnerabilities"), list):
             return cached
 
@@ -205,7 +326,7 @@ def fetch_cpe(cpe, api_key=None, cache=None, cache_path=None, min_interval=None,
 
     while True:
         query = urllib.parse.urlencode({
-            "cpeName": cpe,
+            param_name: param_value,
             "noRejected": "",
             "resultsPerPage": 2000,
             "startIndex": start_index,
@@ -230,13 +351,26 @@ def fetch_cpe(cpe, api_key=None, cache=None, cache_path=None, min_interval=None,
 
     entry = {
         "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "cpe": cpe,
+        "key": key,
+        "query": {param_name: param_value},
         "totalResults": total if total is not None else len(results),
         "vulnerabilities": results,
     }
-    cache[cpe] = entry
+    cache[key] = entry
     _save_cache(cache_path, cache)
     return entry
+
+
+def fetch_cpe(cpe, **kwargs):
+    """Return the NVD payload for one exact CPE (version-aware match)."""
+    return _fetch_query(cpe, "cpeName", cpe, **kwargs)
+
+
+def fetch_product(product_string, **kwargs):
+    """Return the NVD payload for a vendor/product across all versions."""
+    return _fetch_query(
+        "product:" + product_string, "virtualMatchString", product_string, **kwargs
+    )
 
 
 def _metrics(cve):
@@ -305,11 +439,15 @@ def parse_cve(vulnerability):
 
 def match_versions(rows, networks, api_key=None, cache_path=None,
                    kev_ids=None, min_interval=None, timeout=30,
-                   sleep=time.sleep, force=False, progress=None):
+                   sleep=time.sleep, force=False, progress=None,
+                   include_product_level=True):
     """Return version-matched NVD CVE rows for in-scope endpoints.
 
     ``kev_ids`` is an optional set of CVE IDs from the CISA KEV feed used to
-    flag matches that are known-exploited.
+    flag matches that are known-exploited. When a version-specific query finds
+    nothing and ``include_product_level`` is true, the whole product is queried
+    as a fallback and those rows are marked ``Version_Matched=no`` so they are
+    still visible but not presented as version-confirmed.
     """
     networks = [
         network if hasattr(network, "num_addresses")
@@ -319,25 +457,28 @@ def match_versions(rows, networks, api_key=None, cache_path=None,
     kev_ids = {str(cve).strip().upper() for cve in (kev_ids or set())}
     cache = _load_cache(cache_path)
     keyed = {}
+    product_level = set()
     for target in collect_targets(rows, networks):
-        try:
-            payload = fetch_cpe(
-                target["cpe"], api_key=api_key, cache=cache,
-                cache_path=cache_path, min_interval=min_interval,
-                timeout=timeout, sleep=sleep, force=force,
+        parsed = _fetch_parsed(
+            fetch_cpe, target["cpe"], api_key=api_key, cache=cache,
+            cache_path=cache_path, min_interval=min_interval,
+            timeout=timeout, sleep=sleep, force=force, progress=progress,
+        )
+        if not parsed and include_product_level:
+            product_string = build_product_string(
+                target["vendor"], target["product"]
             )
-        except NvdUnavailable as exc:
-            if progress:
-                progress(f"NVD query failed for {target['cpe']}: {exc}")
-            continue
-        parsed = []
-        for vulnerability in payload.get("vulnerabilities") or []:
-            entry = parse_cve(vulnerability)
-            if entry and entry["VulnStatus"].lower() != "rejected":
-                parsed.append(entry)
+            parsed = _fetch_parsed(
+                fetch_product, product_string, api_key=api_key, cache=cache,
+                cache_path=cache_path, min_interval=min_interval,
+                timeout=timeout, sleep=sleep, force=force, progress=progress,
+            )
+            if parsed:
+                product_level.add(target["cpe"])
         keyed[target["cpe"]] = parsed
         if progress:
-            progress(f"NVD {target['cpe']}: {len(parsed)} CVE(s)")
+            level = "product-level" if target["cpe"] in product_level else "version"
+            progress(f"NVD {target['cpe']}: {len(parsed)} CVE(s) ({level})")
 
     results = {}
     for row in rows or []:
@@ -353,6 +494,7 @@ def match_versions(rows, networks, api_key=None, cache_path=None,
         if not cpes:
             continue
         for cpe in cpes:
+            is_product_level = cpe in product_level
             for entry in keyed.get(cpe, []):
                 port = str(row.get("Port") or "").strip()
                 key = (ip, port, entry["CVE"])
@@ -374,9 +516,16 @@ def match_versions(rows, networks, api_key=None, cache_path=None,
                     "Published": entry["Published"],
                     "VulnStatus": entry["VulnStatus"],
                     "KEV": "Yes" if entry["CVE"] in kev_ids else "",
+                    "Version_Matched": "no" if is_product_level else "yes",
+                    "Coverage_Note": (
+                        "product-level fallback: no CVE matched this exact version, "
+                        "so all product CVEs are listed for manual review"
+                        if is_product_level else
+                        "version-specific: NVD matched this exact CPE/version"
+                    ),
                     "Description": entry["Description"],
                     "Reference": entry["Reference"],
-                    "Evidence_Level": "version",
+                    "Evidence_Level": "product" if is_product_level else "version",
                     "Source": "NVD",
                 }
 
@@ -389,6 +538,22 @@ def match_versions(rows, networks, api_key=None, cache_path=None,
             item["CVE"],
         ),
     )
+
+
+def _fetch_parsed(fetcher, value, **kwargs):
+    progress = kwargs.pop("progress", None)
+    try:
+        payload = fetcher(value, **kwargs)
+    except NvdUnavailable as exc:
+        if progress:
+            progress(f"NVD query failed for {value}: {exc}")
+        return []
+    parsed = []
+    for vulnerability in payload.get("vulnerabilities") or []:
+        entry = parse_cve(vulnerability)
+        if entry and entry["VulnStatus"].lower() != "rejected":
+            parsed.append(entry)
+    return parsed
 
 
 def _float(value, default=0.0):
