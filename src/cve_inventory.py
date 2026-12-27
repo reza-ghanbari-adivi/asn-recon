@@ -3,27 +3,38 @@
 Sources merged here:
 
 * KEV version-gated candidates (``vuln_matches`` rows with ``Evidence_Level``
-  ``version``) and KEV product-family advisories (``family``);
+  ``version``) and KEV product-family advisories (``family``); KEV rows whose
+  applicability is ``Not applicable`` are false positives already documented in
+  the report appendix and are therefore not re-introduced here;
 * NVD version matches and NVD product-level fallbacks (``nvd_matches``);
 * CVEs named in Nmap NSE output, especially ``vulners`` (``nmap_vuln``);
 * CVE IDs in Nuclei template output (``nuclei_findings``).
 
 The result is one row per ``(IP, port, CVE)`` with the union of sources, the
 highest severity/CVSS seen and a KEV flag, so an operator can see every CVE the
-assessment touched without having to reconcile several tables.
+assessment touched without having to reconcile several tables. KEV matches that
+were ruled ``Not applicable`` are excluded (they are listed with reasons in the
+report appendix). Rows are ordered by evidence strength first - version-matched,
+product-level in range/unknown, family-level, then product-level out of range
+kept for audit - and by severity within each group. Product-level
+NVD rows also carry the local ``Range_Check`` status (in-range, out-of-range,
+unknown or not-applicable). ``EPSS``, ``EPSS_Percentile`` and ``EPSS_Date`` are
+attached afterwards by :mod:`epss` and are blank until enrichment runs.
 """
 
 import ipaddress
 import re
 
 INVENTORY_COLUMNS = [
-    "IP", "Port", "CVE", "Severity", "CVSS", "KEV", "Sources",
-    "Evidence_Level", "Title", "Reference",
+    "IP", "Port", "CVE", "Severity", "CVSS", "KEV",
+    "EPSS", "EPSS_Percentile", "EPSS_Date", "Range_Check",
+    "Sources", "Evidence_Level", "Title", "Reference",
 ]
 
 CVE_PATTERN = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
 SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "None": 4}
 LEVEL_RANK = {"version": 0, "product": 1, "family": 2, "unknown": 3}
+RANGE_RANK = {"in_range": 0, "unknown": 1, "out_of_range": 2, "not_applicable": 3}
 
 
 def _sev(value):
@@ -56,6 +67,25 @@ def _cves(text):
     return sorted({match.upper() for match in CVE_PATTERN.findall(str(text or ""))})
 
 
+def _action_rank(row):
+    """Order rows so actionable evidence comes before out-of-range audit rows."""
+    level = str(row.get("Evidence_Level") or "").strip().lower()
+    if level == "version":
+        return 0
+    if level == "product":
+        range_check = str(row.get("Range_Check") or "").strip().lower()
+        if range_check == "in_range":
+            return 1
+        if range_check in ("", "unknown"):
+            return 2
+        if range_check == "not_applicable":
+            return 5
+        return 4
+    if level == "family":
+        return 3
+    return 6
+
+
 def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
                     nuclei_rows=None, scope=None):
     """Return merged inventory rows sorted by severity then host/CVE.
@@ -70,7 +100,7 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
     entries = {}
 
     def add(ip, port, cve, *, severity="", cvss="", kev=False, source="",
-            level="unknown", title="", reference=""):
+            level="unknown", title="", reference="", range_check=""):
         ip = str(ip or "").strip()
         cve = str(cve or "").strip().upper()
         if not ip or not cve.startswith("CVE-"):
@@ -82,6 +112,7 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
             "IP": ip, "Port": str(port or "").strip(), "CVE": cve,
             "sources": [], "levels": set(), "rank": 99, "cvss": -1.0,
             "kev": False, "title": "", "reference": "",
+            "range_checks": set(),
         })
         if source and source not in entry["sources"]:
             entry["sources"].append(source)
@@ -91,6 +122,8 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
         if value > entry["cvss"]:
             entry["cvss"] = value
         entry["levels"].add(level)
+        if range_check:
+            entry["range_checks"].add(str(range_check).strip().lower())
         entry["kev"] = entry["kev"] or bool(kev)
         if title and not entry["title"]:
             entry["title"] = str(title).strip()[:300]
@@ -98,6 +131,8 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
             entry["reference"] = str(reference).strip()
 
     for match in kev_matches or []:
+        if not cve_rules.is_reportable(match.get("Applicability")):
+            continue
         level = cve_rules.row_evidence_level(match)
         source = (
             "KEV version-gated" if level == cve_rules.EVIDENCE_VERSION
@@ -120,6 +155,9 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
             kev=str(row.get("KEV") or "").strip().lower() == "yes",
             source=source, level=level,
             title=row.get("Description") or "", reference=row.get("Reference") or "",
+            range_check=(
+                row.get("Version_Range_Check") or "" if level == "product" else ""
+            ),
         )
 
     for row in nmap_rows or []:
@@ -158,6 +196,12 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
             (name for name, rank in SEVERITY_RANK.items() if rank == entry["rank"]),
             "",
         )
+        range_check = ""
+        if level == "product" and entry["range_checks"]:
+            range_check = min(
+                entry["range_checks"],
+                key=lambda value: RANGE_RANK.get(value, 4),
+            )
         results.append({
             "IP": entry["IP"],
             "Port": entry["Port"],
@@ -165,6 +209,10 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
             "Severity": severity,
             "CVSS": f"{entry['cvss']:.1f}" if entry["cvss"] >= 0 else "",
             "KEV": "Yes" if entry["kev"] else "",
+            "EPSS": "",
+            "EPSS_Percentile": "",
+            "EPSS_Date": "",
+            "Range_Check": range_check,
             "Sources": sources,
             "Evidence_Level": level,
             "Title": entry["title"],
@@ -174,6 +222,7 @@ def build_inventory(kev_matches=None, nvd_rows=None, nmap_rows=None,
     return sorted(
         results,
         key=lambda row: (
+            _action_rank(row),
             SEVERITY_RANK.get(row["Severity"], 9),
             -_float(row["CVSS"], -1.0),
             _ip_key(row["IP"]),

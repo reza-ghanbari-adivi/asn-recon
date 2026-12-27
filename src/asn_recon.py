@@ -80,6 +80,11 @@ try:
 except ImportError:  # executed directly as src/asn_recon.py
     import cve_inventory
 
+try:
+    from src import epss
+except ImportError:  # executed directly as src/asn_recon.py
+    import epss
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
@@ -1787,6 +1792,14 @@ def main():
         action="store_true",
         help="Explicitly skip the NVD version-based CVE match",
     )
+    parser.add_argument(
+        "--skip-epss",
+        action="store_true",
+        help=(
+            "Skip FIRST EPSS exploit-likelihood enrichment of the CVE "
+            "inventory and NVD CSV (cached in state/)"
+        ),
+    )
 
     args = parser.parse_args()
     env_dns_servers = os.getenv("IRAN_DNS_SERVERS", "").strip()
@@ -2028,6 +2041,24 @@ def main():
             f"{len(unique_inventory)} unique CVE(s) across {len(by_host)} host(s), "
             f"sources: {', '.join(sorted(sources))}"
         )
+
+    if inventory_rows and not args.skip_epss:
+        print("\n[+] Enriching CVEs with FIRST EPSS exploit-likelihood scores...")
+        try:
+            epss_scores = epss.fetch_epss(
+                (row.get("CVE") for row in inventory_rows),
+                cache_path=STATE / "epss_cache.json",
+            )
+            epss.annotate_rows(inventory_rows, epss_scores)
+            epss.annotate_rows(nvd_rows, epss_scores)
+            scored, high, epss_date = epss.summarize(epss_scores)
+            print(
+                f"[+] EPSS: {scored} CVE(s) scored, {high} with EPSS >= "
+                f"{epss.HIGH_EPSS_THRESHOLD:.1f}"
+                + (f" (as of {epss_date})" if epss_date else "")
+            )
+        except (epss.EpssUnavailable, OSError, ValueError) as exc:
+            print(f"[!] EPSS enrichment skipped: {exc}")
 
     candidates = candidate_apexes(rows)
 

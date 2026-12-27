@@ -486,11 +486,95 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(iis["status"], "queried_by_version")
         self.assertEqual(iis["version_cve_count"], 0)
         self.assertEqual(iis["product_cve_count"], 1)
+        self.assertEqual(iis["product_review_count"], 1)
+        self.assertEqual(iis["product_ruled_out_count"], 0)
         self.assertEqual(iis["endpoints"], 2)
         output = self.reports / "report-fallback.pdf"
         path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
         self.assertTrue(path.is_file())
         self.assertGreater(path.stat().st_size, 2000)
+
+    def test_epss_and_range_check_render(self):
+        write_csv(
+            self.reports / f"nvd_matches_{TAG}.csv",
+            nvd_match.NVD_MATCH_COLUMNS,
+            [
+                {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                 "Service": "https", "Product": "Microsoft IIS httpd",
+                 "Version": "10.0", "CVE": "CVE-2024-9999",
+                 "Severity": "High", "CVSS": "7.5",
+                 "Version_Matched": "no", "Version_Range_Check": "out_of_range",
+                 "Coverage_Note": "product-level fallback",
+                 "Evidence_Level": "product", "Source": "NVD"},
+                {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                 "Service": "https", "Product": "nginx", "Version": "1.16.1",
+                 "CVE": "CVE-2024-8888", "Severity": "Critical", "CVSS": "9.8",
+                 "Version_Matched": "no", "Version_Range_Check": "in_range",
+                 "Coverage_Note": "product-level fallback",
+                 "Evidence_Level": "product", "Source": "NVD"},
+            ],
+        )
+        write_csv(
+            self.reports / f"cve_inventory_{TAG}.csv",
+            cve_inventory.INVENTORY_COLUMNS,
+            [
+                {"IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2024-9999",
+                 "Severity": "High", "CVSS": "7.5",
+                 "EPSS": "0.20000", "EPSS_Percentile": "0.70000",
+                 "EPSS_Date": "2026-12-27", "Range_Check": "out_of_range",
+                 "Sources": "NVD product-level",
+                 "Evidence_Level": "product"},
+                {"IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2024-8888",
+                 "Severity": "Critical", "CVSS": "9.8",
+                 "EPSS": "0.90000", "EPSS_Percentile": "0.99000",
+                 "EPSS_Date": "2026-12-27", "Range_Check": "in_range",
+                 "Sources": "NVD product-level",
+                 "Evidence_Level": "product"},
+            ],
+        )
+        data = report.load_report_data(self.reports, TAG)
+        facts = report.build_facts(data, NETWORKS)
+        self.assertEqual(facts["nvd_product_review_unique_count"], 1)
+        self.assertEqual(facts["nvd_product_ruled_out_unique_count"], 1)
+        self.assertEqual(facts["nvd_product_review_by_sev"]["Critical"], 1)
+        self.assertEqual(facts["nvd_product_review_by_host"]["192.0.2.10"],
+                         {"CVE-2024-8888"})
+        self.assertEqual(facts["nvd_product_ruled_out_by_host"]["192.0.2.10"],
+                         {"CVE-2024-9999"})
+        self.assertEqual(facts["epss_scored_count"], 2)
+        self.assertEqual(facts["epss_high_count"], 1)
+        self.assertEqual(facts["epss_date"], "2026-12-27")
+        output = self.reports / "report-epss.pdf"
+        path = report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
+        self.assertTrue(path.is_file())
+        self.assertGreater(path.stat().st_size, 2000)
+
+    def test_inventory_unique_merges_sources_and_strongest_evidence(self):
+        write_csv(
+            self.reports / f"cve_inventory_{TAG}.csv",
+            cve_inventory.INVENTORY_COLUMNS,
+            [
+                {"IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2024-0001",
+                 "Severity": "High", "CVSS": "7.5", "KEV": "",
+                 "Sources": "NVD product-level", "Evidence_Level": "product",
+                 "Range_Check": "out_of_range", "Title": "NVD row"},
+                {"IP": "192.0.2.11", "Port": "443", "CVE": "CVE-2024-0001",
+                 "Severity": "Critical", "CVSS": "9.8", "KEV": "Yes",
+                 "Sources": "KEV product-family; NVD version",
+                 "Evidence_Level": "version", "Title": "KEV row"},
+            ],
+        )
+        data = report.load_report_data(self.reports, TAG)
+        facts = report.build_facts(data, NETWORKS)
+        merged = facts["inventory_unique"]["CVE-2024-0001"]
+        self.assertEqual(merged["Severity"], "Critical")
+        self.assertEqual(merged["CVSS"], "9.8")
+        self.assertEqual(merged["KEV"], "Yes")
+        self.assertEqual(merged["Evidence_Level"], "version")
+        self.assertEqual(merged["Range_Check"], "")
+        self.assertEqual(
+            merged["Sources"], "KEV product-family; NVD product-level; NVD version"
+        )
 
     def test_build_report_rejects_out_of_scope_nuclei_row(self):
         write_csv(

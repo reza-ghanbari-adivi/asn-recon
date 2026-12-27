@@ -56,6 +56,76 @@ class InventoryTests(unittest.TestCase):
         )
         self.assertEqual(dropped, [])
 
+    def test_product_range_check_is_preserved_until_version_evidence(self):
+        product_only = cve_inventory.build_inventory(
+            nvd_rows=[{
+                "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2024-0001",
+                "Severity": "High", "CVSS": "7.5", "Evidence_Level": "product",
+                "Version_Range_Check": "out_of_range", "Description": "Example",
+            }],
+        )
+        self.assertEqual(product_only[0]["Range_Check"], "out_of_range")
+        self.assertEqual(product_only[0]["EPSS"], "")
+
+        with_version = cve_inventory.build_inventory(
+            nvd_rows=[
+                {
+                    "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2024-0001",
+                    "Severity": "High", "CVSS": "7.5",
+                    "Evidence_Level": "product",
+                    "Version_Range_Check": "out_of_range",
+                },
+                {
+                    "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2024-0001",
+                    "Severity": "High", "CVSS": "7.5",
+                    "Evidence_Level": "version", "Version_Range_Check": "exact",
+                },
+            ],
+        )
+        self.assertEqual(with_version[0]["Evidence_Level"], "version")
+        self.assertEqual(with_version[0]["Range_Check"], "")
+
+    def test_kev_not_applicable_rows_are_not_reintroduced(self):
+        kev = [
+            {
+                "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2017-7269",
+                "Severity": "Critical", "CVSS": "9.8",
+                "Applicability": "Not applicable", "Evidence_Level": "version",
+            },
+            {
+                "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2025-24813",
+                "Severity": "Critical", "CVSS": "9.8",
+                "Applicability": "Needs validation", "Evidence_Level": "version",
+            },
+        ]
+        rows = cve_inventory.build_inventory(kev_matches=kev)
+        self.assertEqual([row["CVE"] for row in rows], ["CVE-2025-24813"])
+        self.assertEqual(rows[0]["Sources"], "KEV version-gated")
+
+    def test_out_of_range_rows_sort_after_actionable_evidence(self):
+        nvd = [
+            {
+                "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2017-7269",
+                "Severity": "Critical", "CVSS": "9.8",
+                "Evidence_Level": "product", "Version_Range_Check": "out_of_range",
+            },
+            {
+                "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2008-4300",
+                "Severity": "Medium", "CVSS": "5.0",
+                "Evidence_Level": "product", "Version_Range_Check": "unknown",
+            },
+            {
+                "IP": "192.0.2.10", "Port": "443", "CVE": "CVE-2025-24813",
+                "Severity": "Critical", "CVSS": "9.8",
+                "Evidence_Level": "version",
+            },
+        ]
+        rows = cve_inventory.build_inventory(nvd_rows=nvd)
+        self.assertEqual(
+            [row["CVE"] for row in rows],
+            ["CVE-2025-24813", "CVE-2008-4300", "CVE-2017-7269"],
+        )
+
     def test_summarize_inventory(self):
         rows = [
             {"IP": "192.0.2.10", "CVE": "CVE-2024-0001", "Severity": "High",

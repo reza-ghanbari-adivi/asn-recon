@@ -63,31 +63,35 @@ class VersionTests(unittest.TestCase):
         )
 
 
-def _payload(cve_id="CVE-2024-0001", severity="HIGH", score=8.1, status="Analyzed"):
-    return {
-        "vulnerabilities": [{
-            "cve": {
-                "id": cve_id,
-                "vulnStatus": status,
-                "published": "2024-01-01T00:00:00.000",
-                "descriptions": [{"lang": "en", "value": "Example description."}],
-                "metrics": {
-                    "cvssMetricV31": [{
-                        "type": "Primary",
-                        "cvssData": {
-                            "baseScore": score,
-                            "baseSeverity": severity,
-                            "vectorString": "CVSS:3.1/AV:N/AC:L",
-                        },
-                    }],
+def _payload(cve_id="CVE-2024-0001", severity="HIGH", score=8.1, status="Analyzed",
+             configurations=None):
+    cve = {
+        "id": cve_id,
+        "vulnStatus": status,
+        "published": "2024-01-01T00:00:00.000",
+        "descriptions": [{"lang": "en", "value": "Example description."}],
+        "metrics": {
+            "cvssMetricV31": [{
+                "type": "Primary",
+                "cvssData": {
+                    "baseScore": score,
+                    "baseSeverity": severity,
+                    "vectorString": "CVSS:3.1/AV:N/AC:L",
                 },
-                "weaknesses": [{
-                    "description": [{"lang": "en", "value": "CWE-79"}],
-                }],
-                "references": [{"url": "https://example.test/advisory"}],
-            },
+            }],
+        },
+        "weaknesses": [{
+            "description": [{"lang": "en", "value": "CWE-79"}],
         }],
+        "references": [{"url": "https://example.test/advisory"}],
     }
+    if configurations is not None:
+        cve["configurations"] = configurations
+    return {"vulnerabilities": [{"cve": cve}]}
+
+
+def _config(*matches):
+    return [{"nodes": [{"operator": "OR", "cpeMatch": list(matches)}]}]
 
 
 class ParseTests(unittest.TestCase):
@@ -98,6 +102,23 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(entry["CVSS"], "8.1")
         self.assertEqual(entry["CWE"], "CWE-79")
         self.assertIn("example.test", entry["Reference"])
+
+    def test_parse_cve_reads_cvss_v40(self):
+        vulnerability = _payload(severity="CRITICAL", score=9.8)["vulnerabilities"][0]
+        vulnerability["cve"]["metrics"] = {
+            "cvssMetricV40": [{
+                "type": "Primary",
+                "cvssData": {
+                    "baseScore": 9.8,
+                    "baseSeverity": "CRITICAL",
+                    "vectorString": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N",
+                },
+            }],
+        }
+        entry = nvd_match.parse_cve(vulnerability)
+        self.assertEqual(entry["Severity"], "Critical")
+        self.assertEqual(entry["CVSS"], "9.8")
+        self.assertIn("CVSS:4.0", entry["CVSS_Vector"])
 
     def test_load_kev_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,6 +284,134 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(coverage["Microsoft HTTPAPI httpd"]["status"], "no_cpe_mapping")
         self.assertIn("Windows OS CPE", coverage["Microsoft HTTPAPI httpd"]["note"])
         self.assertEqual(coverage[""]["status"], "product_not_detected")
+
+
+class RangeCheckTests(unittest.TestCase):
+    def test_compare_versions(self):
+        self.assertLess(nvd_match.compare_versions("1.27.0", "1.27.4"), 0)
+        self.assertGreater(nvd_match.compare_versions("10.0", "8.5"), 0)
+        self.assertEqual(nvd_match.compare_versions("1.27", "1.27.0"), 0)
+        self.assertEqual(nvd_match.compare_versions("v1.2", "1.2"), 0)
+        self.assertIsNone(nvd_match.compare_versions("", "1.0"))
+        self.assertIsNone(nvd_match.compare_versions("-", "1.0"))
+
+    def test_evaluate_version_range(self):
+        bounded = [{
+            "criteria": "cpe:2.3:a:f5:nginx:*:*:*:*:*:*:*:*",
+            "vulnerable": True,
+            "versionStartIncluding": "1.1.3",
+            "versionEndIncluding": "1.22.0",
+        }]
+        self.assertEqual(
+            nvd_match.evaluate_version_range(
+                bounded, "f5", "nginx", "1.16.1"
+            ),
+            "in_range",
+        )
+        self.assertEqual(
+            nvd_match.evaluate_version_range(
+                bounded, "f5", "nginx", "1.31.8"
+            ),
+            "out_of_range",
+        )
+        unversioned = [{
+            "criteria": "cpe:2.3:a:microsoft:asp.net:-:*:*:*:*:*:*:*",
+            "vulnerable": True,
+        }]
+        self.assertEqual(
+            nvd_match.evaluate_version_range(
+                unversioned, "microsoft", "asp.net", "4.0.30319"
+            ),
+            "unknown",
+        )
+        platform_only = [{
+            "criteria": "cpe:2.3:a:microsoft:internet_information_services:-:*:*:*:*:*:*:*",
+            "vulnerable": False,
+        }]
+        self.assertEqual(
+            nvd_match.evaluate_version_range(
+                platform_only, "microsoft", "internet_information_services", "10.0"
+            ),
+            "not_applicable",
+        )
+        exact = [{
+            "criteria": "cpe:2.3:a:apache:tomcat:9.0.91:*:*:*:*:*:*:*",
+            "vulnerable": True,
+        }]
+        self.assertEqual(
+            nvd_match.evaluate_version_range(exact, "apache", "tomcat", "9.0.91"),
+            "in_range",
+        )
+        self.assertEqual(
+            nvd_match.evaluate_version_range(exact, "apache", "tomcat", "9.0.90"),
+            "out_of_range",
+        )
+
+    def test_product_level_fallback_marks_range_check(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                 "Service": "https", "Product": "Microsoft IIS httpd",
+                 "Version": "10.0"}]
+        configurations = _config({
+            "vulnerable": True,
+            "criteria": "cpe:2.3:a:microsoft:internet_information_services:6.0:*:*:*:*:*:*:*",
+        })
+        original_cpe = nvd_match.fetch_cpe
+        original_product = nvd_match.fetch_product
+        nvd_match.fetch_cpe = lambda *args, **kwargs: {"vulnerabilities": []}
+        nvd_match.fetch_product = lambda *args, **kwargs: _payload(
+            configurations=configurations
+        )
+        self.addCleanup(setattr, nvd_match, "fetch_cpe", original_cpe)
+        self.addCleanup(setattr, nvd_match, "fetch_product", original_product)
+
+        results = nvd_match.match_versions(rows, networks, cache_path=None)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["Version_Range_Check"], "out_of_range")
+        self.assertIn("exclude the detected version", results[0]["Coverage_Note"])
+
+    def test_product_level_fallback_marks_in_range(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                 "Service": "https", "Product": "nginx", "Version": "1.16.1"}]
+        configurations = _config({
+            "vulnerable": True,
+            "criteria": "cpe:2.3:a:f5:nginx:*:*:*:*:*:*:*:*",
+            "versionStartIncluding": "1.1.3",
+            "versionEndIncluding": "1.22.0",
+        })
+        original_cpe = nvd_match.fetch_cpe
+        original_product = nvd_match.fetch_product
+        nvd_match.fetch_cpe = lambda *args, **kwargs: {"vulnerabilities": []}
+        nvd_match.fetch_product = lambda *args, **kwargs: _payload(
+            configurations=configurations
+        )
+        self.addCleanup(setattr, nvd_match, "fetch_cpe", original_cpe)
+        self.addCleanup(setattr, nvd_match, "fetch_product", original_product)
+
+        results = nvd_match.match_versions(rows, networks, cache_path=None)
+        statuses = {row["Version_Range_Check"] for row in results}
+        self.assertIn("in_range", statuses)
+        self.assertTrue(all(row["Evidence_Level"] == "product" for row in results))
+
+    def test_coverage_counts_range_buckets(self):
+        networks = [ipaddress.ip_network("192.0.2.0/24")]
+        rows = [{"IP": "192.0.2.10", "Product": "Microsoft IIS httpd",
+                 "Version": "10.0"}]
+        matches = [
+            {"IP": "192.0.2.10", "Product": "Microsoft IIS httpd",
+             "Version": "10.0", "CVE": "CVE-2024-0001",
+             "Evidence_Level": "product", "Version_Range_Check": "out_of_range"},
+            {"IP": "192.0.2.10", "Product": "Microsoft IIS httpd",
+             "Version": "10.0", "CVE": "CVE-2024-0002",
+             "Evidence_Level": "product", "Version_Range_Check": "unknown"},
+        ]
+        item = nvd_match.coverage_targets(rows, networks, matches=matches)[0]
+        self.assertEqual(item["product_cve_count"], 2)
+        self.assertEqual(item["product_review_count"], 1)
+        self.assertEqual(item["product_ruled_out_count"], 1)
+        self.assertIn("1 in range/undetermined", item["note"])
+        self.assertIn("1 out of range", item["note"])
 
 
 if __name__ == "__main__":

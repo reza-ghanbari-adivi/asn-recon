@@ -8,7 +8,12 @@ using the public NVD CVE API 2.0:
 * NVD is queried with ``cpeName`` for that exact version, so NVD itself applies
   the published ``versionStartIncluding``/``versionEndExcluding`` ranges;
 * all non-rejected CVEs are kept, including recent ones, with CVSS, CWE,
-  references and a KEV cross-reference flag.
+  references and a KEV cross-reference flag;
+* when an exact version CPE query returns nothing, the whole product is queried
+  as a fallback and each row is additionally checked locally against the NVD
+  ``cpeMatch`` version ranges (``Version_Range_Check``): ``in_range``,
+  ``out_of_range``, ``unknown`` or ``not_applicable``. This is a best-effort
+  review aid, not a substitute for confirming the installed build.
 
 Responses are cached in ``state/nvd_cpe_cache.json`` so repeated report builds
 do not hit the API again. Without ``NVD_API_KEY`` the public rate limit is about
@@ -31,8 +36,9 @@ NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 NVD_MATCH_COLUMNS = [
     "IP", "Port", "Protocol", "Service", "Product", "Version", "CPE",
     "CVE", "Severity", "CVSS", "CVSS_Vector", "CWE", "Published",
-    "VulnStatus", "KEV", "Version_Matched", "Coverage_Note",
-    "Description", "Reference", "Evidence_Level", "Source",
+    "VulnStatus", "KEV", "EPSS", "EPSS_Percentile", "EPSS_Date",
+    "Version_Matched", "Version_Range_Check",
+    "Coverage_Note", "Description", "Reference", "Evidence_Level", "Source",
 ]
 
 SEVERITY_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "None": 4}
@@ -159,6 +165,174 @@ def build_product_string(vendor, product):
     return f"cpe:2.3:a:{vendor}:{product}"
 
 
+_VERSION_TOKEN = re.compile(r"[0-9]+|[A-Za-z]+")
+_RANGE_KEYS = (
+    "versionStartIncluding", "versionStartExcluding",
+    "versionEndIncluding", "versionEndExcluding",
+)
+_RANGE_PRIORITY = {
+    "in_range": 0, "": 1, "unknown": 1,
+    "out_of_range": 2, "not_applicable": 3,
+}
+
+
+def _version_tokens(version):
+    """Return comparable numeric/alphabetic tokens, or None when unparseable."""
+    text = normalize_version(version).lower()
+    if not text or text in ("*", "-", "n/a"):
+        return None
+    return [
+        (0, int(token)) if token.isdigit() else (1, token)
+        for token in _VERSION_TOKEN.findall(text)
+    ]
+
+
+def compare_versions(left, right):
+    """Best-effort natural version comparison (-1/0/1), or None if unusable.
+
+    Numeric segments compare numerically, alphabetic segments compare as text;
+    a missing trailing segment is treated as zero. This is enough for NVD
+    version bounds such as ``1.27.4`` or ``0.8.22`` but is not a full package
+    version implementation.
+    """
+    first = _version_tokens(left)
+    second = _version_tokens(right)
+    if first is None or second is None:
+        return None
+    for index in range(max(len(first), len(second))):
+        a = first[index] if index < len(first) else (0, 0)
+        b = second[index] if index < len(second) else (0, 0)
+        if a == b:
+            continue
+        if a[0] == b[0]:
+            return -1 if a[1] < b[1] else 1
+        return -1 if a[0] < b[0] else 1
+    return 0
+
+
+def _cpe_match_entries(cve):
+    """Extract the CPE match criteria and version bounds from an NVD CVE."""
+    entries = []
+    for config in cve.get("configurations") or []:
+        for node in config.get("nodes") or []:
+            for match in node.get("cpeMatch") or []:
+                if not isinstance(match, dict):
+                    continue
+                criteria = str(match.get("criteria") or "").strip()
+                if not criteria:
+                    continue
+                item = {
+                    "criteria": criteria,
+                    "vulnerable": match.get("vulnerable", True) is not False,
+                }
+                for key in _RANGE_KEYS:
+                    value = match.get(key)
+                    if value not in (None, ""):
+                        item[key] = str(value)
+                entries.append(item)
+    return entries
+
+
+def _criteria_range_status(match, vendor, product, version):
+    """Evaluate one cpeMatch entry for the detected vendor/product/version."""
+    parts = str(match.get("criteria") or "").split(":")
+    if len(parts) < 6:
+        return None
+    if parts[3].lower() != str(vendor).lower():
+        return None
+    if parts[4].lower() != str(product).lower():
+        return None
+    if match.get("vulnerable") is False:
+        return None
+    checks = (
+        ("versionStartIncluding", "start_inclusive"),
+        ("versionStartExcluding", "start_exclusive"),
+        ("versionEndIncluding", "end_inclusive"),
+        ("versionEndExcluding", "end_exclusive"),
+    )
+    has_bound = False
+    for key, kind in checks:
+        bound = match.get(key)
+        if not bound:
+            continue
+        has_bound = True
+        comparison = compare_versions(version, bound)
+        if comparison is None:
+            return "unknown"
+        if kind == "start_inclusive" and comparison < 0:
+            return "out_of_range"
+        if kind == "start_exclusive" and comparison <= 0:
+            return "out_of_range"
+        if kind == "end_inclusive" and comparison > 0:
+            return "out_of_range"
+        if kind == "end_exclusive" and comparison >= 0:
+            return "out_of_range"
+    if has_bound:
+        return "in_range"
+    cpe_version = parts[5]
+    if cpe_version == "*":
+        return "in_range"
+    if cpe_version in ("", "-", "n/a"):
+        return "unknown"
+    comparison = compare_versions(version, cpe_version)
+    if comparison is None:
+        return "unknown"
+    return "in_range" if comparison == 0 else "out_of_range"
+
+
+def evaluate_version_range(cpe_matches, vendor, product, version):
+    """Classify whether a product-level NVD CVE covers the detected version.
+
+    Returns ``in_range``, ``out_of_range``, ``unknown`` (no version stated or
+    an unparseable bound) or ``not_applicable`` (no vulnerable criteria for the
+    given vendor/product). The check is deliberately conservative: any matching
+    criterion that puts the version in range wins over an out-of-range one.
+    """
+    statuses = set()
+    for match in cpe_matches or []:
+        if not isinstance(match, dict):
+            continue
+        status = _criteria_range_status(match, vendor, product, version)
+        if status:
+            statuses.add(status)
+    if "in_range" in statuses:
+        return "in_range"
+    if "unknown" in statuses:
+        return "unknown"
+    if "out_of_range" in statuses:
+        return "out_of_range"
+    return "not_applicable"
+
+
+def range_status_priority(status):
+    """Sort key: in-range first, then undetermined, out-of-range, not applicable."""
+    return _RANGE_PRIORITY.get(str(status or "").strip().lower(), 4)
+
+
+def _product_range_note(status):
+    if status == "in_range":
+        return (
+            "product-level fallback: detected version falls within a published "
+            "NVD version range for this product; the exact-CPE query returned "
+            "nothing, so verify the installed build/patch level"
+        )
+    if status == "out_of_range":
+        return (
+            "product-level fallback: published CVE version ranges exclude the "
+            "detected version (affects other versions only)"
+        )
+    if status == "not_applicable":
+        return (
+            "product-level fallback: no vulnerable criteria for this product "
+            "(listed only as platform/other-product context)"
+        )
+    return (
+        "product-level fallback: no CVE matched this exact version, so all "
+        "product CVEs are listed for manual review; published version range "
+        "is undetermined locally"
+    )
+
+
 def coverage_targets(rows, networks, matches=None):
     """Every distinct detected product/version with its coverage status.
 
@@ -194,7 +368,7 @@ def coverage_targets(rows, networks, matches=None):
             "has_version": has_version,
             "endpoints": 0,
             "version_cves": set(),
-            "product_cves": set(),
+            "product_cve_status": {},
         })
         entry["endpoints"] += 1
     for row in matches or []:
@@ -213,7 +387,10 @@ def coverage_targets(rows, networks, matches=None):
             continue
         level = str(row.get("Evidence_Level") or "version").strip().lower()
         if level == "product":
-            entry["product_cves"].add(cve)
+            status = str(row.get("Version_Range_Check") or "").strip().lower()
+            previous = entry["product_cve_status"].get(cve)
+            if previous is None or range_status_priority(status) < range_status_priority(previous):
+                entry["product_cve_status"][cve] = status
         else:
             entry["version_cves"].add(cve)
     for entry in seen.values():
@@ -226,9 +403,32 @@ def coverage_targets(rows, networks, matches=None):
         else:
             entry["status"] = "no_cpe_mapping"
         entry["version_cve_count"] = len(entry.pop("version_cves"))
-        entry["product_cve_count"] = len(entry.pop("product_cves"))
+        product_status = entry.pop("product_cve_status")
+        entry["product_cve_count"] = len(product_status)
+        entry["product_review_count"] = sum(
+            1 for status in product_status.values()
+            if status not in ("out_of_range", "not_applicable")
+        )
+        entry["product_ruled_out_count"] = (
+            entry["product_cve_count"] - entry["product_review_count"]
+        )
         if entry["status"] == "queried_by_version":
-            entry["note"] = ""
+            if entry["product_cve_count"]:
+                parts = []
+                if entry["product_review_count"]:
+                    parts.append(
+                        f"{entry['product_review_count']} in range/undetermined"
+                    )
+                if entry["product_ruled_out_count"]:
+                    parts.append(
+                        f"{entry['product_ruled_out_count']} out of range for "
+                        "the detected version"
+                    )
+                entry["note"] = (
+                    "Product-level fallback: " + ", ".join(parts) + "."
+                )
+            else:
+                entry["note"] = ""
         elif entry["status"] == "product_not_detected":
             entry["note"] = "No product name detected in the banner."
         elif entry["status"] == "version_not_exposed":
@@ -375,7 +575,7 @@ def fetch_product(product_string, **kwargs):
 
 def _metrics(cve):
     metrics = cve.get("metrics") or {}
-    for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+    for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
         entries = metrics.get(key) or []
         if not entries:
             continue
@@ -434,6 +634,7 @@ def parse_cve(vulnerability):
         "CWE": "; ".join(cwe),
         "Description": _english(cve.get("descriptions")),
         "Reference": "; ".join(references[:4]),
+        "_CPE_Match": _cpe_match_entries(cve),
     }
 
 
@@ -493,20 +694,30 @@ def match_versions(rows, networks, api_key=None, cache_path=None,
         ]
         if not cpes:
             continue
+        version = str(row.get("Version") or "").strip()
         for cpe in cpes:
             is_product_level = cpe in product_level
+            parts = cpe.split(":")
+            cpe_vendor = parts[3] if len(parts) > 3 else ""
+            cpe_product = parts[4] if len(parts) > 4 else ""
             for entry in keyed.get(cpe, []):
                 port = str(row.get("Port") or "").strip()
                 key = (ip, port, entry["CVE"])
-                if key in results:
-                    continue
-                results[key] = {
+                if is_product_level:
+                    range_status = evaluate_version_range(
+                        entry.get("_CPE_Match"), cpe_vendor, cpe_product, version
+                    )
+                    note = _product_range_note(range_status)
+                else:
+                    range_status = "exact"
+                    note = "version-specific: NVD matched this exact CPE/version"
+                candidate = {
                     "IP": ip,
                     "Port": port,
                     "Protocol": str(row.get("Protocol") or "tcp").strip(),
                     "Service": str(row.get("Service") or "").strip(),
                     "Product": str(row.get("Product") or "").strip(),
-                    "Version": str(row.get("Version") or "").strip(),
+                    "Version": version,
                     "CPE": cpe,
                     "CVE": entry["CVE"],
                     "Severity": entry["Severity"],
@@ -517,17 +728,26 @@ def match_versions(rows, networks, api_key=None, cache_path=None,
                     "VulnStatus": entry["VulnStatus"],
                     "KEV": "Yes" if entry["CVE"] in kev_ids else "",
                     "Version_Matched": "no" if is_product_level else "yes",
-                    "Coverage_Note": (
-                        "product-level fallback: no CVE matched this exact version, "
-                        "so all product CVEs are listed for manual review"
-                        if is_product_level else
-                        "version-specific: NVD matched this exact CPE/version"
-                    ),
+                    "Version_Range_Check": range_status,
+                    "Coverage_Note": note,
                     "Description": entry["Description"],
                     "Reference": entry["Reference"],
                     "Evidence_Level": "product" if is_product_level else "version",
                     "Source": "NVD",
                 }
+                existing = results.get(key)
+                if existing is not None:
+                    old_strength = (
+                        0 if existing["Evidence_Level"] == "version" else 1,
+                        range_status_priority(existing["Version_Range_Check"]),
+                    )
+                    new_strength = (
+                        0 if candidate["Evidence_Level"] == "version" else 1,
+                        range_status_priority(candidate["Version_Range_Check"]),
+                    )
+                    if new_strength >= old_strength:
+                        continue
+                results[key] = candidate
 
     return sorted(
         results.values(),
