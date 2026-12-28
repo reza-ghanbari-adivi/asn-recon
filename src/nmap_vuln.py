@@ -128,7 +128,7 @@ def run_scan(rows, networks, output_xml, nmap_bin=None,
     return Path(output_xml)
 
 
-def is_noise(output, script_id=""):
+def is_noise(output, script_id="", product=""):
     """True when an NSE result indicates no finding or a failed check."""
     text = str(output or "").strip()
     if not text:
@@ -141,6 +141,22 @@ def is_noise(output, script_id=""):
     ):
         # The script echoed the HTML page, not PHP source: known false positive.
         return True
+    if identifier.startswith("http-phpmyadmin-dir-traversal") and re.search(
+        r"not found", text, re.IGNORECASE
+    ):
+        # The script reports LIKELY VULNERABLE whenever the traversal request
+        # returns HTTP 500; on IIS this is a generic error page and the target
+        # file is explicitly "not found", so the LFI was not demonstrated.
+        return True
+    if identifier.startswith("http-vuln-cve2010-0738") and re.search(
+        r"authentication (was|is) not required", text, re.IGNORECASE
+    ):
+        # The script only checks for HTTP 200 on /jmx-console/. A catch-all
+        # login page or SPA returns 200 for every path; require a detected
+        # JBoss/WildFly/Tomcat product before treating this as a finding.
+        product_text = str(product or "").lower()
+        if not any(token in product_text for token in ("jboss", "wildfly", "tomcat")):
+            return True
     return False
 
 
@@ -257,7 +273,7 @@ def _host_scripts(host):
 def _script_row(ip, port, protocol, service, product, version, script):
     script_id = str(script.get("id") or "").strip()
     output = str(script.get("output") or "").strip()
-    if not script_id or not output or is_noise(output, script_id):
+    if not script_id or not output or is_noise(output, script_id, product):
         return None
     cves = _script_cves(output)
     return {

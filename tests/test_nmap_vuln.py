@@ -140,6 +140,19 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(nmap_vuln.is_noise(
             "<!DOCTYPE html><html>login</html>", "http-litespeed-sourcecode-download"
         ))
+        # phpMyAdmin heuristic fires on IIS generic 500 pages; target file absent.
+        self.assertTrue(nmap_vuln.is_noise(
+            "State: LIKELY VULNERABLE\n../../../../../etc/passwd not found.",
+            "http-phpmyadmin-dir-traversal",
+        ))
+        self.assertFalse(nmap_vuln.is_noise(
+            "State: VULNERABLE (Exploitable)\n../../../../../etc/passwd :\nroot:x:0:0",
+            "http-phpmyadmin-dir-traversal",
+        ))
+        # JBoss JMX check is a false positive on a catch-all IIS login page.
+        jmx = "/jmx-console/: Authentication was not required"
+        self.assertTrue(nmap_vuln.is_noise(jmx, "http-vuln-cve2010-0738", "Microsoft IIS httpd"))
+        self.assertFalse(nmap_vuln.is_noise(jmx, "http-vuln-cve2010-0738", "JBoss AS"))
 
     def test_extra_classifications(self):
         self.assertEqual(nmap_vuln.classify_severity("http-enum", "/blog/ Blog"), "Info")

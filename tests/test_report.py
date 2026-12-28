@@ -3,6 +3,7 @@
 import csv
 import ipaddress
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -598,6 +599,56 @@ class ReportBuildTests(unittest.TestCase):
         self.assertEqual(path, output)
         self.assertGreater(path.stat().st_size, 2000)
         self.assertEqual(path.read_bytes()[:5], b"%PDF-")
+
+    def test_assessment_pdf_has_sections_toc_and_scope(self):
+        try:
+            import pymupdf
+        except ImportError:  # pragma: no cover - optional test dependency
+            self.skipTest("PyMuPDF is not installed")
+        output = self.reports / "assessment.pdf"
+        report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
+        doc = pymupdf.open(str(output))
+        self.addCleanup(doc.close)
+        self.assertGreaterEqual(doc.page_count, 10)
+        pages = [page.get_text() for page in doc]
+        full = "\n".join(pages)
+        for heading in (
+            "Document Control",
+            "Contents",
+            "1. Executive Summary",
+            "2. Scope and Methodology",
+            "3. Risk Summary and Prioritisation",
+            "4. Detailed Findings",
+            "5. Coverage, Validation and Data Quality",
+            "Appendix A. Asset Inventory",
+            "Appendix B. CISA KEV Entries Excluded as Not Applicable",
+            "Appendix C. Version-Matching Coverage Ledger",
+            "Appendix D. Reference Data, Definitions and Reproduction",
+        ):
+            self.assertIn(heading, full)
+        self.assertIn("CONFIDENTIAL", pages[0])
+        self.assertIn("External Attack Surface &", pages[0])
+        # Out-of-scope DNS answers and addresses must never appear as assessed assets.
+        self.assertNotIn("198.51.100.", full)
+        # Excluded KEV entries and product-family watchlist advisories stay disclosed.
+        self.assertIn("CVE-2017-7269", full)
+        self.assertIn("CVE-2026-105519", full)
+        self.assertIn("not counted", full.lower())
+        # The contents page carries resolved page numbers that match the real headings.
+        toc_text = re.sub(r"\s+", " ", pages[2])
+        self.assertNotIn("Contents will be generated", toc_text)
+        for heading in (
+            "1. Executive Summary",
+            "4. Detailed Findings",
+            "5. Coverage, Validation and Data Quality",
+            "Appendix D. Reference Data, Definitions and Reproduction",
+        ):
+            match = re.search(re.escape(heading) + r" (\d+) ", toc_text)
+            self.assertIsNotNone(match, heading)
+            page_number = int(match.group(1))
+            self.assertGreaterEqual(page_number, 2)
+            self.assertLessEqual(page_number, doc.page_count)
+            self.assertIn(heading, re.sub(r"\s+", " ", pages[page_number - 1]))
 
     def test_build_report_rejects_out_of_scope_data(self):
         write_csv(

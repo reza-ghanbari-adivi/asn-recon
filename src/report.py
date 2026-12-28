@@ -4026,50 +4026,17 @@ def build_report(reports_dir, tag, asn, networks=None, output_path=None, generat
     scope_networks = _normalize_networks(networks)
     validate_scope(data, scope_networks)
     facts = build_facts(data, scope_networks)
-    styles = _styles()
     generated_at = generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    story = _build_story(
-        data, facts, styles, tag=tag, asn=asn, networks=scope_networks,
-        generated_at=generated_at,
+    try:
+        from src import assessment as _assessment
+    except ImportError:  # pragma: no cover - script execution from src/
+        import assessment as _assessment
+
+    return _assessment.build_assessment_pdf(
+        data, facts, tag=tag, asn=asn, networks=scope_networks,
+        generated_at=generated_at, output_path=output_path,
     )
-
-    page_width, page_height = A4
-    left = right = 14 * mm
-    top = 19 * mm
-    bottom = 16 * mm
-    frame = Frame(left, bottom, page_width - left - right, page_height - top - bottom, id="main")
-    header_text = f"{asn} Attack Surface Report - {tag}"
-
-    def decorate(canvas, doc):
-        canvas.saveState()
-        canvas.setFont(FONT_BODY, 7.2)
-        canvas.setFillColor(colors.HexColor("#5B6778"))
-        if doc.page > 1:
-            canvas.drawString(left, page_height - 10.5 * mm, header_text)
-            canvas.drawRightString(page_width - right, page_height - 10.5 * mm, "Confidential - Internal")
-            canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
-            canvas.setLineWidth(0.4)
-            canvas.line(left, page_height - 12.5 * mm, page_width - right, page_height - 12.5 * mm)
-        canvas.drawString(
-            left, 8.5 * mm,
-            "Authorized in-scope conservative checks only. Findings are review leads, not proof of exploitability.",
-        )
-        canvas.drawRightString(page_width - right, 8.5 * mm, f"Page {doc.page}")
-        canvas.restoreState()
-
-    doc = BaseDocTemplate(
-        str(output_path), pagesize=A4,
-        leftMargin=left, rightMargin=right, topMargin=top, bottomMargin=bottom,
-        title=f"{asn} External Attack Surface Report - {tag}",
-        author="ASN Recon",
-        subject="Monthly attack surface assessment (in-scope ASN only)",
-    )
-    doc.addPageTemplates([
-        PageTemplate(id="main", frames=[frame], onPage=decorate)
-    ])
-    doc.build(story)
-    return output_path
 
 
 def parse_cidrs(text):

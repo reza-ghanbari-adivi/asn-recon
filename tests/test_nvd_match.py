@@ -29,6 +29,10 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(
             nvd_match.product_cpe("nginx", "1.27.0"), ("f5", "nginx", "1.27.0")
         )
+        self.assertEqual(
+            nvd_match.product_cpe("Microsoft Exchange Server", "2003"),
+            ("microsoft", "exchange_server", "2003"),
+        )
         self.assertIn(
             ("nginx", "nginx", "1.27.0"),
             nvd_match.product_cpes("nginx", "1.27.0"),

@@ -53,6 +53,8 @@ CPE_PATTERNS = (
     # Microsoft HTTPAPI/HTTP.sys has no standalone NVD CPE product: NVD files
     # HTTP.sys CVEs against Windows OS CPEs (see PRODUCT_NOTES).
     (re.compile(r"\basp\.?net\b", re.I), (("microsoft", "asp.net"),)),
+    (re.compile(r"microsoft exchange|exchange server", re.I),
+     (("microsoft", "exchange_server"),)),
     (re.compile(r"apache httpd|apache-coyote|apache http server", re.I),
      (("apache", "http_server"),)),
     (re.compile(r"\bnginx\b", re.I),
