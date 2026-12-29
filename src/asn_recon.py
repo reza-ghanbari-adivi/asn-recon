@@ -85,6 +85,16 @@ try:
 except ImportError:  # executed directly as src/asn_recon.py
     import epss
 
+try:
+    from src import takeover
+except ImportError:  # executed directly as src/asn_recon.py
+    import takeover
+
+try:
+    from src import fingerprint as webfp
+except ImportError:  # executed directly as src/asn_recon.py
+    import fingerprint as webfp
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
@@ -1696,6 +1706,11 @@ def main():
         help="Skip the extra HTTP surface probes (sensitive paths, admin consoles and OPTIONS method check)",
     )
     parser.add_argument(
+        "--skip-takeover",
+        action="store_true",
+        help="Skip DNS-only subdomain-takeover screening (dangling CNAME check) for approved hostnames",
+    )
+    parser.add_argument(
         "--vuln-csv",
         help="Local vulnerability CSV to match against (default: cached CISA KEV CSV)",
     )
@@ -1718,6 +1733,15 @@ def main():
         "--pdf-report",
         action="store_true",
         help="Build one consolidated PDF attack-surface report from this run (requires reportlab)",
+    )
+    parser.add_argument(
+        "--no-drift",
+        action="store_true",
+        help="Do not write the scan snapshot or compare it with the previous scan tag",
+    )
+    parser.add_argument(
+        "--notify-webhook",
+        help="POST one JSON summary to this webhook after the PDF report is built (default: NOTIFY_WEBHOOK_URL)",
     )
     parser.add_argument(
         "--nuclei",
@@ -1874,6 +1898,8 @@ def main():
     print(f"[+] DNS enrichment rows: {len(dns_records)}")
 
     findings_rows = []
+    fingerprint_rows = []
+    fingerprints_ran = False
 
     if args.skip_checks:
         print("[+] Exposure checks skipped (--skip-checks).")
@@ -1883,13 +1909,18 @@ def main():
             rows, networks, dns_info,
             service_probes=not args.skip_service_probes,
             web_probes=not args.skip_web_probes,
+            fingerprints=fingerprint_rows,
         )
+        fingerprints_ran = True
         counts = Counter(row["Severity"] for row in findings_rows)
         summary = ", ".join(
             f"{severity}={counts.get(severity, 0)}"
             for severity in ("High", "Medium", "Low", "Info")
         )
-        print(f"[+] {len(findings_rows)} finding(s): {summary}")
+        print(
+            f"[+] {len(findings_rows)} finding(s): {summary}; "
+            f"{len(fingerprint_rows)} web fingerprint(s) captured for change monitoring"
+        )
 
     nuclei_rows = []
     nuclei_ran = False
@@ -2088,6 +2119,25 @@ def main():
 
     mappings = map_names(observed, networks) if observed else []
 
+    takeover_rows = []
+    takeover_coverage = {}
+    if args.skip_takeover:
+        print("[+] Subdomain takeover screening skipped (--skip-takeover).")
+    else:
+        print("\n[+] Screening observed hostnames for dangling CNAMEs (DNS-only)...")
+        takeover_query = takeover.make_dns_query(
+            nameservers=dns_servers(), system_fallback=_dns_system_fallback,
+        )
+        takeover_rows, takeover_coverage = takeover.check_hostnames(
+            observed.keys(), approved_domains=approved_domains, query=takeover_query,
+        )
+        print(
+            f"[+] Takeover screening: {takeover_coverage.get('checked', 0)} hostname(s), "
+            f"{takeover_coverage.get('with_cname', 0)} with CNAME, "
+            f"{takeover_coverage.get('dangling', 0)} dangling, "
+            f"{len(takeover_rows)} review lead(s)"
+        )
+
     in_scope_mapped = sum(1 for row in mappings if inside(row["IP"], networks))
     outside_mapped = len(mappings) - in_scope_mapped
     print(
@@ -2120,6 +2170,23 @@ def main():
         exposure.FINDING_COLUMNS,
         findings_rows,
     )
+
+    if fingerprints_ran:
+        write_csv(
+            REPORTS / f"web_fingerprints_{tag}.csv",
+            webfp.FINGERPRINT_COLUMNS,
+            fingerprint_rows,
+        )
+
+    if not args.skip_takeover:
+        write_csv(
+            REPORTS / f"takeover_{tag}.csv",
+            takeover.TAKEOVER_COLUMNS,
+            takeover_rows,
+        )
+        (REPORTS / f"takeover_coverage_{tag}.json").write_text(
+            json.dumps(takeover_coverage, indent=2), encoding="utf-8",
+        )
 
     if nuclei_ran:
         write_csv(
@@ -2215,6 +2282,8 @@ def main():
         try:
             report_path = pdf_report.build_report(
                 REPORTS, tag, asn, networks=networks,
+                drift_enabled=not args.no_drift,
+                notify_url=args.notify_webhook or os.getenv("NOTIFY_WEBHOOK_URL") or None,
             )
         except RuntimeError as exc:
             fail(f"PDF report failed: {exc}")

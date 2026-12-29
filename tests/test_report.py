@@ -7,11 +7,15 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from src import fingerprint
 from src import nuclei_scan
 from src import nmap_vuln
+from src import notify
 from src import nvd_match
 from src import report
+from src import takeover
 from src import cve_inventory
 
 try:
@@ -649,6 +653,198 @@ class ReportBuildTests(unittest.TestCase):
             self.assertGreaterEqual(page_number, 2)
             self.assertLessEqual(page_number, doc.page_count)
             self.assertIn(heading, re.sub(r"\s+", " ", pages[page_number - 1]))
+
+    def _write_takeover_and_fingerprints(self, body_hash="a" * 64):
+        write_csv(
+            self.reports / f"takeover_{TAG}.csv",
+            takeover.TAKEOVER_COLUMNS,
+            [{
+                "Hostname": "www.example.test",
+                "CNAME_Chain": "www.example.test -> old-site.github.io",
+                "Final_Target": "old-site.github.io",
+                "Provider": "GitHub Pages",
+                "Signal": "target_nxdomain",
+                "Severity": "High",
+                "Confidence": "High",
+                "Evidence": "DNS-only indicator; no HTTP request was sent to the CNAME target.",
+                "Recommendation": "Remove the dangling CNAME or reclaim the resource.",
+            }],
+        )
+        (self.reports / f"takeover_coverage_{TAG}.json").write_text(json.dumps({
+            "checked": 4, "with_cname": 2, "dangling": 1, "resolved_targets": 1,
+            "loops": 0, "dns_errors": 1, "findings": 1,
+            "providers": {"GitHub Pages": 1},
+        }), encoding="utf-8")
+        write_csv(
+            self.reports / f"web_fingerprints_{TAG}.csv",
+            fingerprint.FINGERPRINT_COLUMNS,
+            [{
+                "IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                "Service": "https", "Scheme": "https", "Status": "200",
+                "Title": "Home", "Content_Type": "text/html", "Body_Length": "11",
+                "Body_SHA256": body_hash, "Server": "Microsoft-IIS/10.0",
+                "Powered_By": "ASP.NET", "Captured_At": "2026-01-15T12:00:00+00:00",
+            }],
+        )
+
+    @staticmethod
+    def _nvd_row(ip, port, cve, severity="Critical", cvss="9.8", kev=""):
+        return {
+            "IP": ip, "Port": port, "Protocol": "tcp", "Service": "http",
+            "Product": "Apache Tomcat", "Version": "9.0.91",
+            "CPE": "cpe:2.3:a:apache:tomcat:9.0.91:*:*:*:*:*:*:*",
+            "CVE": cve, "Severity": severity, "CVSS": cvss,
+            "CVSS_Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "CWE": "CWE-22", "Published": "2025-03-10", "VulnStatus": "Analyzed",
+            "KEV": kev, "Description": f"Description of {cve}.",
+            "Reference": "https://example.test/advisory",
+            "Evidence_Level": "version", "Source": "NVD",
+        }
+
+    def test_takeover_fingerprint_and_baseline_drift_render(self):
+        self._write_takeover_and_fingerprints()
+        data = report.load_report_data(self.reports, TAG)
+        self.assertTrue(data["takeover_ran"])
+        self.assertTrue(data["fingerprints_ran"])
+        facts = report.build_facts(data, NETWORKS)
+        self.assertEqual(facts["takeover_total"], 1)
+        self.assertEqual(facts["takeover_by_sev"].get("High"), 1)
+        self.assertEqual(facts["fingerprint_total"], 1)
+        output = self.reports / "assessment-new.pdf"
+        report.build_report(self.reports, TAG, "AS64500", NETWORKS, output)
+        self.assertTrue((self.reports / f"snapshot_{TAG}.json").is_file())
+        self.assertTrue((self.reports / f"drift_{TAG}.json").is_file())
+        try:
+            import pymupdf
+        except ImportError:  # pragma: no cover - optional test dependency
+            self.skipTest("PyMuPDF is not installed")
+        doc = pymupdf.open(str(output))
+        self.addCleanup(doc.close)
+        pages = [page.get_text() for page in doc]
+        full = "\n".join(pages)
+        self.assertIn("3.6 Subdomain Takeover Signals", full)
+        self.assertIn("www.example.test", full)
+        self.assertIn("GitHub Pages", full)
+        self.assertIn("DNS-only indicator; no HTTP request was sent", full)
+        self.assertIn("5.7 Change Since the Previous Snapshot", full)
+        self.assertIn("this scan is the baseline snapshot", full)
+        self.assertIn(f"takeover_{TAG}.csv", full)
+        self.assertIn(f"web_fingerprints_{TAG}.csv", full)
+        self.assertIn("1 endpoint fingerprint(s) captured", full)
+        toc_text = re.sub(r"\s+", " ", pages[2])
+        for heading in (
+            "3.6 Subdomain Takeover Signals",
+            "5.7 Change Since the Previous Snapshot",
+        ):
+            match = re.search(re.escape(heading) + r".*? (\d+) ", toc_text)
+            self.assertIsNotNone(match, heading)
+            page_number = int(match.group(1))
+            self.assertIn(heading, re.sub(r"\s+", " ", pages[page_number - 1]))
+
+    def test_drift_against_previous_tag_is_rendered(self):
+        prev = "AS64500_20260101_120000"
+        write_csv(self.reports / f"scan_report_{prev}.csv", SCAN_COLUMNS, [
+            {"IP": "192.0.2.10", "Port": "443", "Protocol": "tcp", "Service": "https",
+             "Product": "Microsoft IIS httpd", "Version": "10.0"},
+            {"IP": "192.0.2.11", "Port": "80", "Protocol": "tcp", "Service": "http",
+             "Product": "Apache Tomcat", "Version": "9.0.91"},
+        ])
+        write_csv(self.reports / f"findings_{prev}.csv", FINDING_COLUMNS, [
+            {"IP": "192.0.2.10", "Port": "443", "Category": "Information disclosure",
+             "Finding": "Server banner discloses software and version", "Severity": "High",
+             "Evidence": "server: Microsoft-IIS/10.0"},
+            {"IP": "192.0.2.12", "Port": "443", "Category": "Configuration",
+             "Finding": "Old finding", "Severity": "Low", "Evidence": "old"},
+        ])
+        write_csv(self.reports / f"nvd_matches_{prev}.csv", nvd_match.NVD_MATCH_COLUMNS, [
+            self._nvd_row("192.0.2.11", "80", "CVE-2016-8735"),
+        ])
+        write_csv(
+            self.reports / f"nvd_matches_{TAG}.csv",
+            nvd_match.NVD_MATCH_COLUMNS,
+            [
+                self._nvd_row("192.0.2.11", "80", "CVE-2016-8735"),
+                self._nvd_row("192.0.2.11", "80", "CVE-2025-24813", kev="Yes"),
+            ],
+        )
+        write_csv(
+            self.reports / f"web_fingerprints_{prev}.csv",
+            fingerprint.FINGERPRINT_COLUMNS,
+            [{
+                "IP": "192.0.2.10", "Port": "443", "Protocol": "tcp",
+                "Service": "https", "Scheme": "https", "Status": "200",
+                "Title": "Home", "Content_Type": "text/html", "Body_Length": "11",
+                "Body_SHA256": "a" * 64, "Server": "Microsoft-IIS/10.0",
+                "Powered_By": "ASP.NET", "Captured_At": "2026-01-01T12:00:00+00:00",
+            }],
+        )
+        self._write_takeover_and_fingerprints(body_hash="b" * 64)
+        output = self.reports / "assessment-drift.pdf"
+        report.build_report(
+            self.reports, TAG, "AS64500", NETWORKS, output, previous_tag=prev,
+        )
+        drift = json.loads((self.reports / f"drift_{TAG}.json").read_text(encoding="utf-8"))
+        self.assertTrue(drift["available"])
+        self.assertEqual(drift["previous_tag"], prev)
+        self.assertEqual(drift["counts"]["findings_added"], 1)
+        self.assertEqual(drift["counts"]["findings_resolved"], 1)
+        self.assertEqual(drift["counts"]["findings_relabeled"], 1)
+        self.assertEqual(drift["counts"]["endpoints_added"], 1)
+        self.assertEqual(drift["counts"]["cves_added"], 1)
+        self.assertEqual(drift["counts"]["web_changes"], 1)
+        self.assertEqual(drift["counts"]["takeover_findings"], 1)
+        try:
+            import pymupdf
+        except ImportError:  # pragma: no cover - optional test dependency
+            self.skipTest("PyMuPDF is not installed")
+        doc = pymupdf.open(str(output))
+        self.addCleanup(doc.close)
+        full = "\n".join(page.get_text() for page in doc)
+        self.assertIn(prev, full)
+        self.assertIn("New observed findings.", full)
+        self.assertIn("Tomcat manager interface reachable", full)
+        self.assertIn("CVE-2025-24813", full)
+        self.assertIn("Page content", full)
+        self.assertIn("Relabelled findings (1 row, not counted as new or resolved)", full)
+        self.assertIn("New version-matched CVEs since the previous snapshot.", full)
+
+    def test_no_drift_option_skips_snapshot_files(self):
+        output = self.reports / "assessment-nodrift.pdf"
+        report.build_report(
+            self.reports, TAG, "AS64500", NETWORKS, output, drift_enabled=False,
+        )
+        self.assertTrue(output.is_file())
+        self.assertFalse((self.reports / f"snapshot_{TAG}.json").exists())
+        self.assertFalse((self.reports / f"drift_{TAG}.json").exists())
+
+    @patch.object(notify, "send_webhook", return_value={"ok": True, "status": 200, "error": ""})
+    def test_notify_webhook_sends_summary_after_report(self, send_mock):
+        output = self.reports / "assessment-notify.pdf"
+        path = report.build_report(
+            self.reports, TAG, "AS64500", NETWORKS, output,
+            drift_enabled=False, notify_url="http://127.0.0.1:9/hook",
+        )
+        self.assertTrue(path.is_file())
+        self.assertEqual(send_mock.call_count, 1)
+        args, kwargs = send_mock.call_args
+        self.assertEqual(args[0], "http://127.0.0.1:9/hook")
+        payload = args[1]
+        self.assertEqual(payload["event"], "assessment.completed")
+        self.assertEqual(payload["tag"], TAG)
+        self.assertEqual(payload["summary"]["grouped_issues"], 3)
+        self.assertEqual(payload["report"], {"file": "assessment-notify.pdf"})
+        self.assertFalse(payload["changes"]["available"])
+
+    @patch.object(notify, "send_webhook", return_value={"ok": False, "status": 500, "error": "HTTP 500"})
+    def test_webhook_failure_does_not_break_report(self, send_mock):
+        output = self.reports / "assessment-notify-fail.pdf"
+        with patch("sys.stderr"):
+            path = report.build_report(
+                self.reports, TAG, "AS64500", NETWORKS, output,
+                drift_enabled=False, notify_url="http://127.0.0.1:9/hook",
+            )
+        self.assertTrue(path.is_file())
+        self.assertEqual(send_mock.call_count, 1)
 
     def test_build_report_rejects_out_of_scope_data(self):
         write_csv(

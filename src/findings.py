@@ -32,6 +32,11 @@ from datetime import datetime, timezone
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 
+try:
+    from src import fingerprint as webfp
+except ImportError:  # executed directly as src/findings.py
+    import fingerprint as webfp
+
 
 SEVERITY_ORDER = {"High": 0, "Medium": 1, "Low": 2, "Info": 3}
 
@@ -1626,7 +1631,7 @@ def _wrap(ip, port, protocol, service, entry):
     }
 
 
-def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, http, tokens=(), web_probes=True):
+def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, http, tokens=(), web_probes=True, fingerprints=None):
     results = []
     sni = (confirmed or ptr_names or [None])[0]
 
@@ -1650,6 +1655,12 @@ def _endpoint_findings(ip, port, protocol, service, ptr_names, confirmed, tls, h
     if http:
         response = fetch_http(ip, port, tls, sni)
         if response:
+            if fingerprints is not None:
+                entry = webfp.fingerprint_response(
+                    ip, port, protocol, service, tls, response
+                )
+                if entry:
+                    fingerprints.append(entry)
             for entry in analyze_http(
                 response["status"], response["headers"], response["body"], tls
             ):
@@ -1670,8 +1681,12 @@ def _inside(ip, networks):
     return any(address.version == network.version and address in network for network in networks)
 
 
-def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=True, web_probes=True):
-    """Run exposure checks on in-scope inventory rows only."""
+def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=True, web_probes=True, fingerprints=None):
+    """Run exposure checks on in-scope inventory rows only.
+
+    When ``fingerprints`` is a list, one page-monitoring fingerprint per
+    HTTP(S) endpoint is appended from the GET / response already fetched.
+    """
     results = []
     endpoints = {}
     dns_info = dns_info or {}
@@ -1733,7 +1748,7 @@ def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=T
                     endpoint["ip"], endpoint["port"], endpoint["protocol"],
                     endpoint["service"], sorted(endpoint["ptr"]),
                     sorted(endpoint["confirmed"]), endpoint["tls"], endpoint["http"],
-                    sorted(endpoint["tokens"]), web_probes,
+                    sorted(endpoint["tokens"]), web_probes, fingerprints,
                 )
                 for endpoint in probes
             ]
@@ -1755,5 +1770,81 @@ def collect_findings(rows, networks, dns_info=None, workers=16, service_probes=T
             int(ipaddress.ip_address(entry["IP"])),
             entry["Port"],
             entry["Finding"],
+        ),
+    )
+
+
+def _fingerprint_endpoints(rows, networks, dns_info):
+    """Return unique in-scope HTTP(S) endpoints eligible for a GET / fingerprint."""
+    endpoints = {}
+    for row in rows or []:
+        ip = str(row.get("IP") or "").strip()
+        if not ip or not _inside(ip, networks):
+            continue
+        try:
+            port = int(str(row.get("Port") or "").strip())
+        except ValueError:
+            continue
+        service = str(row.get("Service") or "")
+        cert_names = row.get("TLS_certificate_names_on_this_port") or ""
+        if not is_http_endpoint(port, service):
+            continue
+        tls = is_tls_endpoint(port, service, cert_names)
+        dns = (dns_info or {}).get(ip, {})
+        ptr_names = list(dns.get("ptr_names") or [])
+        for value in str(row.get("PTR_names_for_IP") or "").split(";"):
+            value = value.strip()
+            if value and value not in ptr_names:
+                ptr_names.append(value)
+        confirmed = list(dns.get("confirmed") or [])
+        key = (ip, port)
+        entry = endpoints.setdefault(key, {
+            "ip": ip, "port": port,
+            "protocol": str(row.get("Protocol") or "tcp"),
+            "service": service, "ptr": [], "confirmed": [], "tls": False,
+        })
+        for value in ptr_names:
+            if value not in entry["ptr"]:
+                entry["ptr"].append(value)
+        for value in confirmed:
+            if value not in entry["confirmed"]:
+                entry["confirmed"].append(value)
+        entry["tls"] = entry["tls"] or tls
+        entry["service"] = entry["service"] or service
+    return endpoints
+
+
+def collect_web_fingerprints(rows, networks, dns_info=None, workers=16, timeout=6):
+    """Capture one GET / page fingerprint per in-scope HTTP(S) endpoint.
+
+    This is the standalone variant used to backfill or refresh a snapshot
+    without running the other exposure checks. It honours the same scope and
+    non-intrusive request profile as :func:`collect_findings`.
+    """
+    endpoints = _fingerprint_endpoints(rows, networks, dns_info)
+
+    def one(endpoint):
+        sni = (sorted(endpoint["confirmed"]) or sorted(endpoint["ptr"]) or [None])[0]
+        response = fetch_http(
+            endpoint["ip"], endpoint["port"], endpoint["tls"], sni, timeout=timeout
+        )
+        if not response:
+            return None
+        return webfp.fingerprint_response(
+            endpoint["ip"], endpoint["port"], endpoint["protocol"],
+            endpoint["service"], endpoint["tls"], response,
+        )
+
+    results = []
+    if endpoints:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for value in pool.map(one, endpoints.values()):
+                if value:
+                    results.append(value)
+    return sorted(
+        results,
+        key=lambda row: (
+            int(ipaddress.ip_address(row["IP"])),
+            int(row["Port"]) if str(row["Port"]).isdigit() else 0,
         ),
     )

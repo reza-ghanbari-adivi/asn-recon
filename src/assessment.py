@@ -357,6 +357,9 @@ class _Assessment:
         self.nmap_rows = list(facts.get("nmap_rows") or [])
         self.coverage_rows = list(facts.get("coverage_rows") or [])
         self.nuclei_coverage = dict(data.get("nuclei_coverage") or {})
+        self.takeover_rows = list(facts.get("takeover_rows") or [])
+        self.takeover_coverage = dict(facts.get("takeover_coverage") or {})
+        self.drift = dict(data.get("drift") or {})
 
         self.story = []
         self._headings = []
@@ -782,6 +785,30 @@ class _Assessment:
         if tls_bits:
             bullets.append("<b>Transport and protocol hygiene is weak.</b> " + "; ".join(tls_bits) + ".")
 
+        drift = self.drift or {}
+        if drift.get("available"):
+            counts = drift.get("counts") or {}
+            drift_bits = (
+                f"Compared with the previous scan tag <b>{_esc(drift.get('previous_tag'))}</b>, "
+                f"<b>{counts.get('findings_added', 0)} new finding(s)</b> appeared and "
+                f"<b>{counts.get('findings_resolved', 0)}</b> were resolved"
+            )
+            endpoint_delta = counts.get("endpoints_added", 0) + counts.get("endpoints_removed", 0)
+            if endpoint_delta:
+                drift_bits += (
+                    f", with {counts.get('endpoints_added', 0)} endpoint(s) added and "
+                    f"{counts.get('endpoints_removed', 0)} removed"
+                )
+            if counts.get("service_changes"):
+                drift_bits += f"; {counts.get('service_changes', 0)} service/version attribute(s) changed"
+            cve_cmp = drift.get("cve_comparison") or {}
+            if cve_cmp.get("available"):
+                drift_bits += f"; {counts.get('cves_added', 0)} version-matched CVE(s) newly appeared"
+            else:
+                drift_bits += "; CVE and page-level changes are not compared because the earlier tag lacks that data"
+            drift_bits += " (5.7)."
+            bullets.append("<b>Change since the previous scan.</b> " + drift_bits)
+
         nuclei_cov = self.nuclei_coverage or {}
         nuclei_targets = nuclei_cov.get("targets")
         nuclei_templates = nuclei_cov.get("template_count")
@@ -929,7 +956,8 @@ class _Assessment:
                 "Read-only discovery and fingerprinting; no authentication attempts beyond a single anonymous FTP and VNC/TLS/Elasticsearch capability check, no brute force, no exploitation, no denial-of-service testing.",
                 "Nuclei run with a conservative KEV-tagged profile excluding intrusive, brute-force, fuzzing, headless, OAST, SSRF, file/code, default-login and denial-of-service tags.",
                 "Nmap NSE restricted to <font face=\"Courier\">vuln and not dos</font>; heuristic script output is treated as a lead and triaged manually.",
-                "Out-of-scope DNS answers and third-party infrastructure are excluded from all findings and counts.",
+                "Subdomain-takeover screening is DNS-only: CNAME chains of observed hostnames are resolved, but no HTTP request is sent to a CNAME target outside the confirmed prefixes (3.6).",
+                "Out-of-scope DNS answers and third-party infrastructure are excluded from all findings and counts. Webhook delivery, when configured, sends only summary counts and new high-priority items.",
             ],
             tone="neutral",
         ))
@@ -944,6 +972,7 @@ class _Assessment:
             ["6", "Version-to-CVE matching", "NVD CPE 2.3 queries keyed to detected product and version; product-level fallback with local published-range re-check; KEV flag applied per CVE.", f"{f.get('nvd_version_total', 0)} version rows / {f.get('nvd_version_unique_count', 0)} unique CVEs; fallback kept separate"],
             ["7", "Threat prioritisation", f"CISA KEV membership and FIRST EPSS exploit-likelihood scores ({_esc(self.intel_date)}), with NVD CVSS.", "KEV flags; EPSS; priority ranking"],
             ["8", "Human validation", "Targeted banner, path, cipher and certificate checks; correction of the data set; exclusion of non-applicable KEV records; classification into confirmed, candidate and watchlist.", "Verification log (2.3); excluded KEV list (Appendix B)"],
+            ["9", "Change monitoring and alerting", "DNS-only dangling-CNAME screening of observed hostnames; one page fingerprint (status, title, content hash) per HTTP(S) endpoint; comparison with the previous scan tag; optional JSON webhook notification.", "Takeover review leads (3.6); drift summary (5.7); snapshot/drift JSON; optional webhook"],
         ]
         out.append(_table(
             ["#", "Phase", "What was performed", "Output / result"],
@@ -1311,6 +1340,78 @@ class _Assessment:
             "Referenced finding IDs (e.g. VA-01) point to Section 4. Timeframes are recommended targets, not commitments.",
             "note",
         ))
+
+        # 3.6 Subdomain takeover signals
+        out += self._h2("3.6 Subdomain Takeover Signals — DNS-Only Screening")
+        mono = s["mono"].fontName
+        tcov = self.takeover_coverage or {}
+        if self.facts.get("takeover_ran"):
+            out.append(self._para(
+                "A subdomain-takeover review asks whether an organization's hostname points, through a CNAME record, at a "
+                "third-party resource that no longer exists. A dangling CNAME can let someone who claims the released "
+                "resource serve content under the organization's name. This assessment screens observed hostnames with "
+                "<b>DNS queries only</b>: the CNAME chain is followed (up to eight hops) and its final target is checked "
+                "for A/AAAA records. No HTTP request is ever sent to a CNAME target outside the confirmed prefixes, so the "
+                "provider's “unclaimed” page is <b>not</b> fetched. A dangling target is therefore reported as a "
+                "<b>review lead</b>, not as proof of takeover. A target that still resolves is not investigated further "
+                "and is not counted as safe."
+            ))
+            checked = _int(tcov.get("checked"))
+            with_cname = _int(tcov.get("with_cname"))
+            dangling = _int(tcov.get("dangling"))
+            resolved_targets = _int(tcov.get("resolved_targets"))
+            loops = _int(tcov.get("loops"))
+            errors = _int(tcov.get("dns_errors"))
+            out.append(self._para(
+                f"<b>Coverage:</b> {checked} approved hostname(s) checked; {with_cname} with a CNAME chain; "
+                f"{dangling} ending at a non-resolving target (review lead); {resolved_targets} with a resolving target; "
+                f"{loops} loop(s); {errors} DNS error(s)/chain(s) too deep to resolve.",
+                "small",
+            ))
+            if self.takeover_rows:
+                take_rows = []
+                for row in self.takeover_rows[:12]:
+                    sev = _sev(row.get("Severity"))
+                    color = SEVERITY_COLORS.get(sev, MUTED)
+                    take_rows.append([
+                        Paragraph(
+                            f"<b>{_esc(row.get('Hostname'))}</b><br/>"
+                            f"<font color=\"{color}\"><b>{_esc(sev)}</b></font> · confidence {_esc(row.get('Confidence'))}",
+                            s["table_cell_small"],
+                        ),
+                        Paragraph(
+                            f"<font face=\"{mono}\">{_esc(_short(row.get('CNAME_Chain'), 150))}</font><br/>"
+                            f"<font color=\"{MUTED}\">{_esc(_clean(row.get('Evidence')))}</font>",
+                            s["table_cell_small"],
+                        ),
+                        Paragraph(_esc(_short(row.get('Recommendation'), 140)), s["table_cell_small"]),
+                    ])
+                out.append(_table(
+                    ["Hostname and rating", "Chain, signal and evidence", "Recommended validation"],
+                    take_rows, [36, 84, 60],
+                    header_style="table_header", cell_style="table_cell_small", pad=2.6,
+                ))
+            else:
+                out.append(self._callout(
+                    "No dangling CNAMEs found in this run",
+                    "That result reflects only the hostnames that DNS discovery observed and only the DNS answers returned "
+                    "on the scan date. Hostnames that were not discovered, or whose CNAME targets resolved at the time, "
+                    "were not tested for a provider-side unclaimed page.",
+                    tone="neutral",
+                ))
+            out.append(self._para(
+                "Provider labels are a curated heuristic for prioritising review (for example GitHub Pages, Heroku, "
+                "Microsoft Azure, Amazon CloudFront/S3, WordPress.com, Netlify, Vercel and Cloudflare Pages); the list is "
+                "not exhaustive. A lead without a recognised provider is rated Medium so that it is still validated. "
+                "Validation means confirming with the provider whether the referenced resource is still owned by the "
+                "organization, removing the dangling record or reclaiming the resource, and adding the hostname to DNS "
+                "change monitoring.", "note",
+            ))
+        else:
+            out.append(self._para(
+                "Subdomain-takeover screening did not run for this dataset (no approved hostnames were available or the "
+                "step was skipped). Takeover risk is therefore unknown, not excluded.", "small",
+            ))
         return out
 
     def _watch_endpoints(self, value):
@@ -2135,6 +2236,17 @@ class _Assessment:
              "gate; CVE-2023-44487 is confirmed by NVD version matching"],
             ["EPSS enrichment", f"FIRST EPSS batch scores dated {self.intel_date}",
              f"{epss_scored} CVEs scored in the inventory; {epss_high} at ≥ 0.5, of which {version_epss_high} are version-matched"],
+            ["Subdomain takeover", "DNS-only CNAME chain check on approved hostnames; no HTTP request to CNAME targets",
+             (f"{_int((self.takeover_coverage or {}).get('checked'))} hostname(s) checked; "
+              f"{_int((self.takeover_coverage or {}).get('dangling'))} dangling target(s); "
+              f"{len(self.takeover_rows)} review lead(s)" if f.get("takeover_ran") else "not run in this dataset")],
+            ["Web page fingerprints", "One GET / fingerprint per in-scope HTTP(S) endpoint (status, title, body SHA-256)",
+             f"{f.get('fingerprint_total', 0)} endpoint fingerprint(s) captured" if f.get("fingerprints_ran") else "not captured in this dataset"],
+            ["Change vs previous scan", "Snapshot compared with the latest earlier tag for this ASN",
+             (f"Compared with {_esc((self.drift or {}).get('previous_tag'))}: "
+              f"+{(self.drift or {}).get('counts', {}).get('findings_added', 0)} findings, "
+              f"−{(self.drift or {}).get('counts', {}).get('findings_resolved', 0)} resolved (5.7)"
+              if (self.drift or {}).get("available") else "baseline snapshot or no earlier tag")],
         ]
         formatted = []
         for name, scope, result in cover_rows:
@@ -2370,6 +2482,232 @@ class _Assessment:
             "Only the first should ever be treated as reassurance.",
             tone="warn",
         ))
+
+        # 5.7 Drift against the previous snapshot
+        out += self._h2("5.7 Change Since the Previous Snapshot (Page and Asset Drift)")
+        drift = self.drift or {}
+        if not drift.get("available"):
+            out.append(self._para(
+                _clean(drift.get("reason")) or
+                "No earlier snapshot was available, so no change comparison was made for this report.",
+                "small",
+            ))
+            if drift.get("coverage"):
+                cov = drift.get("coverage") or {}
+                streams = [key for key, value in (cov.get("current") or {}).items() if value]
+                if streams:
+                    labels = _drift_labels(streams)
+                    out.append(self._para(
+                        "This report's baseline snapshot records: " + _esc(", ".join(labels)) + ".", "small",
+                    ))
+            return out
+
+        counts = drift.get("counts") or {}
+        cov = drift.get("coverage") or {}
+        added_streams = _drift_labels(cov.get("added") or [])
+        removed_streams = _drift_labels(cov.get("removed") or [])
+        out.append(self._para(
+            f"Each scan writes a compact snapshot (endpoints, normalised findings, version-matched CVEs, page "
+            f"fingerprints and takeover leads) and compares it with the previous tag for this ASN, "
+            f"<b>{_esc(drift.get('previous_tag'))}</b>. The comparison is intentionally conservative: a stream is "
+            "compared only when both snapshots contain it; otherwise the difference is reported as a coverage change, "
+            "never as a new exposure. Finding titles that changed wording but describe the same observation are counted "
+            "as relabelled, not as new or resolved."
+        ))
+        summary_rows = [
+            ["Open endpoints", f"+{counts.get('endpoints_added', 0)} added", f"−{counts.get('endpoints_removed', 0)} removed"],
+            ["Service / product / version attributes", f"{counts.get('service_changes', 0)} changed", "Same endpoint, different recorded banner"],
+            ["Observed findings (normalised)", f"+{counts.get('findings_added', 0)} new", f"−{counts.get('findings_resolved', 0)} resolved"],
+            ["Finding titles reworded", f"{counts.get('findings_relabeled', 0)} relabelled", "Same observation, new wording — not a change in exposure"],
+        ]
+        cve_cmp = drift.get("cve_comparison") or {}
+        if cve_cmp.get("available"):
+            summary_rows.append([
+                "Version-matched CVEs",
+                f"+{counts.get('cves_added', 0)} new",
+                f"−{counts.get('cves_removed', 0)} no longer matched",
+            ])
+        else:
+            summary_rows.append([
+                "Version-matched CVEs", "not compared", "NVD version-match data missing from at least one snapshot",
+            ])
+        web_cmp = drift.get("web_comparison") or {}
+        if web_cmp.get("available"):
+            summary_rows.append([
+                "Web page fingerprints",
+                f"{counts.get('web_changes', 0)} field change(s)",
+                f"on {counts.get('web_endpoints_changed', 0)} endpoint(s) with a fingerprint in both scans",
+            ])
+        else:
+            summary_rows.append([
+                "Web page fingerprints", "not compared",
+                "Fingerprint data missing from at least one snapshot",
+            ])
+        take = drift.get("takeover") or {}
+        summary_rows.append([
+            "Takeover review leads",
+            f"{counts.get('takeover_findings', 0)} in current snapshot",
+            (f"+{len(take.get('added') or [])} new / −{len(take.get('resolved') or [])} cleared"
+             if take.get("available") else "screening not present"),
+        ])
+        out.append(_table(
+            ["Dimension", "Change", "Interpretation"],
+            [[Paragraph(f"<b>{_esc(a)}</b>", s["table_cell_small"]),
+              Paragraph(f"<b>{_esc(b)}</b>", s["table_cell_small"]),
+              Paragraph(_esc(c), s["table_cell_small"])] for a, b, c in summary_rows],
+            [56, 42, 82], header_style="table_header", cell_style="table_cell_small", pad=2.4,
+        ))
+        if added_streams or removed_streams:
+            bits = []
+            if added_streams:
+                bits.append("added in this snapshot: " + "; ".join(added_streams))
+            if removed_streams:
+                bits.append("present only in the previous snapshot: " + "; ".join(removed_streams))
+            out.append(self._para(
+                "<b>Coverage differences between the two tags.</b> " + _esc("; ".join(bits)) +
+                ". Where a stream exists in only one snapshot its changes are not treated as asset changes.", "small",
+            ))
+
+        added = list(drift.get("findings_added") or [])
+        if added:
+            frows = []
+            for item in added[:12]:
+                sev = _sev(item.get("severity"))
+                color = SEVERITY_COLORS.get(sev, MUTED)
+                frows.append([
+                    Paragraph(f"<font color=\"{color}\"><b>{_esc(sev)}</b></font>", s["table_cell_small"]),
+                    Paragraph(f"<font face=\"{mono}\">{_esc(item.get('endpoint'))}</font>", s["table_cell_small"]),
+                    Paragraph(_esc(_short(item.get("finding"), 150)), s["table_cell_small"]),
+                ])
+            finding_block = [
+                self._para("<b>New observed findings.</b>", "small"),
+                _table(
+                    ["Severity", "Endpoint", "New finding"],
+                    frows, [18, 30, 132], header_style="table_header", cell_style="table_cell_small", pad=2.2,
+                ),
+            ]
+            if len(added) <= 8:
+                out.append(KeepTogether(finding_block))
+            else:
+                out.extend(finding_block)
+            if len(added) > 12:
+                out.append(self._para(f"+{len(added) - 12} further new finding(s) in drift_{_esc(self.tag)}.json.", "note"))
+        resolved = list(drift.get("findings_resolved") or [])
+        if resolved:
+            labels = Counter(str(item.get("finding") or "") for item in resolved)
+            text = ", ".join(f"{_esc(name)} ({count})" for name, count in labels.most_common(6))
+            out.append(self._para(
+                f"<b>No longer observed:</b> {len(resolved)} finding(s), mostly {text}. Removal is judged from the same "
+                "read-only probes; it can reflect a fix or a changed probe response and should be confirmed by the owner.", "small",
+            ))
+        service_changes = list(drift.get("service_changes") or [])
+        if service_changes:
+            out.append(Spacer(1, 3))
+            out.append(self._para("<b>Service banner changes on endpoints present in both scans.</b>", "small"))
+            srows = []
+            for item in service_changes[:10]:
+                def _val(value):
+                    return value if _clean(value) else "—"
+                srows.append([
+                    Paragraph(f"<font face=\"{mono}\">{_esc(item.get('endpoint'))}</font>", s["table_cell_small"]),
+                    Paragraph(_esc(str(item.get("field") or "").capitalize()), s["table_cell_small"]),
+                    Paragraph(_esc(_short(_val(item.get("previous")), 60)), s["table_cell_small"]),
+                    Paragraph(_esc(_short(_val(item.get("current")), 60)), s["table_cell_small"]),
+                ])
+            out.append(_table(
+                ["Endpoint", "Field", "Previous", "Current"],
+                srows, [30, 22, 60, 68], header_style="table_header", cell_style="table_cell_small", pad=2.2,
+            ))
+            if len(service_changes) > 10:
+                out.append(self._para(f"+{len(service_changes) - 10} further attribute change(s) in drift JSON.", "note"))
+        if cve_cmp.get("available"):
+            cve_added = list(cve_cmp.get("added") or [])
+            cve_removed = list(cve_cmp.get("removed") or [])
+            if cve_added:
+                out.append(Spacer(1, 3))
+                out.append(self._para("<b>New version-matched CVEs since the previous snapshot.</b>", "small"))
+                crows = []
+                for item in cve_added[:12]:
+                    sev = _sev(item.get("severity"))
+                    color = SEVERITY_COLORS.get(sev, MUTED)
+                    kev_text = " · KEV" if item.get("kev") else ""
+                    crows.append([
+                        Paragraph(f"<font color=\"{color}\"><b>{_esc(sev)}</b></font>", s["table_cell_small"]),
+                        Paragraph(f"<b>{_esc(item.get('cve'))}</b>{_esc(kev_text)}", s["table_cell_small"]),
+                        Paragraph(f"CVSS {_fmt_cvss(item.get('cvss'))}", s["table_cell_small"]),
+                        Paragraph(_esc(str(len(item.get("endpoints") or []))) + " endpoint(s)", s["table_cell_small"]),
+                    ])
+                out.append(_table(
+                    ["Severity", "CVE", "CVSS", "Exposure"],
+                    crows, [20, 50, 24, 86], header_style="table_header", cell_style="table_cell_small", pad=2.2,
+                ))
+                if len(cve_added) > 12:
+                    out.append(self._para(f"+{len(cve_added) - 12} further new CVE(s) in drift JSON.", "note"))
+            else:
+                out.append(self._para(
+                    "No version-matched CVE appeared or disappeared between the two snapshots; the CVE set is unchanged.",
+                    "small",
+                ))
+            if cve_removed:
+                out.append(self._para(
+                    "No longer version-matched: " + ", ".join(_esc(item.get("cve")) for item in cve_removed[:15]) +
+                    (" …" if len(cve_removed) > 15 else "") + ".", "small",
+                ))
+        else:
+            out.append(Spacer(1, 3))
+            out.append(self._para("<b>CVE changes were not compared.</b> " + _esc(cve_cmp.get("reason") or ""), "small"))
+        if web_cmp.get("available"):
+            changes = list(web_cmp.get("changes") or [])
+            if changes:
+                out.append(Spacer(1, 3))
+                out.append(self._para("<b>Web page fingerprint changes (same endpoint present in both snapshots).</b>", "small"))
+                wrows = []
+                for item in changes[:14]:
+                    def _web_val(value):
+                        text = str(value or "")
+                        if len(text) > 28:
+                            text = text[:28] + "…"
+                        return text if text else "—"
+                    wrows.append([
+                        Paragraph(f"<font face=\"{mono}\">{_esc(item.get('endpoint'))}</font>", s["table_cell_small"]),
+                        Paragraph(_esc(item.get("label") or item.get("field")), s["table_cell_small"]),
+                        Paragraph(_esc(_web_val(item.get("previous"))), s["table_cell_small"]),
+                        Paragraph(_esc(_web_val(item.get("current"))), s["table_cell_small"]),
+                    ])
+                out.append(_table(
+                    ["Endpoint", "Field", "Previous", "Current"],
+                    wrows, [30, 30, 60, 60], header_style="table_header", cell_style="table_cell_small", pad=2.2,
+                ))
+                if len(changes) > 14:
+                    out.append(self._para(f"+{len(changes) - 14} further page-field change(s) in drift JSON.", "note"))
+                out.append(self._para(
+                    "Fields compared: HTTP status, page title, SHA-256 of the first 64 KiB of the body, Server and "
+                    "X-Powered-By headers. The generator (Date, Set-Cookie, ETag) headers and volatile body content can "
+                    "also change the body hash; a changed hash is a prompt to review the page, not proof of compromise.",
+                    "note",
+                ))
+            else:
+                out.append(self._para(
+                    "Web fingerprints for all endpoints present in both snapshots are unchanged (status, title, body hash "
+                    "and server headers).", "small",
+                ))
+        else:
+            out.append(Spacer(1, 3))
+            out.append(self._para("<b>Page changes were not compared.</b> " + _esc(web_cmp.get("reason") or ""), "small"))
+        if counts.get("findings_relabeled"):
+            pairs = Counter(
+                (str(item.get("previous") or ""), str(item.get("current") or ""))
+                for item in (drift.get("findings_relabeled") or [])
+            )
+            pair_text = "; ".join(
+                f"“{_esc(old)}” → “{_esc(new)}” ({n} row{'s' if n != 1 else ''})"
+                for (old, new), n in pairs.most_common(4)
+            )
+            relabelled = counts.get("findings_relabeled", 0)
+            out.append(self._para(
+                f"<b>Relabelled findings ({relabelled} {'row' if relabelled == 1 else 'rows'}, not counted as new or resolved):</b> "
+                + pair_text + ".", "note",
+            ))
         return out
 
     # -- appendices -----------------------------------------------------------
@@ -2624,6 +2962,16 @@ class _Assessment:
             [f"nmap_vuln_{self.tag}.csv", str(f.get("nmap_total", 0)), "Nmap NSE vulnerability-script results after false-positive filtering."],
             [f"nuclei_findings_{self.tag}.csv", str(f.get("nuclei_total", 0)), "Conservative Nuclei template matches (none in this run)."],
             [f"nuclei_coverage_{self.tag}.json", "—", "Nuclei profile, template count, targets and CVE-to-template status (for example the excluded CVE-2025-24813 template)."],
+            [f"web_fingerprints_{self.tag}.csv", str(f.get("fingerprint_total", 0)),
+             "One page fingerprint per in-scope HTTP(S) endpoint (status, title, content type, body length, body SHA-256, Server/X-Powered-By) for scan-to-scan page monitoring."],
+            [f"takeover_{self.tag}.csv", str(f.get("takeover_total", 0)),
+             "DNS-only dangling-CNAME review leads for observed approved hostnames, with chain, provider heuristic, confidence and recommendation (no HTTP request to the target)."],
+            [f"takeover_coverage_{self.tag}.json", "—",
+             "Hostnames checked, CNAME chains seen, dangling targets, loops and DNS errors for the takeover run."],
+            [f"snapshot_{self.tag}.json", "—",
+             "Compact machine-readable snapshot of endpoints, normalised findings, version-matched CVEs, page fingerprints and takeover leads."],
+            [f"drift_{self.tag}.json", "—",
+             "Change document comparing this snapshot with the previous tag: new/resolved findings, banner changes, new CVEs, page-fingerprint changes and coverage differences."],
         ]
         arows = []
         for name, count, desc in artefact_rows:
@@ -2649,6 +2997,9 @@ class _Assessment:
             ["Ruled out / excluded", "Checked and removed because the detected version, component or configuration requirement contradicts the advisory. Listed in Appendix B with the reason."],
             ["Confirmed (version)", "Product and version matched at version level in NVD and/or passed the KEV version gate. Scored in the confirmed totals."],
             ["Observed", "Directly returned by a read-only probe (certificate dates, negotiated TLS version, HTTP headers, SMB signing, VNC authentication mode, default pages)."],
+            ["Dangling CNAME", "A hostname whose CNAME chain ends at a name with no A/AAAA address (NXDOMAIN or no address record). A DNS-only review lead for possible subdomain takeover; takeover is confirmed only if the target provider also shows the resource as unclaimed, which this engagement does not test."],
+            ["Web fingerprint / page drift", "Small comparable record of an HTTP(S) endpoint's response (status, title, body SHA-256, length and key headers) captured on each scan; drift compares fingerprints for endpoints present in both snapshots."],
+            ["New-CVE recheck", "Offline impact check that evaluates newly published CVE IDs from NVD against the Product/Version pairs already recorded in a scan inventory, without re-scanning (python -m src.recheck)."],
         ]
         drows = []
         for term, definition in definitions:
@@ -2668,15 +3019,34 @@ class _Assessment:
             "No figure in this report was typed by hand."
         ))
         cmd_style = ParagraphStyle("cmd", parent=s["mono"], fontSize=7.2, leading=10.2, leftIndent=4, spaceAfter=1)
+        snap_name = _esc(f"snapshot_{self.tag}.json")
+        drift_name = _esc(f"drift_{self.tag}.json")
+        recheck_name = _esc(f"recheck_{self.tag}.csv")
         out.append(self._callout(
             "Regenerate this report",
             [
                 (f"python -m src.report --tag {_esc(self.tag)} --asn {_esc(self.asn_label)} "
                  f"--cidrs {_esc(','.join(self.networks))}", "cmd"),
                 ("The run reads the reports/ directory, verifies scope, recomputes the facts and writes the PDF to "
-                 "reports/monthly/ (or the path passed with --output). The generator records heading pages in a "
-                 "first layout pass and then renders the final PDF with the contents page, headers, footers and "
-                 "page numbering completed.", "small"),
+                 "reports/monthly/ (or the path passed with --output). It also writes "
+                 f"<font face=\"{mono}\">{snap_name}</font> and <font face=\"{mono}\">{drift_name}</font> and "
+                 "compares against the previous tag (override with --previous-tag, disable with --no-drift); "
+                 "--notify-webhook URL sends one JSON summary after the PDF is written. The generator records heading "
+                 "pages in a first layout pass and then renders the final PDF with the contents page, headers, "
+                 "footers and page numbering completed.", "small"),
+            ],
+            tone="neutral",
+        ))
+        out.append(Spacer(1, 4))
+        out.append(self._callout(
+            "Re-check a newly published CVE without rescanning",
+            [
+                (f"python -m src.recheck --tag {_esc(self.tag)} --cidrs {_esc(','.join(self.networks))} "
+                 "--cve CVE-YYYY-NNNN", "cmd"),
+                ("The command fetches the CVE from NVD (cached in state/nvd_cpe_cache.json), evaluates its CPE version "
+                 "ranges against the Product/Version pairs already recorded in the scan inventory and writes "
+                 f"<font face=\"{mono}\">{recheck_name}</font>. Endpoints without a usable CPE mapping are counted as "
+                 "unmappable — not clean — and rows with an undetermined range are kept for manual validation.", "small"),
             ],
             tone="neutral",
         ))
@@ -2872,6 +3242,21 @@ class _Assessment:
 # ---------------------------------------------------------------------------
 # Module helpers and document build
 # ---------------------------------------------------------------------------
+
+_DRIFT_STREAM_LABELS = {
+    "nvd": "NVD version matching",
+    "nmap": "Nmap NSE",
+    "inventory": "CVE inventory",
+    "nuclei": "Nuclei templates",
+    "dns": "DNS enrichment",
+    "fingerprints": "web page fingerprints",
+    "takeover": "DNS takeover screening",
+}
+
+
+def _drift_labels(streams):
+    return [_DRIFT_STREAM_LABELS.get(str(stream), str(stream)) for stream in (streams or [])]
+
 
 def _pct(part, total):
     try:

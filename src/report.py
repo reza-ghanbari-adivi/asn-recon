@@ -16,6 +16,7 @@ import argparse
 import csv
 import ipaddress
 import json
+import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -32,6 +33,16 @@ try:
     from src import nvd_match
 except ImportError:  # executed directly as src/report.py
     import nvd_match
+
+try:
+    from src import drift as drift_mod
+except ImportError:  # executed directly as src/report.py
+    import drift as drift_mod
+
+try:
+    from src import notify
+except ImportError:  # executed directly as src/report.py
+    import notify
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REPORTS = ROOT / "reports"
@@ -277,6 +288,8 @@ def load_report_data(reports_dir, tag):
         "nmap": f"nmap_vuln_{tag}.csv",
         "nvd": f"nvd_matches_{tag}.csv",
         "inventory": f"cve_inventory_{tag}.csv",
+        "takeover": f"takeover_{tag}.csv",
+        "fingerprints": f"web_fingerprints_{tag}.csv",
     }
     data = {key: _read_csv(reports_dir / name) for key, name in files.items()}
     if not data["scan"] and not data["ports"]:
@@ -288,6 +301,8 @@ def load_report_data(reports_dir, tag):
     data["nmap_ran"] = (reports_dir / files["nmap"]).is_file()
     data["nvd_ran"] = (reports_dir / files["nvd"]).is_file()
     data["inventory_ran"] = (reports_dir / files["inventory"]).is_file()
+    data["takeover_ran"] = (reports_dir / files["takeover"]).is_file()
+    data["fingerprints_ran"] = (reports_dir / files["fingerprints"]).is_file()
     coverage = {}
     coverage_path = reports_dir / f"nuclei_coverage_{tag}.json"
     if coverage_path.is_file():
@@ -298,6 +313,16 @@ def load_report_data(reports_dir, tag):
         except (OSError, ValueError):
             coverage = {}
     data["nuclei_coverage"] = coverage
+    takeover_coverage = {}
+    takeover_coverage_path = reports_dir / f"takeover_coverage_{tag}.json"
+    if takeover_coverage_path.is_file():
+        try:
+            payload = json.loads(takeover_coverage_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                takeover_coverage = payload
+        except (OSError, ValueError):
+            takeover_coverage = {}
+    data["takeover_coverage"] = takeover_coverage
     return data
 
 
@@ -447,6 +472,9 @@ def build_facts(data, networks=None):
     vulns = data["vulns"]
     hostnames = data["hostnames"]
     external = data["external"]
+    takeover_rows = list(data.get("takeover") or [])
+    takeover_by_sev = Counter(_sev(r.get("Severity")) or "Unknown" for r in takeover_rows)
+    fingerprint_rows = list(data.get("fingerprints") or [])
 
     ips = sorted({str(r.get("IP") or "").strip() for r in scan if r.get("IP")}, key=_ip_key)
     findings_by_sev = Counter(_sev(f.get("Severity")) or "Unspecified" for f in findings)
@@ -1044,6 +1072,14 @@ def build_facts(data, networks=None):
         "services": Counter(
             str(r.get("Service") or "unknown") for r in scan if r.get("Service")
         ),
+        "takeover_rows": takeover_rows,
+        "takeover_total": len(takeover_rows),
+        "takeover_by_sev": takeover_by_sev,
+        "takeover_ran": bool(data.get("takeover_ran")),
+        "takeover_coverage": data.get("takeover_coverage") or {},
+        "fingerprint_rows": fingerprint_rows,
+        "fingerprint_total": len(fingerprint_rows),
+        "fingerprints_ran": bool(data.get("fingerprints_ran")),
     }
 
 
@@ -1141,6 +1177,7 @@ def validate_scope(data, networks):
         ("nmap", "nmap_vuln"),
         ("nvd", "nvd_matches"),
         ("inventory", "cve_inventory"),
+        ("fingerprints", "web_fingerprints"),
     ):
         for index, row in enumerate(data.get(key) or [], start=2):
             ip = str(row.get("IP") or "").strip()
@@ -4005,8 +4042,15 @@ def _build_story(data, facts, styles, *, tag, asn, networks, generated_at):
     return story
 
 
-def build_report(reports_dir, tag, asn, networks=None, output_path=None, generated_at=None):
-    """Generate the PDF report from CSV data and return the output path."""
+def build_report(reports_dir, tag, asn, networks=None, output_path=None, generated_at=None,
+                 previous_tag=None, drift_enabled=True, notify_url=None):
+    """Generate the PDF report from CSV data and return the output path.
+
+    When ``drift_enabled`` is true, a snapshot for ``tag`` is written and
+    compared with ``previous_tag`` (or the latest earlier tag for the same
+    ASN); the PDF includes the comparison. ``notify_url`` additionally sends
+    one JSON webhook after the PDF has been written.
+    """
     try:
         from reportlab.lib import colors
         from reportlab.lib.pagesizes import A4
@@ -4028,15 +4072,32 @@ def build_report(reports_dir, tag, asn, networks=None, output_path=None, generat
     facts = build_facts(data, scope_networks)
     generated_at = generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
+    drift = {}
+    if drift_enabled:
+        drift = drift_mod.build_drift(reports_dir, tag, previous_tag=previous_tag)
+    data["drift"] = drift
+    facts["drift"] = drift
+
     try:
         from src import assessment as _assessment
     except ImportError:  # pragma: no cover - script execution from src/
         import assessment as _assessment
 
-    return _assessment.build_assessment_pdf(
+    report_path = _assessment.build_assessment_pdf(
         data, facts, tag=tag, asn=asn, networks=scope_networks,
         generated_at=generated_at, output_path=output_path,
     )
+    if notify_url:
+        result = notify.notify_after_report(
+            notify_url, facts, drift=drift, tag=tag, asn=asn,
+            report_path=report_path, token=os.getenv("NOTIFY_WEBHOOK_TOKEN") or None,
+        )
+        data["notification"] = {key: value for key, value in result.items() if key != "payload"}
+        if result.get("ok"):
+            print(f"[+] Webhook notification delivered (HTTP {result.get('status')})", file=sys.stderr)
+        else:
+            print(f"[!] Webhook notification failed: {result.get('error')}", file=sys.stderr)
+    return report_path
 
 
 def parse_cidrs(text):
@@ -4057,6 +4118,9 @@ def main(argv=None):
     parser.add_argument("--cidrs", help="Comma-separated confirmed scope prefixes for the report")
     parser.add_argument("--reports-dir", default=str(DEFAULT_REPORTS), help="Directory containing scan reports")
     parser.add_argument("--output", help="Output PDF path")
+    parser.add_argument("--previous-tag", help="Compare with this earlier scan tag (default: latest earlier tag for the ASN)")
+    parser.add_argument("--no-drift", action="store_true", help="Do not write snapshot/drift JSON or compare with a previous scan")
+    parser.add_argument("--notify-webhook", help="POST one JSON summary to this webhook after building the PDF (or NOTIFY_WEBHOOK_URL)")
     args = parser.parse_args(argv)
 
     asn = args.asn.upper()
@@ -4076,6 +4140,8 @@ def main(argv=None):
         path = build_report(
             Path(args.reports_dir), args.tag, asn,
             networks=parse_cidrs(args.cidrs), output_path=args.output,
+            previous_tag=args.previous_tag, drift_enabled=not args.no_drift,
+            notify_url=args.notify_webhook or os.getenv("NOTIFY_WEBHOOK_URL") or None,
         )
     except Exception as exc:
         print(f"[!] Report generation failed: {exc}", file=sys.stderr)
