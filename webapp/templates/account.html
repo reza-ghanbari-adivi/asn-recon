@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Account{% endblock %}
+{% block page_title %}Account &amp; password{% endblock %}
+{% block page_subtitle %}Signed in as {{ user.username }}{% endblock %}
+{% block content %}
+
+<div class="grid grid-main-tight">
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Change password</h2>
+        <div class="card-sub">You will stay signed in after changing your password</div>
+      </div>
+    </div>
+    <form method="post" class="form card-pad" action="{{ url_for('auth.account') }}" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label for="current_password">Current password</label>
+        <input class="input" id="current_password" name="current_password" type="password" autocomplete="current-password" required maxlength="128">
+      </div>
+      <div class="field">
+        <label for="new_password">New password</label>
+        <input class="input" id="new_password" name="new_password" type="password" autocomplete="new-password" required minlength="{{ password_min }}" maxlength="128">
+        <div class="hint">At least {{ password_min }} characters, including a letter and a number. Must differ from the current password.</div>
+      </div>
+      <div class="field">
+        <label for="confirm_password">Confirm new password</label>
+        <input class="input" id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required maxlength="128">
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">Update password</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-header"><div><h2 class="card-title">Profile</h2></div></div>
+    <div class="card-pad">
+      <div class="user-cell">
+        <span class="avatar large">{{ user.username[:2]|upper }}</span>
+        <div>
+          <div class="strong">{{ user.username }}</div>
+          <div class="small muted">{{ user.email }}</div>
+        </div>
+      </div>
+      <dl class="kv spaced-top">
+        <dt>Role</dt><dd><span class="badge {{ 'badge-kev' if user.role == 'admin' else 'kind-badge' }}">{{ 'Administrator' if user.role == 'admin' else 'Analyst' }}</span></dd>
+        <dt>Status</dt><dd><span class="badge badge-ok">{{ user.status }}</span></dd>
+        <dt>Created</dt><dd class="small mono">{{ (user.created_at or '')[:19]|replace('T', ' ') }}</dd>
+        <dt>Last sign-in</dt><dd class="small mono">{{ (user.last_login or '')[:19]|replace('T', ' ') or '—' }}</dd>
+      </dl>
+      {% if user.role == 'admin' %}
+      <div class="callout callout-info spaced-top">{{ icon('shield', 17) }}<span>You have administrator access. <a href="{{ url_for('admin.users') }}">Manage users</a> or <a href="{{ url_for('admin.settings') }}">change settings</a>.</span></div>
+      {% endif %}
+    </div>
+  </section>
+</div>
+
+{% endblock %}

@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge, pagination with context %}
+{% block title %}Hosts{% endblock %}
+{% block page_title %}Hosts{% endblock %}
+{% block page_subtitle %}{{ ds.facts.host_count }} in-scope host(s) with open TCP ports · {{ ds.tag }}{% endblock %}
+{% block content %}
+<section class="card">
+  <form method="get" class="filters">
+    {% if current_tag %}<input type="hidden" name="tag" value="{{ current_tag }}">{% endif %}
+    <div class="field grow">
+      <label for="q">Search</label>
+      <input class="input" id="q" name="q" type="search" value="{{ q }}" placeholder="IP, hostname, service or product…">
+    </div>
+    <div class="field">
+      <label for="sev">Highest severity</label>
+      <select class="input" id="sev" name="sev">
+        <option value="">Any</option>
+        {% for s in severities %}<option value="{{ s }}" {% if sev_filter == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="named">DNS names</label>
+      <select class="input" id="named" name="named">
+        <option value="">Any</option>
+        <option value="1" {% if named_filter %}selected{% endif %}>Named hosts only</option>
+      </select>
+    </div>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Apply</button>
+      <a class="btn btn-ghost" href="{{ nav_url('views.assets') }}">Reset</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Host</th><th>DNS names</th><th>Open ports</th><th>Technology</th>
+          <th>Highest severity</th><th class="num">Findings</th><th class="num">Version CVEs</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.asset_detail', ip=row.ip, tag=ds.tag) }}">{{ row.ip }}</a></td>
+          <td>
+            {% if row.names %}
+            <div class="chips">
+              {% for name in row.names[:2] %}<span class="chip">{{ name }}</span>{% endfor %}
+              {% if row.names|length > 2 %}<span class="chip subtle">+{{ row.names|length - 2 }}</span>{% endif %}
+            </div>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td>
+            {% if row.ports %}
+            <span class="mono port-list">{{ row.ports[:6]|join(', ') }}{% if row.ports|length > 6 %} +{{ row.ports|length - 6 }}{% endif %}</span>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td>
+            {% if row.technologies %}
+            {{ row.technologies[:2]|join(' · ') }}{% if row.technologies|length > 2 %} <span class="muted">+{{ row.technologies|length - 2 }}</span>{% endif %}
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td>{{ sev_badge(row.worst) }}</td>
+          <td class="num">{{ row.finding_count }}</td>
+          <td class="num">{{ row.cve_count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ pagination(meta) }}
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No hosts match these filters</div>
+    <div class="empty-text">Try a different search term or reset the filters.</div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,13 @@
+{% with messages = get_flashed_messages(with_categories=true) %}
+{% if messages %}
+<div class="flash-stack" role="status">
+  {% for category, message in messages %}
+  {% set cat = category if category in ('success', 'error', 'info') else 'info' %}
+  <div class="flash flash-{{ cat }}">
+    <span>{{ message }}</span>
+    <button type="button" class="flash-close" aria-label="Dismiss" data-dismiss>&times;</button>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endwith %}

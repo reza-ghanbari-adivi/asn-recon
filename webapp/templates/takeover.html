@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge with context %}
+{% block title %}Subdomain takeover{% endblock %}
+{% block page_title %}Subdomain takeover{% endblock %}
+{% block page_subtitle %}DNS-only CNAME screening · {{ ds.tag }}{% endblock %}
+{% block content %}
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Coverage</h2>
+      <div class="card-sub">DNS-only CNAME chain analysis; no HTTP requests are sent to CNAME targets</div>
+    </div>
+  </div>
+  {% if ran %}
+  <div class="card-pad">
+    <div class="mini-stats six">
+      <div><span>Hostnames checked</span><strong>{{ coverage.get('checked', 0) }}</strong></div>
+      <div><span>With CNAME</span><strong>{{ coverage.get('with_cname', 0) }}</strong></div>
+      <div><span>Resolved targets</span><strong>{{ coverage.get('resolved_targets', 0) }}</strong></div>
+      <div><span>Dangling</span><strong>{{ coverage.get('dangling', 0) }}</strong></div>
+      <div><span>Loops</span><strong>{{ coverage.get('loops', 0) }}</strong></div>
+      <div><span>DNS errors</span><strong>{{ coverage.get('dns_errors', 0) }}</strong></div>
+    </div>
+    {% if coverage.get('generated_at') %}
+    <p class="small muted spaced-top">Screening generated {{ coverage.get('generated_at') }}{% if coverage.get('method') %} · {{ coverage.get('method') }}{% endif %}</p>
+    {% endif %}
+    {% if coverage.get('providers') %}
+    <div class="chips spaced-top">
+      {% for provider, count in coverage.get('providers', {}).items() %}
+      <span class="chip">{{ provider }} · {{ count }}</span>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="card-pad">
+    <div class="callout callout-info">
+      <span>The takeover screening did not run for this dataset. Rebuild the report or run the takeover step to populate this page.</span>
+    </div>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Screening results</h2>
+      <div class="card-sub">{{ rows|length }} signal row(s) · a dangling CNAME is a lead for validation, not proof of takeover</div>
+    </div>
+  </div>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Hostname</th><th>Severity</th><th>Signal</th><th>Provider</th>
+          <th>Confidence</th><th>CNAME chain / final target</th><th>Evidence</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td class="mono strong">{{ row.get('Hostname') }}</td>
+          <td>{{ sev_badge(row.get('Severity')) }}</td>
+          <td>{{ row.get('Signal') or '—' }}</td>
+          <td>{{ row.get('Provider') or '—' }}</td>
+          <td class="small">{{ row.get('Confidence') or '—' }}</td>
+          <td class="small">
+            {% if row.get('CNAME_Chain') %}<div class="mono">{{ row.get('CNAME_Chain') }}</div>{% endif %}
+            {% if row.get('Final_Target') %}<div class="muted">→ {{ row.get('Final_Target') }}</div>{% endif %}
+          </td>
+          <td class="small">
+            {{ row.get('Evidence') or '—' }}
+            {% if row.get('Recommendation') %}<div class="muted spaced-top">Action: {{ row.get('Recommendation') }}</div>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No takeover signals recorded</div>
+    <div class="empty-text">
+      {% if ran %}No dangling CNAME, loop or provider takeover signal was found across the {{ coverage.get('checked', 0) }} checked hostname(s). This is a DNS-only screening and does not prove absence of takeover risk.{% else %}The screening did not run for this dataset.{% endif %}
+    </div>
+  </div>
+  {% endif %}
+</section>
+
+{% endblock %}

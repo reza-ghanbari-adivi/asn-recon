@@ -1,0 +1,176 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge, epss_cell, kev_badge with context %}
+{% from "_icons.html" import icon %}
+{% block title %}{{ cve }}{% endblock %}
+{% block page_title %}{{ cve }}{% endblock %}
+{% block page_subtitle %}
+{% if version %}Version-matched NVD vulnerability{% elif product %}Product-level review (not counted){% elif advisory %}CISA KEV advisory needing validation (not counted){% else %}Vulnerability reference{% endif %} · {{ ds.tag }}
+{% endblock %}
+{% block content %}
+{% set primary = version or product %}
+{% set sev = primary.severity if primary else (advisory.get('severity') if advisory else (vuln.get('Severity') if vuln else 'Unknown')) %}
+{% set cvss = primary.cvss if primary else None %}
+{% set kev_confirmed = version and version.kev %}
+{% set kev_family = advisory is not none or (vuln and vuln.get('Evidence_Level') == 'family') %}
+{% set title = (vuln.get('Vulnerability_Name') if vuln else '') or (advisory.get('name') if advisory else '') %}
+{% set description = (primary.get('description') if primary else '') or (vuln.get('Description') if vuln else '') or (advisory.get('description') if advisory else '') %}
+{% set action = (advisory.get('required_action') if advisory else '') or (vuln.get('Required_Action') if vuln else '') %}
+
+<div class="back-row">
+  <a class="link back-link" href="{{ nav_url('views.cves') }}">{{ icon('arrow-left', 15) }} Vulnerabilities &amp; CVEs</a>
+</div>
+
+<section class="card detail-head">
+  <div class="card-pad">
+    <div class="detail-head-top">
+      <div>
+        <div class="detail-eyebrow">
+          {{ sev_badge(sev) }}
+          {% if version %}<span class="badge badge-ok">Version-matched</span>{% endif %}
+          {% if product and not version %}<span class="badge kind-badge">Product-level review</span>{% endif %}
+          {% if advisory or kev_family %}<span class="badge sev-high">KEV advisory · needs validation</span>{% endif %}
+          {% if kev_confirmed %}<span class="badge badge-kev">CISA KEV confirmed</span>{% endif %}
+        </div>
+        <h2 class="detail-title mono">{{ cve }}</h2>
+        {% if title %}<p class="detail-name">{{ title }}</p>{% endif %}
+      </div>
+    </div>
+    <div class="metric-grid">
+      <div class="metric">
+        <span>CVSS{% if vuln and vuln.get('CVSS') and not cvss %} (KEV){% endif %}</span>
+        <strong>{% if cvss %}{{ '%.1f'|format(cvss) }}{% elif vuln and vuln.get('CVSS') %}{{ vuln.get('CVSS') }}{% else %}—{% endif %}</strong>
+        {% if primary and primary.get('vector') %}<em class="mono">{{ primary.get('vector') }}</em>{% elif vuln and vuln.get('CVSS_Vector') %}<em class="mono">{{ vuln.get('CVSS_Vector') }}</em>{% endif %}
+      </div>
+      <div class="metric">
+        <span>EPSS</span>
+        <strong>{% if primary and primary.epss is not none %}{{ epss_cell(primary.epss, primary.epss_percentile) }}{% else %}—{% endif %}</strong>
+        {% if primary and primary.epss is not none %}<em>Probability of exploitation in 30 days</em>{% endif %}
+      </div>
+      <div class="metric">
+        <span>Weakness</span>
+        <strong>{% if primary and primary.get('cwe') %}{{ primary.get('cwe') }}{% elif vuln and vuln.get('CWE') %}{{ vuln.get('CWE') }}{% else %}—{% endif %}</strong>
+      </div>
+      <div class="metric">
+        <span>Published</span>
+        <strong>{% if primary and primary.get('published') %}{{ primary.get('published') }}{% elif vuln and vuln.get('Published') %}{{ vuln.get('Published') }}{% else %}—{% endif %}</strong>
+      </div>
+      <div class="metric">
+        <span>KEV added</span>
+        <strong>{{ (vuln.get('Date_Added') if vuln else '') or (advisory.get('date_added') if advisory else '') or '—' }}</strong>
+        {% if vuln and vuln.get('Due_Date') %}<em>Due {{ vuln.get('Due_Date') }}</em>{% endif %}
+      </div>
+      <div class="metric">
+        <span>Ransomware use</span>
+        <strong>{{ (vuln.get('Ransomware_Use') if vuln else '') or (advisory.get('ransomware') if advisory else '') or '—' }}</strong>
+      </div>
+    </div>
+  </div>
+</section>
+
+{% if description %}
+<section class="card">
+  <div class="card-header"><div><h2 class="card-title">Description</h2></div></div>
+  <div class="card-pad prose">{{ description }}</div>
+</section>
+{% endif %}
+
+{% if advisory %}
+<section class="card">
+  <div class="card-header"><div><h2 class="card-title">Advisory validation</h2><div class="card-sub">Family-level match · not counted as confirmed exposure</div></div></div>
+  <div class="card-pad">
+    <div class="callout callout-warn">
+      {{ icon('alert', 17) }}
+      <span><strong>Applicability: {{ advisory.applicability }}.</strong> {{ advisory.reason or 'The exact installed build or patch level cannot be verified from outside.' }}</span>
+    </div>
+    <dl class="kv">
+      {% if advisory.products %}<dt>Observed products</dt><dd>{{ advisory.products }}</dd>{% endif %}
+      {% if advisory.kev_products %}<dt>KEV product</dt><dd>{{ advisory.kev_products }}</dd>{% endif %}
+      {% if advisory.confidence %}<dt>Match confidence</dt><dd>{{ advisory.confidence }}</dd>{% endif %}
+      {% if advisory.match_basis %}<dt>Match basis</dt><dd>{{ advisory.match_basis }}</dd>{% endif %}
+      {% if advisory.evidence_level %}<dt>Evidence level</dt><dd>{{ advisory.evidence_level }}</dd>{% endif %}
+    </dl>
+  </div>
+</section>
+{% endif %}
+
+{% if version %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Affected endpoints — version-matched</h2><div class="card-sub">{{ version.endpoint_count }} endpoint row(s) across {{ version.ip_count }} host(s)</div></div>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Host</th><th>Port</th><th>Service</th><th>Product</th><th>Version</th><th>Coverage note</th></tr></thead>
+      <tbody>
+        {% for ep in version.endpoints %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.asset_detail', ip=ep.ip, tag=ds.tag) }}">{{ ep.ip }}</a></td>
+          <td class="mono">{{ ep.port or '—' }}</td>
+          <td>{{ ep.service or '—' }}</td>
+          <td>{{ ep.product or '—' }}</td>
+          <td class="mono">{{ ep.version or '—' }}</td>
+          <td class="small muted">{{ ep.coverage_note or 'Version-level CPE match' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if product %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Endpoints for manual review — product-level fallback</h2><div class="card-sub">{{ product.endpoint_count }} endpoint row(s) · version range undetermined or in range · not counted</div></div>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Host</th><th>Port</th><th>Service</th><th>Product</th><th>Version</th><th>Coverage note</th></tr></thead>
+      <tbody>
+        {% for ep in product.endpoints %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.asset_detail', ip=ep.ip, tag=ds.tag) }}">{{ ep.ip }}</a></td>
+          <td class="mono">{{ ep.port or '—' }}</td>
+          <td>{{ ep.service or '—' }}</td>
+          <td>{{ ep.product or '—' }}</td>
+          <td class="mono">{{ ep.version or '—' }}</td>
+          <td class="small muted">{{ ep.coverage_note or 'Product-level CPE fallback' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-header"><div><h2 class="card-title">Remediation guidance</h2></div></div>
+  <div class="card-pad">
+    {% if action %}
+    <p class="prose">{{ action }}</p>
+    {% else %}
+    <p class="prose">Apply the vendor's fixed release for the recorded product version and confirm the exact build with the asset owner. Verify the exposure against the recorded evidence before changing production.</p>
+    {% endif %}
+    {% if not version %}
+    <div class="callout callout-info spaced-top">
+      {{ icon('shield', 17) }}
+      <span>This entry is <strong>not part of the confirmed counts</strong>. Validate the installed build and configuration internally before treating it as exposed.</span>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+{% if references %}
+<section class="card">
+  <div class="card-header"><div><h2 class="card-title">References</h2></div></div>
+  <div class="card-pad">
+    <ul class="ref-list">
+      {% for link in references %}
+      <li><a href="{{ link }}" target="_blank" rel="noopener noreferrer nofollow">{{ link }}</a></li>
+      {% endfor %}
+    </ul>
+  </div>
+</section>
+{% endif %}
+
+{% endblock %}

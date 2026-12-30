@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge, pagination with context %}
+{% block title %}Open ports{% endblock %}
+{% block page_title %}Open ports{% endblock %}
+{% block page_subtitle %}{{ total }} endpoint(s) matching filters · {{ ds.facts.endpoint_count }} observed in {{ ds.tag }}{% endblock %}
+{% block content %}
+<section class="card">
+  <form method="get" class="filters">
+    {% if current_tag %}<input type="hidden" name="tag" value="{{ current_tag }}">{% endif %}
+    <div class="field grow">
+      <label for="q">Search</label>
+      <input class="input" id="q" name="q" type="search" value="{{ q }}" placeholder="IP, port, product, CVE, DNS name…">
+    </div>
+    <div class="field">
+      <label for="service">Service</label>
+      <select class="input" id="service" name="service">
+        <option value="">Any</option>
+        {% for s in services %}<option value="{{ s }}" {% if service == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="sev">Severity</label>
+      <select class="input" id="sev" name="sev">
+        <option value="">Any</option>
+        {% for s in severities %}<option value="{{ s }}" {% if sev_filter == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Apply</button>
+      <a class="btn btn-ghost" href="{{ nav_url('views.ports') }}">Reset</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Endpoint</th><th>Service</th><th>Product / version</th><th>DNS name</th>
+          <th>Severity</th><th class="num">Findings</th><th>CVEs</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.asset_detail', ip=row.get('IP'), tag=ds.tag) }}">{{ row.get('IP') }}:{{ row.get('Port') }}</a><div class="small muted">{{ row.get('Protocol') or '' }}</div></td>
+          <td>{{ row.get('Service') or '—' }}</td>
+          <td>
+            {{ row.get('Product') or '—' }}
+            {% if row.get('Version') %}<span class="mono muted">v{{ row.get('Version') }}</span>{% endif %}
+          </td>
+          <td class="small">{% if row.get('Domain') %}<span class="mono">{{ row.get('Domain') }}</span>{% elif row.get('PTR') %}<span class="mono">{{ row.get('PTR') }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td>{{ sev_badge(row.get('Severity')) }}</td>
+          <td class="num" title="{{ row.get('Findings') or '' }}">{{ row.get('Finding_count') or '0' }}</td>
+          <td>
+            {% if row.get('CVE_count') and row.get('CVE_count') != '0' %}
+            <span class="num strong">{{ row.get('CVE_count') }}</span>
+            {% if row.get('CVE_Highest_severity') %}{{ sev_badge(row.get('CVE_Highest_severity')) }}{% endif %}
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ pagination(meta) }}
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No endpoints match these filters</div>
+    <div class="empty-text">Try a different search term or reset the filters.</div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

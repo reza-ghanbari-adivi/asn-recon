@@ -1,0 +1,222 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge, sev_bars with context %}
+{% from "_icons.html" import icon %}
+{% block title %}Dashboard{% endblock %}
+{% block page_title %}Security overview{% endblock %}
+{% block page_subtitle %}{{ ds.asn }} · {{ ds.scope_text }} · Dataset {{ ds.tag }}{% endblock %}
+{% block content %}
+
+<section class="risk-panel">
+  <div class="risk-main">
+    <span class="risk-kicker">Overall risk</span>
+    <div class="risk-level">{{ risk.level }}</div>
+    <div class="risk-driver">{{ risk.driver }}</div>
+  </div>
+  <div class="risk-facts">
+    <div class="risk-fact"><span>Autonomous system</span><strong>{{ ds.asn }}</strong></div>
+    <div class="risk-fact"><span>In-scope network</span><strong>{{ ds.scope_text }}</strong></div>
+    <div class="risk-fact"><span>Dataset</span><strong class="mono">{{ ds.tag }}</strong></div>
+  </div>
+  <div class="risk-action">
+    {% if latest_pdf %}
+    <a class="btn btn-light" href="{{ url_for('views.report_pdf', tag=ds.tag) }}">{{ icon('download', 16) }} PDF report</a>
+    <span class="risk-file mono">{{ latest_pdf }}</span>
+    {% else %}
+    <span class="risk-file">No PDF report has been generated yet.</span>
+    {% endif %}
+  </div>
+</section>
+
+<section class="grid grid-4 stat-grid">
+  <div class="card stat">
+    <span class="stat-label">In-scope hosts</span>
+    <span class="stat-value">{{ facts.host_count }}</span>
+    <span class="stat-sub">Hosts with at least one open TCP port</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Open endpoints</span>
+    <span class="stat-value">{{ facts.endpoint_count }}</span>
+    <span class="stat-sub">{{ facts.findings_total }} observed finding rows</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Grouped issues</span>
+    <span class="stat-value">{{ facts.issues_total }}</span>
+    <span class="stat-sub">{{ facts.issues_by_sev.get('Critical', 0) }} Critical · {{ facts.issues_by_sev.get('High', 0) }} High</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Version-matched CVEs</span>
+    <span class="stat-value">{{ coverage.version_cves }}</span>
+    <span class="stat-sub">{{ ds.version_by_sev.get('Critical', 0) }} Critical · {{ ds.version_by_sev.get('High', 0) }} High</span>
+  </div>
+  <div class="card stat stat-danger">
+    <span class="stat-label">Version-confirmed KEV</span>
+    <span class="stat-value">{{ coverage.kev_cves }}</span>
+    <span class="stat-sub">Exploited in the wild (CISA KEV)</span>
+  </div>
+  <div class="card stat stat-warn">
+    <span class="stat-label">KEV advisories to validate</span>
+    <span class="stat-value">{{ coverage.advisories }}</span>
+    <span class="stat-sub">Product-family match · not counted</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Takeover leads</span>
+    <span class="stat-value">{{ facts.takeover_total }}</span>
+    <span class="stat-sub">
+      {% if facts.takeover_ran %}{{ (facts.takeover_coverage or {}).get('checked', 0) }} hostname(s) checked by DNS{% else %}Screening did not run{% endif %}
+    </span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Page fingerprints</span>
+    <span class="stat-value">{{ facts.fingerprint_total }}</span>
+    <span class="stat-sub">Captured for change monitoring</span>
+  </div>
+</section>
+
+<div class="grid grid-main">
+  <div class="col-stack">
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Priority findings</h2>
+          <div class="card-sub">Grouped observed issues and version-confirmed exposures, highest severity first</div>
+        </div>
+        <a class="link" href="{{ nav_url('views.findings') }}">View all {{ facts.issues_total }} →</a>
+      </div>
+      {% if priority_issues %}
+      <div class="priority-list">
+        {% for item in priority_issues %}
+        <div class="priority-item">
+          <div class="priority-sev">{{ sev_badge(item.severity) }}</div>
+          <div class="priority-body">
+            <div class="priority-title">{{ item.title }}</div>
+            <div class="priority-meta">{{ item.kind }} · {{ item.endpoint_count }} endpoint(s)</div>
+            {% if item.action %}<div class="priority-action">{{ item.action }}</div>{% endif %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty"><div class="empty-title">No grouped findings</div><div class="empty-text">No observed or version-confirmed issues are recorded in this dataset.</div></div>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Risk distribution</h2>
+          <div class="card-sub">Streams use different units and are not additive</div>
+        </div>
+        <a class="link" href="{{ nav_url('views.cves') }}">Open vulnerabilities →</a>
+      </div>
+      <div class="card-pad split-2">
+        <div>
+          <h3 class="mini-title">Grouped issues <span class="muted normal">({{ facts.issues_total }})</span></h3>
+          {{ sev_bars(issue_sev_rows) }}
+        </div>
+        <div>
+          <h3 class="mini-title">Version-matched CVEs <span class="muted normal">({{ coverage.version_cves }})</span></h3>
+          {{ sev_bars(version_sev_rows) }}
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="col-stack">
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">KEV exposure</h2>
+          <div class="card-sub">Confirmed exposure versus family matches awaiting validation</div>
+        </div>
+        <a class="link" href="{{ nav_url('views.cves') }}#kev">Details →</a>
+      </div>
+      <div class="card-pad">
+        <h3 class="mini-title">Version-confirmed KEV <span class="muted normal">({{ kev_cves|length }})</span></h3>
+        {% if kev_cves %}
+        {% for cve in kev_cves %}
+        <a class="list-item" href="{{ url_for('views.cve_detail', cve=cve.cve, tag=ds.tag) }}">
+          <span class="list-item-head"><span class="mono strong">{{ cve.cve }}</span>{{ sev_badge(cve.severity) }}</span>
+          <span class="list-item-meta">CVSS {{ '%.1f'|format(cve.cvss) }} · {{ cve.endpoint_count }} endpoint(s){% if cve.products %} · {{ cve.products|join(', ') }}{% endif %}</span>
+        </a>
+        {% endfor %}
+        {% else %}
+        <p class="muted small">No version-confirmed KEV exposure in this dataset.</p>
+        {% endif %}
+
+        <h3 class="mini-title spaced">Advisories to validate <span class="muted normal">({{ advisories|length }}) · not counted</span></h3>
+        {% if advisories %}
+        {% for adv in advisories[:5] %}
+        <a class="list-item compact" href="{{ url_for('views.cve_detail', cve=adv.cve, tag=ds.tag) }}">
+          <span class="mono strong">{{ adv.cve }}</span>{{ sev_badge(adv.severity) }}
+          <span class="list-item-meta inline">{{ adv.name or adv.products }}</span>
+        </a>
+        {% endfor %}
+        {% if advisories|length > 5 %}
+        <p class="note small">+{{ advisories|length - 5 }} more on the <a href="{{ nav_url('views.cves') }}#advisories">KEV watchlist</a>.</p>
+        {% endif %}
+        {% else %}
+        <p class="muted small">No product-family KEV advisories need validation.</p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Change since previous scan</h2>
+          <div class="card-sub">
+            {% if drift and drift.available %}Compared with <span class="mono">{{ drift.previous_tag }}</span>{% else %}Snapshot comparison{% endif %}
+          </div>
+        </div>
+        <a class="link" href="{{ nav_url('views.drift') }}">Full report →</a>
+      </div>
+      <div class="card-pad">
+        {% if drift and drift.available %}
+        {% set c = drift.counts or {} %}
+        <div class="mini-stats">
+          <div><span>New findings</span><strong>{{ c.get('findings_added', 0) }}</strong></div>
+          <div><span>Resolved</span><strong>{{ c.get('findings_resolved', 0) }}</strong></div>
+          <div><span>Banner changes</span><strong>{{ c.get('service_changes', 0) }}</strong></div>
+          <div><span>New CVEs</span><strong>{{ c.get('cves_added', 0) }}</strong></div>
+          <div><span>Page changes</span><strong>{{ c.get('web_changes', 0) }}</strong></div>
+          <div><span>Takeover leads</span><strong>{{ c.get('takeover_findings', 0) }}</strong></div>
+        </div>
+        {% if drift.cve_comparison and not drift.cve_comparison.available %}
+        <p class="note small"><strong>CVE changes not compared:</strong> {{ drift.cve_comparison.reason }}</p>
+        {% endif %}
+        {% if drift.web_comparison and not drift.web_comparison.available %}
+        <p class="note small"><strong>Page changes not compared:</strong> {{ drift.web_comparison.reason }}</p>
+        {% endif %}
+        {% else %}
+        <p class="muted small">No drift file was found for this dataset. Rebuild the PDF report to create <span class="mono">snapshot_*.json</span> and <span class="mono">drift_*.json</span>.</p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Coverage &amp; caveats</h2>
+          <div class="card-sub">Not counted is not the same as safe</div>
+        </div>
+      </div>
+      <div class="card-pad">
+        <div class="coverage-line">
+          <span>Endpoints with a version-matched CVE</span>
+          <strong>{{ coverage.version_matched_endpoints }} / {{ coverage.endpoint_count }}</strong>
+        </div>
+        <div class="progress"><div class="progress-fill" style="width: {{ 100 - coverage.unmatched_pct }}%"></div></div>
+        <p class="small muted spaced-top">{{ coverage.unmatched_endpoints }} endpoint(s) ({{ coverage.unmatched_pct }}%) have no version-level NVD match.
+          {{ coverage.advisories }} KEV advisor{{ 'y' if coverage.advisories == 1 else 'ies' }} match the product family only and stay out of the confirmed counts.</p>
+        <div class="chip-row">
+          <span class="badge sev-low">{{ coverage.product_review_cves }} product-level review CVEs</span>
+          <span class="badge sev-high">{{ coverage.epss_high }} with EPSS ≥ {{ epss_high }}</span>
+          <span class="badge sev-info">{{ facts.findings_total }} raw finding rows</span>
+        </div>
+        <p class="note small">A clean stream or an empty table does not prove the absence of exposure. Verify coverage gaps with the asset owner before closing them.</p>
+      </div>
+    </section>
+  </div>
+</div>
+
+{% endblock %}

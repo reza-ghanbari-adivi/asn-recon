@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Audit log{% endblock %}
+{% block page_title %}Audit log{% endblock %}
+{% block page_subtitle %}Most recent {{ events|length }} event(s){% if query %} matching “{{ query }}”{% endif %}{% endblock %}
+{% block content %}
+
+<section class="card">
+  <form method="get" class="filters">
+    <div class="field grow">
+      <label for="q">Search</label>
+      <input class="input" id="q" name="q" type="search" value="{{ query }}" placeholder="Username, action or detail…">
+    </div>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Search</button>
+      <a class="btn btn-ghost" href="{{ url_for('admin.audit') }}">Reset</a>
+    </div>
+  </form>
+  {% if events %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Time (UTC)</th><th>User</th><th>Action</th><th>Detail</th><th>IP</th></tr></thead>
+      <tbody>
+        {% for e in events %}
+        <tr>
+          <td class="small mono muted">{{ (e.ts or '')[:19]|replace('T', ' ') }}</td>
+          <td class="strong">{{ e.username }}</td>
+          <td>
+            {% set a = e.action or '' %}
+            <span class="badge {{ 'sev-high' if 'failed' in a or 'locked' in a or 'deleted' in a or 'disabled' in a else ('sev-medium' if 'pending' in a or 'role' in a or 'settings' in a else 'sev-info') }}">{{ a }}</span>
+          </td>
+          <td class="small">{{ e.detail or '—' }}</td>
+          <td class="small mono muted">{{ e.ip or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No audit events{% if query %} match “{{ query }}”{% endif %}</div>
+    <div class="empty-text">Sign-ins, account changes and settings updates are recorded here.</div>
+  </div>
+  {% endif %}
+</section>
+
+{% endblock %}

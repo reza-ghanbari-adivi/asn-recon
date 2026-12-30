@@ -1,0 +1,276 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge with context %}
+{% block title %}Changes{% endblock %}
+{% block page_title %}Changes since previous scan{% endblock %}
+{% block page_subtitle %}
+{% if drift.available %}Compared {{ drift.current_tag }} with {{ drift.previous_tag }}{% else %}Snapshot comparison · {{ ds.tag }}{% endif %}
+{% endblock %}
+{% block content %}
+
+{% if not drift or not drift.available %}
+<section class="card">
+  <div class="empty">
+    <div class="empty-title">No comparison is available for this dataset</div>
+    <div class="empty-text">No previous snapshot was found for {{ ds.tag }}. Re-run the assessment with an earlier snapshot present, or rebuild the PDF report to create <span class="mono">snapshot_*.json</span> and <span class="mono">drift_*.json</span>.</div>
+  </div>
+</section>
+{% else %}
+{% set c = drift.counts or {} %}
+{% set cov = drift.coverage or {} %}
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Snapshot comparison</h2>
+      <div class="card-sub">Current <span class="mono">{{ drift.current_tag }}</span> · previous <span class="mono">{{ drift.previous_tag }}</span>{% if drift.captured_at %} · captured {{ drift.captured_at }}{% endif %}</div>
+    </div>
+  </div>
+  <div class="card-pad">
+    <div class="mini-stats six">
+      <div><span>Endpoints added</span><strong>{{ c.get('endpoints_added', 0) }}</strong></div>
+      <div><span>Endpoints removed</span><strong>{{ c.get('endpoints_removed', 0) }}</strong></div>
+      <div><span>Banner / service changes</span><strong>{{ c.get('service_changes', 0) }}</strong></div>
+      <div><span>Findings added</span><strong>{{ c.get('findings_added', 0) }}</strong></div>
+      <div><span>Findings resolved</span><strong>{{ c.get('findings_resolved', 0) }}</strong></div>
+      <div><span>Findings relabelled</span><strong>{{ c.get('findings_relabeled', 0) }}</strong></div>
+      <div><span>CVEs added</span><strong>{{ c.get('cves_added', 0) }}</strong></div>
+      <div><span>CVEs removed</span><strong>{{ c.get('cves_removed', 0) }}</strong></div>
+      <div><span>Page changes</span><strong>{{ c.get('web_changes', 0) }}</strong></div>
+      <div><span>Pages changed</span><strong>{{ c.get('web_endpoints_changed', 0) }}</strong></div>
+      <div><span>Takeover leads</span><strong>{{ c.get('takeover_findings', 0) }}</strong></div>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Collection coverage</h2><div class="card-sub">Steps that ran in each snapshot</div></div>
+  </div>
+  <div class="card-pad">
+    {% set prev_cov = cov.get('previous') or {} %}
+    {% set curr_cov = cov.get('current') or {} %}
+    <div class="chip-row">
+      {% for step in ['nvd', 'nmap', 'inventory', 'nuclei', 'dns', 'fingerprints', 'takeover'] %}
+      <span class="badge {{ 'badge-ok' if curr_cov.get(step) else 'sev-unknown' }}">{{ step }}: {{ 'ran' if curr_cov.get(step) else 'not run' }}</span>
+      {% endfor %}
+    </div>
+    {% if cov.get('added') %}
+    <p class="small spaced-top"><strong>New in current snapshot:</strong> {{ cov.get('added')|join(', ') }}. Previous snapshot had no data for these steps, so their comparisons are reported as not compared.</p>
+    {% endif %}
+    {% if cov.get('removed') %}
+    <p class="small"><strong>Missing from current snapshot:</strong> {{ cov.get('removed')|join(', ') }}.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Service &amp; banner changes</h2><div class="card-sub">{{ (drift.service_changes or [])|length }} changed field(s) on existing endpoints</div></div>
+  </div>
+  {% if drift.service_changes %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Endpoint</th><th>Field</th><th>Previous</th><th>Current</th></tr></thead>
+      <tbody>
+        {% for item in drift.service_changes %}
+        <tr>
+          <td class="mono">{{ item.get('endpoint') }}</td>
+          <td>{{ item.get('field') }}</td>
+          <td class="small muted">{{ item.get('previous') or '—' }}</td>
+          <td class="small strong">{{ item.get('current') or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<div class="empty"><div class="empty-title">No service or banner changes</div></div>{% endif %}
+</section>
+
+{% if drift.endpoints_added or drift.endpoints_removed %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Endpoint changes</h2><div class="card-sub">{{ (drift.endpoints_added or [])|length }} added · {{ (drift.endpoints_removed or [])|length }} removed</div></div>
+  </div>
+  <div class="card-pad split-2">
+    <div>
+      <h3 class="mini-title">Added</h3>
+      {% if drift.endpoints_added %}
+      <div class="chips">{% for ep in drift.endpoints_added %}<span class="chip mono">{{ ep }}</span>{% endfor %}</div>
+      {% else %}<p class="muted small">None.</p>{% endif %}
+    </div>
+    <div>
+      <h3 class="mini-title">Removed</h3>
+      {% if drift.endpoints_removed %}
+      <div class="chips">{% for ep in drift.endpoints_removed %}<span class="chip mono">{{ ep }}</span>{% endfor %}</div>
+      {% else %}<p class="muted small">None.</p>{% endif %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Findings added</h2><div class="card-sub">{{ (drift.findings_added or [])|length }} new finding row(s) compared with the previous snapshot</div></div>
+  </div>
+  {% if drift.findings_added %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Severity</th><th>Endpoint</th><th>Category</th><th>Finding</th><th>Evidence</th></tr></thead>
+      <tbody>
+        {% for item in drift.findings_added %}
+        <tr>
+          <td>{{ sev_badge(item.get('severity')) }}</td>
+          <td class="mono">{{ item.get('endpoint') or item.get('ip') }}</td>
+          <td>{{ item.get('category') or '—' }}</td>
+          <td>
+            <div class="strong">{{ item.get('finding') }}</div>
+            {% if item.get('raw_finding') and item.get('raw_finding') != item.get('finding') %}<div class="small muted">Raw: {{ item.get('raw_finding') }}</div>{% endif %}
+          </td>
+          <td class="small muted">{{ item.get('evidence') or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<div class="empty"><div class="empty-title">No new findings</div><div class="empty-text">No finding rows were added since the previous snapshot.</div></div>{% endif %}
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Findings resolved</h2><div class="card-sub">{{ (drift.findings_resolved or [])|length }} finding row(s) present previously but no longer observed</div></div>
+  </div>
+  {% if drift.findings_resolved %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Severity</th><th>Endpoint</th><th>Category</th><th>Finding</th><th>Evidence</th></tr></thead>
+      <tbody>
+        {% for item in drift.findings_resolved %}
+        <tr>
+          <td>{{ sev_badge(item.get('severity')) }}</td>
+          <td class="mono">{{ item.get('endpoint') or item.get('ip') }}</td>
+          <td>{{ item.get('category') or '—' }}</td>
+          <td>{{ item.get('finding') }}</td>
+          <td class="small muted">{{ item.get('evidence') or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<div class="empty"><div class="empty-title">No resolved findings</div><div class="empty-text">No finding rows disappeared between the two snapshots.</div></div>{% endif %}
+</section>
+
+{% if drift.findings_relabeled %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Findings relabelled</h2><div class="card-sub">{{ drift.findings_relabeled|length }} finding(s) kept the same key but changed label — usually a taxonomy update, not a new issue</div></div>
+  </div>
+  <details class="expand-block">
+    <summary>Show relabelled findings</summary>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Endpoint</th><th>Finding</th><th>Previous label</th><th>Current label</th></tr></thead>
+        <tbody>
+          {% for item in drift.findings_relabeled %}
+          <tr>
+            <td class="mono">{{ item.get('endpoint') }}</td>
+            <td class="small">{{ item.get('finding') }}</td>
+            <td class="small muted">{{ item.get('previous') }}</td>
+            <td class="small strong">{{ item.get('current') }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">CVE comparison</h2><div class="card-sub">Version-confirmed NVD matches added or removed</div></div>
+  </div>
+  {% set cc = drift.cve_comparison or {} %}
+  <div class="card-pad">
+    {% if cc.get('available') %}
+      {% if cc.get('added') or cc.get('removed') %}
+      <div class="split-2">
+        <div>
+          <h3 class="mini-title">Added ({{ (cc.get('added') or [])|length }})</h3>
+          {% if cc.get('added') %}<div class="chips">{% for cve in cc.get('added') %}<a class="chip mono" href="{{ url_for('views.cve_detail', cve=cve, tag=ds.tag) }}">{{ cve }}</a>{% endfor %}</div>{% else %}<p class="muted small">None.</p>{% endif %}
+        </div>
+        <div>
+          <h3 class="mini-title">Removed ({{ (cc.get('removed') or [])|length }})</h3>
+          {% if cc.get('removed') %}<div class="chips">{% for cve in cc.get('removed') %}<span class="chip mono">{{ cve }}</span>{% endfor %}</div>{% else %}<p class="muted small">None.</p>{% endif %}
+        </div>
+      </div>
+      {% else %}
+      <p class="muted small">No CVEs were added or removed between the two snapshots.</p>
+      {% endif %}
+    {% else %}
+    <div class="callout callout-info"><span><strong>Not compared:</strong> {{ cc.get('reason') or 'One of the snapshots has no NVD data.' }}</span></div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Page fingerprint comparison</h2><div class="card-sub">Title, status or body hash changes on captured endpoints</div></div>
+  </div>
+  {% set wc = drift.web_comparison or {} %}
+  <div class="card-pad">
+    {% if wc.get('available') %}
+      {% if wc.get('changes') %}
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>Endpoint</th><th>Field</th><th>Previous</th><th>Current</th></tr></thead>
+          <tbody>
+            {% for item in wc.get('changes') %}
+            <tr>
+              <td class="mono">{{ item.get('endpoint') or item.get('ip') }}</td>
+              <td>{{ item.get('field') }}</td>
+              <td class="small muted">{{ item.get('previous') or '—' }}</td>
+              <td class="small strong">{{ item.get('current') or '—' }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="muted small">No captured page changes between the two snapshots.</p>
+      {% endif %}
+    {% else %}
+    <div class="callout callout-info"><span><strong>Not compared:</strong> {{ wc.get('reason') or 'One of the snapshots has no page fingerprint data.' }}</span></div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Takeover screening comparison</h2><div class="card-sub">Dangling CNAME leads added or resolved</div></div>
+  </div>
+  {% set tc = drift.takeover or {} %}
+  <div class="card-pad">
+    {% if tc.get('available') %}
+      {% if tc.get('findings') or tc.get('added') or tc.get('resolved') %}
+      <div class="split-3">
+        <div><h3 class="mini-title">Current leads ({{ (tc.get('findings') or [])|length }})</h3>
+          {% if tc.get('findings') %}<div class="chips">{% for item in tc.get('findings') %}<span class="chip mono">{{ item if item is string else item.get('Hostname', item) }}</span>{% endfor %}</div>{% else %}<p class="muted small">None.</p>{% endif %}
+        </div>
+        <div><h3 class="mini-title">Added ({{ (tc.get('added') or [])|length }})</h3>
+          {% if tc.get('added') %}<div class="chips">{% for item in tc.get('added') %}<span class="chip mono">{{ item if item is string else item.get('Hostname', item) }}</span>{% endfor %}</div>{% else %}<p class="muted small">None.</p>{% endif %}
+        </div>
+        <div><h3 class="mini-title">Resolved ({{ (tc.get('resolved') or [])|length }})</h3>
+          {% if tc.get('resolved') %}<div class="chips">{% for item in tc.get('resolved') %}<span class="chip mono">{{ item if item is string else item.get('Hostname', item) }}</span>{% endfor %}</div>{% else %}<p class="muted small">None.</p>{% endif %}
+        </div>
+      </div>
+      {% else %}
+      <p class="muted small">No takeover leads were added or resolved between the two snapshots.</p>
+      {% endif %}
+    {% else %}
+    <div class="callout callout-info"><span><strong>Not compared:</strong> Takeover screening did not run in both snapshots.</span></div>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+
+{% endblock %}

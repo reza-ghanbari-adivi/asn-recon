@@ -170,6 +170,65 @@ On Windows you can instead use Task Scheduler to run:
 
     wsl.exe -d kali-linux -- bash -lc "cd ~/asn-recon-github && REPORT_EXPORT_DIR=/mnt/c/PHD/asn-recon-AS62367 ./monthly_report.sh"
 
+## Local web dashboard
+
+The repository also includes a self-hosted dashboard over the reports the CLI already writes. It runs on Flask, binds to `127.0.0.1` by default, and needs no external services, CDN or OAuth provider. Nothing in it performs scanning; it only reads `reports/` and refuses any dataset that fails the same scope check as the PDF report.
+
+Start it from the project root:
+
+    .venv/bin/pip install -r requirements.txt
+    .venv/bin/python -m webapp
+    # http://127.0.0.1:5000/  (use --port or ASN_RECON_WEB_PORT to change)
+
+On Windows, open the same address in a browser while the WSL process is running (WSL forwards `localhost` automatically). Keep the process in the foreground and press Ctrl+C to stop it.
+
+**Accounts and roles**
+
+- Open `/register` and create the first account. The first registered user becomes an active **administrator**; this is the only way to bootstrap the app.
+- Later registrations are normal users. By default they are created **pending** and cannot sign in until an administrator approves them from `/admin/users`.
+- Administrators can approve, disable, re-enable, promote/demote and delete users, change the site name, allow or close registration, turn approval on or off, and search the audit log. An administrator cannot disable, delete or demote their own account, and the last active administrator is never removed.
+- Any signed-in user can change their own password from `/account`.
+- Passwords need at least 10 characters with at least one letter and one number, are stored only as Werkzeug hashes (scrypt/PBKDF2), and are never logged. Five consecutive failures lock an account for 5 minutes.
+- Sessions use an `HttpOnly`, `SameSite=Lax` cookie, are rotated on login, and are invalidated on the next request if the account is disabled or deleted. Every state-changing request is POST with a per-session CSRF token; logout is POST-only.
+- The database lives in `state/webapp.db` and the generated secret in `state/webapp_secret.key` (or set `ASN_RECON_WEB_SECRET`). Both are git-ignored. Back up `state/webapp.db` if you want to keep accounts; delete it to start over. Use `python -m webapp --debug` only for local troubleshooting, never on an untrusted network.
+
+**Pages**
+
+| Path | What it shows |
+| --- | --- |
+| `/` | Security overview: risk rating and driver, host/endpoint counts, severity breakdown, confirmed KEV CVEs, EPSS-high CVEs, advisories to validate, priority issues and PDF download |
+| `/assets` | Host inventory with search, severity and named-host filters; `/asset/<ip>` shows DNS names, technologies, open ports, findings and merged CVEs for one host |
+| `/ports` | Endpoint/service table with search, service and severity filters |
+| `/findings` | Grouped issues and raw observed findings with separate search/severity/category filters |
+| `/cves` | Version-matched CVEs, product-level review CVEs and the KEV advisory watchlist, with KEV, EPSS, severity and text filters; `/cve/<CVE>` shows evidence, affected endpoints, references and remediation guidance |
+| `/takeover` | DNS-only takeover screening results and coverage |
+| `/fingerprints` | Captured HTTP(S) page fingerprints with scheme and search filters |
+| `/drift` | Change since the previous snapshot (endpoints, findings, banners, CVEs, fingerprints, takeover) |
+| `/report.pdf` | Downloads the latest PDF report for the selected tag (404 if it has not been generated) |
+| `/account` | Change your own password |
+| `/admin/users`, `/admin/settings`, `/admin/audit` | Administrator-only user management, site/registration settings and searchable audit log |
+
+Every page carries the dataset selector (newest tag first for the configured ASN); `?tag=AS64500_20260115_120000` selects an older snapshot, and links keep the selection. Missing optional artefacts (no PDF yet, no takeover run, no drift baseline, no fingerprints) render an explicit empty state rather than an error. Verified counts stay separate from product-level or advisory rows everywhere: "not counted" is never shown as safe.
+
+**Configuration**
+
+Environment variables can be set in the shell or in `.env` (see `.env.example`); real environment variables win over `.env`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ASN_RECON_ASN` | `AS62367` | ASN whose dataset tags are listed |
+| `ASN_RECON_CIDRS` | `87.107.134.0/23,87.107.145.0/24` | Authorized prefixes; any scan/findings/matches/ports/Nuclei/Nmap/NVD/inventory/fingerprint row outside them makes the whole dataset fail with a scope error |
+| `ASN_RECON_REPORTS_DIR` | `reports` | Folder with the CLI output files |
+| `ASN_RECON_WEB_DB` | `state/webapp.db` | SQLite database for users, settings and audit log |
+| `ASN_RECON_WEB_SECRET` | generated in `state/webapp_secret.key` | Flask session signing secret |
+| `ASN_RECON_WEB_PORT` | `5000` | Listen port (bind address is still `127.0.0.1`) |
+
+**Tests**
+
+`tests/test_webapp.py` covers registration, approval, login lockout, disabled sessions, CSRF, logout, password changes, admin permissions and self-protection, settings, audit search, every page and filter, tag selection, dataset scope rejection and the missing-dataset error. It uses synthetic fixtures only and runs as part of:
+
+    .venv/bin/python -m unittest discover -s tests -q
+
 ## Findings vs vulnerability candidates
 
 The PDF merges both into one issue list so you do not need to know the difference:

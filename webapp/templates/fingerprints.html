@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pagination, status_badge with context %}
+{% block title %}Page fingerprints{% endblock %}
+{% block page_title %}Page fingerprints{% endblock %}
+{% block page_subtitle %}{{ total }} of {{ all_total }} captured response(s) · {{ ds.tag }}{% endblock %}
+{% block content %}
+<section class="card">
+  <form method="get" class="filters">
+    {% if current_tag %}<input type="hidden" name="tag" value="{{ current_tag }}">{% endif %}
+    <div class="field grow">
+      <label for="q">Search</label>
+      <input class="input" id="q" name="q" type="search" value="{{ q }}" placeholder="IP, title, server, content type…">
+    </div>
+    <div class="field">
+      <label for="scheme">Scheme</label>
+      <select class="input" id="scheme" name="scheme">
+        <option value="">Any</option>
+        {% for s in schemes %}<option value="{{ s }}" {% if scheme == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Apply</button>
+      <a class="btn btn-ghost" href="{{ nav_url('views.fingerprints') }}">Reset</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Endpoint</th><th>Status</th><th>Title</th><th>Server</th>
+          <th>Content type</th><th class="num">Body length</th><th>Captured</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>
+            <a class="mono strong" href="{{ url_for('views.asset_detail', ip=row.get('IP'), tag=ds.tag) }}">{{ row.get('IP') }}:{{ row.get('Port') }}</a>
+            <div class="small muted">{{ row.get('Scheme') }} · {{ row.get('Service') or '—' }} · {{ row.get('Protocol') or 'tcp' }}</div>
+          </td>
+          <td>{{ status_badge(row.get('Status')) }}</td>
+          <td>{{ row.get('Title') or '—' }}</td>
+          <td class="small">
+            {{ row.get('Server') or '—' }}
+            {% if row.get('Powered_By') %}<div class="muted">X-Powered-By: {{ row.get('Powered_By') }}</div>{% endif %}
+          </td>
+          <td class="small">{{ row.get('Content_Type') or '—' }}</td>
+          <td class="num mono">{{ row.get('Body_Length') or '0' }}</td>
+          <td class="small muted">{{ (row.get('Captured_At') or '')[:19]|replace('T', ' ') }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ pagination(meta) }}
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No page fingerprints match these filters</div>
+    <div class="empty-text">
+      {% if ran %}Try a different search term or reset the filters.{% else %}The fingerprinting step did not run for this dataset.{% endif %}
+    </div>
+  </div>
+  {% endif %}
+  <div class="card-foot-note">
+    <strong>Privacy:</strong> only metadata from the existing GET / response is stored here. Page bodies are not kept; the baseline is a SHA-256 hash used for drift detection.
+  </div>
+</section>
+{% endblock %}

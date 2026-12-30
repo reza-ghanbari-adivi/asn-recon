@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block page_title %}Settings{% endblock %}
+{% block page_subtitle %}Registration, approvals and site identity · stored in {{ db_label }}{% endblock %}
+{% block content %}
+
+<div class="grid grid-main-tight">
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Access &amp; registration</h2>
+        <div class="card-sub">Controls how new local accounts are created and approved</div>
+      </div>
+    </div>
+    <form method="post" class="form card-pad" action="{{ url_for('admin.settings') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label for="site_name">Site name</label>
+        <input class="input" id="site_name" name="site_name" type="text" value="{{ values.site_name }}" required maxlength="60">
+        <div class="hint">Shown in the sidebar, page titles and sign-in screen.</div>
+      </div>
+      <div class="toggle-row">
+        <label class="toggle">
+          <input type="checkbox" name="allow_registration" value="1" {% if values.allow_registration == '1' %}checked{% endif %}>
+          <span class="toggle-track"></span>
+          <span class="toggle-text">
+            <strong>Allow new registrations</strong>
+            <em>When off, the registration page is closed and only existing accounts can sign in.</em>
+          </span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <label class="toggle">
+          <input type="checkbox" name="require_approval" value="1" {% if values.require_approval == '1' %}checked{% endif %}>
+          <span class="toggle-track"></span>
+          <span class="toggle-text">
+            <strong>Require administrator approval</strong>
+            <em>New accounts stay pending and cannot sign in until an administrator approves them. The very first account always becomes an active administrator.</em>
+          </span>
+        </label>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">Save settings</button>
+        <a class="btn btn-ghost" href="{{ url_for('admin.users') }}">Back to users</a>
+      </div>
+    </form>
+  </section>
+
+  <div class="col-stack">
+    <section class="card">
+      <div class="card-header"><div><h2 class="card-title">Pending approvals</h2></div></div>
+      <div class="card-pad">
+        {% if pending_count %}
+        <p><strong>{{ pending_count }}</strong> account(s) are waiting for approval.</p>
+        <a class="btn btn-outline btn-sm" href="{{ url_for('admin.users') }}">Review users →</a>
+        {% else %}
+        <p class="muted small">No accounts are waiting for approval.</p>
+        {% endif %}
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-header"><div><h2 class="card-title">Runtime configuration</h2></div></div>
+      <div class="card-pad">
+        <p class="small muted">The scan scope, reports directory, bind address and secret key come from environment variables and are deliberately not editable in the browser.</p>
+        <dl class="kv">
+          <dt>ASN_RECON_ASN</dt><dd>Autonomous system shown in the dashboard</dd>
+          <dt>ASN_RECON_CIDRS</dt><dd>Strict in-scope prefixes used for the scope check</dd>
+          <dt>ASN_RECON_REPORTS_DIR</dt><dd>Directory holding the CLI report artefacts</dd>
+          <dt>ASN_RECON_WEB_SECRET</dt><dd>Session signing key (generated in <span class="mono">state/</span> when unset)</dd>
+        </dl>
+      </div>
+    </section>
+  </div>
+</div>
+
+{% endblock %}

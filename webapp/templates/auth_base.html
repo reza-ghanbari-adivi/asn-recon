@@ -1,0 +1,38 @@
+{% from "_icons.html" import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{% block title %}{% endblock %} · {{ site_name }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="auth-body">
+<div class="auth-shell">
+  <aside class="auth-aside">
+    <div class="auth-brand">
+      <span class="brand-mark">{{ icon('shield', 20) }}</span>
+      <strong>{{ site_name }}</strong>
+    </div>
+    <div class="auth-pitch">
+      <span class="eyebrow light">External attack surface</span>
+      <h1>One console for hosts, findings, CVEs and change.</h1>
+      <p>A local, read-only view of the assessment datasets produced by the ASN Recon CLI.</p>
+      <ul class="auth-points">
+        <li>{{ icon('check', 16) }}<span>Hosts, open ports and grouped findings</span></li>
+        <li>{{ icon('check', 16) }}<span>Version-matched CVEs, KEV watchlist and EPSS</span></li>
+        <li>{{ icon('check', 16) }}<span>Subdomain takeover leads, page fingerprints and drift</span></li>
+      </ul>
+    </div>
+    <div class="auth-foot">Confidential · Authorized use only</div>
+  </aside>
+  <main class="auth-main">
+    <div class="auth-panel">
+      {% include "_flash.html" %}
+      {% block content %}{% endblock %}
+    </div>
+  </main>
+</div>
+</body>
+</html>

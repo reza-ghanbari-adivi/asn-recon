@@ -1,0 +1,229 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge, status_badge, kev_badge, epss_cell with context %}
+{% from "_icons.html" import icon %}
+{% block title %}{{ ip }}{% endblock %}
+{% block page_title %}Host {{ ip }}{% endblock %}
+{% block page_subtitle %}{{ host.ports|length }} open port(s) · {{ host.findings|length }} finding row(s) · {{ version_cves|length }} version-matched CVE(s) · {{ ds.tag }}{% endblock %}
+{% block content %}
+
+<div class="back-row">
+  <a class="link back-link" href="{{ nav_url('views.assets') }}">{{ icon('arrow-left', 15) }} All hosts</a>
+</div>
+
+<section class="card asset-head">
+  <div class="card-pad">
+    <div class="asset-head-top">
+      <div>
+        <div class="asset-ip mono">{{ ip }}</div>
+        <div class="asset-sub">{{ ds.scope_text }} · Dataset {{ ds.tag }}</div>
+      </div>
+      <div class="asset-badges">
+        {{ sev_badge(worst) }}
+        <span class="badge sev-info">Risk score {{ host.score }}</span>
+      </div>
+    </div>
+    <div class="asset-lists">
+      <div>
+        <div class="mini-title">DNS names</div>
+        {% if host.names %}
+        <div class="chips">
+          {% for name in host.names[:8] %}<span class="chip">{{ name }}</span>{% endfor %}
+          {% if host.names|length > 8 %}<span class="chip subtle">+{{ host.names|length - 8 }} more</span>{% endif %}
+        </div>
+        {% else %}<span class="muted small">No DNS names observed for this address.</span>{% endif %}
+      </div>
+      <div>
+        <div class="mini-title">Observed technologies</div>
+        {% if host.technologies %}
+        <div class="chips">
+          {% for tech in host.technologies|sort %}<span class="chip">{{ tech }}</span>{% endfor %}
+        </div>
+        {% else %}<span class="muted small">No product/version banner recorded.</span>{% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Open ports &amp; services</h2><div class="card-sub">Read-only service/banner observation from the scan report</div></div>
+  </div>
+  {% if port_rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Port</th><th>Protocol</th><th>Service</th><th>Product</th><th>Version</th><th>Extra</th></tr></thead>
+      <tbody>
+        {% for row in port_rows %}
+        <tr>
+          <td class="mono strong">{{ row.get('Port') }}</td>
+          <td>{{ row.get('Protocol') or '—' }}</td>
+          <td>{{ row.get('Service') or '—' }}</td>
+          <td>{{ row.get('Product') or '—' }}</td>
+          <td>{{ row.get('Version') or '—' }}</td>
+          <td class="muted small">{{ row.get('Extra') or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<div class="empty"><div class="empty-title">No service rows</div></div>{% endif %}
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Observed findings</h2><div class="card-sub">{{ findings|length }} finding row(s) on this host</div></div>
+    <a class="link" href="{{ nav_url('views.findings') }}">All findings →</a>
+  </div>
+  {% if findings %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Severity</th><th>Port</th><th>Category</th><th>Finding &amp; evidence</th><th>Recommendation</th></tr></thead>
+      <tbody>
+        {% for row in findings %}
+        <tr>
+          <td>{{ sev_badge(row.get('Severity')) }}</td>
+          <td class="mono">{{ row.get('Port') or '—' }}</td>
+          <td>{{ row.get('Category') or '—' }}</td>
+          <td>
+            <div class="strong">{{ row.get('Finding') }}</div>
+            {% if row.get('Evidence') %}<div class="evidence small muted">{{ row.get('Evidence') }}</div>{% endif %}
+          </td>
+          <td class="small">{{ row.get('Recommendation') or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<div class="empty"><div class="empty-title">No observed findings on this host</div></div>{% endif %}
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Version-matched CVEs</h2><div class="card-sub">Exact product/version matches from NVD · {{ version_cves|length }} unique CVE(s)</div></div>
+    <a class="link" href="{{ nav_url('views.cves') }}">All CVEs →</a>
+  </div>
+  {% if version_cves %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>CVE</th><th>Severity</th><th>CVSS</th><th>EPSS</th><th>KEV</th><th>Product / version</th><th>Port</th></tr></thead>
+      <tbody>
+        {% for cve in version_cves %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.cve_detail', cve=cve.cve, tag=ds.tag) }}">{{ cve.cve }}</a></td>
+          <td>{{ sev_badge(cve.severity) }}</td>
+          <td class="mono">{{ '%.1f'|format(cve.cvss) }}</td>
+          <td>{{ epss_cell(cve.epss, cve.epss_percentile) }}</td>
+          <td>{{ kev_badge(cve.kev) }}</td>
+          <td>{{ cve.products or '—' }}{% if cve.versions %} <span class="mono muted">v{{ cve.versions }}</span>{% endif %}</td>
+          <td class="mono">{{ cve.ports or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<div class="empty"><div class="empty-title">No version-matched CVEs</div><div class="empty-text">No NVD version-level match was recorded for this host; this does not prove the services are unaffected.</div></div>{% endif %}
+</section>
+
+{% if advisories %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">KEV advisories requiring validation</h2><div class="card-sub">Product-family matches only · not counted as confirmed</div></div>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>CVE</th><th>Severity</th><th>Name</th><th>Applicability</th></tr></thead>
+      <tbody>
+        {% for adv in advisories %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.cve_detail', cve=adv.cve, tag=ds.tag) }}">{{ adv.cve }}</a></td>
+          <td>{{ sev_badge(adv.severity) }}</td>
+          <td>{{ adv.name or adv.products }}<div class="small muted">{{ adv.reason }}</div></td>
+          <td>{{ adv.applicability }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if product_cves %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Product-level review CVEs</h2><div class="card-sub">Fallback CPE match without a version conclusion · {{ product_cves|length }} CVE(s) · not counted</div></div>
+  </div>
+  <details class="expand-block">
+    <summary>Show product-level review rows</summary>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>CVE</th><th>Severity</th><th>CVSS</th><th>EPSS</th><th>KEV</th><th>Product / version</th></tr></thead>
+        <tbody>
+          {% for cve in product_cves %}
+          <tr>
+            <td><a class="mono strong" href="{{ url_for('views.cve_detail', cve=cve.cve, tag=ds.tag) }}">{{ cve.cve }}</a></td>
+            <td>{{ sev_badge(cve.severity) }}</td>
+            <td class="mono">{{ '%.1f'|format(cve.cvss) }}</td>
+            <td>{{ epss_cell(cve.epss, cve.epss_percentile) }}</td>
+            <td>{{ kev_badge(cve.kev) }}</td>
+            <td>{{ cve.products or '—' }}{% if cve.versions %} <span class="mono muted">v{{ cve.versions }}</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+{% endif %}
+
+{% if fingerprints %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Page fingerprints</h2><div class="card-sub">Captured from the existing GET / response; page bodies are not stored</div></div>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Endpoint</th><th>Status</th><th>Title</th><th>Server</th><th>Content type</th><th class="num">Body length</th><th>Captured</th></tr></thead>
+      <tbody>
+        {% for row in fingerprints %}
+        <tr>
+          <td><span class="mono strong">{{ row.get('Scheme') }}://{{ row.get('Port') }}</span></td>
+          <td>{{ status_badge(row.get('Status')) }}</td>
+          <td>{{ row.get('Title') or '—' }}</td>
+          <td class="small">{{ row.get('Server') or '—' }}{% if row.get('Powered_By') %}<div class="muted">X-Powered-By: {{ row.get('Powered_By') }}</div>{% endif %}</td>
+          <td class="small">{{ row.get('Content_Type') or '—' }}</td>
+          <td class="num mono">{{ row.get('Body_Length') or '0' }}</td>
+          <td class="small muted">{{ (row.get('Captured_At') or '')[:19]|replace('T', ' ') }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if nmap_rows %}
+<section class="card">
+  <div class="card-header">
+    <div><h2 class="card-title">Nmap NSE results</h2><div class="card-sub">{{ nmap_rows|length }} row(s) retained after triage</div></div>
+  </div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Port</th><th>Script</th><th>Severity</th><th>Confidence</th><th>CVEs</th><th>Output</th></tr></thead>
+      <tbody>
+        {% for row in nmap_rows %}
+        <tr>
+          <td class="mono">{{ row.get('Port') }}</td>
+          <td>{{ row.get('Script_ID') }}</td>
+          <td>{{ sev_badge(row.get('Severity')) }}</td>
+          <td class="small">{{ row.get('Confidence') or '—' }}</td>
+          <td class="mono small">{{ row.get('CVEs') or '—' }}</td>
+          <td class="small muted evidence">{{ row.get('Output') or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% endblock %}

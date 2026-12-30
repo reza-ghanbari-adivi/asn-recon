@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge, pagination with context %}
+{% block title %}Findings{% endblock %}
+{% block page_title %}Findings{% endblock %}
+{% block page_subtitle %}Grouped observed issues and raw finding rows · {{ ds.tag }}{% endblock %}
+{% block content %}
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Grouped issues</h2>
+      <div class="card-sub">{{ issue_rows|length }} of {{ issues_total }} issue(s) match · observed exposure, configuration and version-confirmed groups</div>
+    </div>
+  </div>
+  <form method="get" class="filters">
+    {% if current_tag %}<input type="hidden" name="tag" value="{{ current_tag }}">{% endif %}
+    <div class="field grow">
+      <label for="iq">Search</label>
+      <input class="input" id="iq" name="iq" type="search" value="{{ iq }}" placeholder="Title, endpoint or detail…">
+    </div>
+    <div class="field">
+      <label for="isev">Severity</label>
+      <select class="input" id="isev" name="isev">
+        <option value="">Any</option>
+        {% for s in severities %}<option value="{{ s }}" {% if isev == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="ikind">Kind</label>
+      <select class="input" id="ikind" name="ikind">
+        <option value="">Any</option>
+        {% for k in kinds %}<option value="{{ k }}" {% if ikind == k %}selected{% endif %}>{{ k }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Apply</button>
+      <a class="btn btn-ghost" href="{{ nav_url('views.findings') }}">Reset</a>
+    </div>
+  </form>
+  {% if issue_rows %}
+  <div class="issue-list">
+    {% for item in issue_rows %}
+    <article class="issue">
+      <div class="issue-head">
+        <div class="issue-badges">
+          {{ sev_badge(item.severity) }}
+          <span class="badge kind-badge">{{ item.kind }}</span>
+        </div>
+        <h3 class="issue-title">{{ item.title }}</h3>
+        <div class="issue-meta">{{ item.endpoint_count }} endpoint(s)</div>
+      </div>
+      {% if item.detail %}<p class="issue-detail">{{ item.detail }}</p>{% endif %}
+      {% if item.action %}<p class="issue-action"><strong>Recommended action:</strong> {{ item.action }}</p>{% endif %}
+      {% if item.endpoints %}
+      <details class="expand">
+        <summary>Affected endpoints ({{ item.endpoints|length }})</summary>
+        <div class="chips spaced-top">
+          {% for ep in item.endpoints %}<span class="chip mono">{{ ep }}</span>{% endfor %}
+        </div>
+      </details>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No grouped issues match these filters</div>
+    <div class="empty-text">Try a different search term, severity or kind.</div>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Raw observed findings</h2>
+      <div class="card-sub">{{ raw_total }} of {{ raw_all }} finding row(s) match · direct read-only probe results</div>
+    </div>
+  </div>
+  <form method="get" class="filters">
+    {% if current_tag %}<input type="hidden" name="tag" value="{{ current_tag }}">{% endif %}
+    <div class="field grow">
+      <label for="fq">Search</label>
+      <input class="input" id="fq" name="fq" type="search" value="{{ fq }}" placeholder="IP, port, finding, evidence…">
+    </div>
+    <div class="field">
+      <label for="fsev">Severity</label>
+      <select class="input" id="fsev" name="fsev">
+        <option value="">Any</option>
+        {% for s in severities %}<option value="{{ s }}" {% if fsev == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="fcat">Category</label>
+      <select class="input" id="fcat" name="fcat">
+        <option value="">Any</option>
+        {% for c in categories %}<option value="{{ c }}" {% if fcat == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Apply</button>
+      <a class="btn btn-ghost" href="{{ nav_url('views.findings') }}">Reset</a>
+    </div>
+  </form>
+  {% if raw_rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>Severity</th><th>Endpoint</th><th>Category</th><th>Finding &amp; evidence</th><th>Recommendation</th></tr>
+      </thead>
+      <tbody>
+        {% for row in raw_rows %}
+        <tr>
+          <td>{{ sev_badge(row.get('Severity')) }}</td>
+          <td><a class="mono strong" href="{{ url_for('views.asset_detail', ip=row.get('IP'), tag=ds.tag) }}">{{ row.get('IP') }}{% if row.get('Port') %}:{{ row.get('Port') }}{% endif %}</a></td>
+          <td>{{ row.get('Category') or '—' }}</td>
+          <td>
+            <div class="strong">{{ row.get('Finding') }}</div>
+            {% if row.get('Evidence') %}<div class="evidence small muted">{{ row.get('Evidence') }}</div>{% endif %}
+          </td>
+          <td class="small">{{ row.get('Recommendation') or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ pagination(meta) }}
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No raw findings match these filters</div>
+    <div class="empty-text">Try a different search term, severity or category.</div>
+  </div>
+  {% endif %}
+</section>
+
+{% endblock %}

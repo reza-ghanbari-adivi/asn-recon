@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev_badge, pagination, epss_cell, kev_badge with context %}
+{% block title %}Vulnerabilities &amp; CVEs{% endblock %}
+{% block page_title %}Vulnerabilities &amp; CVEs{% endblock %}
+{% block page_subtitle %}NVD version matches, product-level review and CISA KEV watchlist · {{ ds.tag }}{% endblock %}
+{% block content %}
+
+<section class="grid grid-4 stat-grid">
+  <div class="card stat">
+    <span class="stat-label">Version-matched CVEs</span>
+    <span class="stat-value">{{ version_count }}</span>
+    <span class="stat-sub">{{ ds.version_by_sev.get('Critical', 0) }} Critical · {{ ds.version_by_sev.get('High', 0) }} High</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Product-level review</span>
+    <span class="stat-value">{{ product_count }}</span>
+    <span class="stat-sub">Fallback CPE match · not counted</span>
+  </div>
+  <div class="card stat stat-danger">
+    <span class="stat-label">Version-confirmed KEV</span>
+    <span class="stat-value">{{ kev_cves|length }}</span>
+    <span class="stat-sub">Exploited in the wild (CISA KEV)</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">EPSS ≥ {{ epss_high }}</span>
+    <span class="stat-value">{{ coverage.epss_high }}</span>
+    <span class="stat-sub">{{ coverage.unmatched_endpoints }} / {{ coverage.endpoint_count }} endpoints unmatched by version</span>
+  </div>
+</section>
+
+<section class="card" id="kev">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Version-confirmed CISA KEV</h2>
+      <div class="card-sub">Product and version matched a KEV entry at version level</div>
+    </div>
+  </div>
+  {% if kev_cves %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>CVE</th><th>Severity</th><th>CVSS</th><th>EPSS</th><th>KEV</th><th class="num">Endpoints</th><th>Products</th></tr></thead>
+      <tbody>
+        {% for cve in kev_cves %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.cve_detail', cve=cve.cve, tag=ds.tag) }}">{{ cve.cve }}</a></td>
+          <td>{{ sev_badge(cve.severity) }}</td>
+          <td class="mono">{{ '%.1f'|format(cve.cvss) }}</td>
+          <td>{{ epss_cell(cve.epss, cve.epss_percentile) }}</td>
+          <td>{{ kev_badge(cve.kev) }}</td>
+          <td class="num">{{ cve.endpoint_count }}</td>
+          <td>{{ cve.products|join(', ') }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No version-confirmed KEV exposure</div>
+    <div class="empty-text">No version-level match against the CISA KEV catalogue was recorded for this dataset.</div>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card" id="advisories">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">KEV advisory watchlist</h2>
+      <div class="card-sub">Product-family matches requiring validation · not counted as confirmed exposure</div>
+    </div>
+  </div>
+  {% if advisories %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>CVE</th><th>Severity</th><th>Advisory</th><th>Products</th><th>Why it needs validation</th></tr></thead>
+      <tbody>
+        {% for adv in advisories %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.cve_detail', cve=adv.cve, tag=ds.tag) }}">{{ adv.cve }}</a></td>
+          <td>{{ sev_badge(adv.severity) }}</td>
+          <td>
+            <div class="strong">{{ adv.name or adv.cve }}</div>
+            <div class="small muted">{{ adv.applicability }}{% if adv.date_added %} · added {{ adv.date_added }}{% endif %}</div>
+          </td>
+          <td class="small">{{ adv.products or '—' }}{% if adv.kev_products %}<div class="muted">KEV product: {{ adv.kev_products }}</div>{% endif %}</td>
+          <td class="small">{{ adv.reason or 'The exact build or patch level is not visible from the Internet.' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No advisories on the watchlist</div>
+    <div class="empty-text">No product-family KEV advisories matched the observed technology stack.</div>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">NVD vulnerabilities</h2>
+      <div class="card-sub">{{ filtered_total }} matching row(s) · {{ ds.tag }}</div>
+    </div>
+  </div>
+  <div class="tab-row">
+    <a class="tab {{ 'active' if view == 'version' }}" href="{{ url_for('views.cves', view='version', tag=ds.tag) }}">Version-matched <span class="tab-count">{{ version_count }}</span></a>
+    <a class="tab {{ 'active' if view == 'product' }}" href="{{ url_for('views.cves', view='product', tag=ds.tag) }}">Product-level review <span class="tab-count">{{ product_count }}</span></a>
+  </div>
+  <form method="get" class="filters">
+    {% if current_tag %}<input type="hidden" name="tag" value="{{ current_tag }}">{% endif %}
+    <input type="hidden" name="view" value="{{ view }}">
+    <div class="field grow">
+      <label for="q">Search</label>
+      <input class="input" id="q" name="q" type="search" value="{{ q }}" placeholder="CVE, product, endpoint, description…">
+    </div>
+    <div class="field">
+      <label for="sev">Severity</label>
+      <select class="input" id="sev" name="sev">
+        <option value="">Any</option>
+        {% for s in severities %}<option value="{{ s }}" {% if sev == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field field-check">
+      <label class="check-label"><input type="checkbox" name="kev" value="1" {% if kev_only %}checked{% endif %}> KEV only</label>
+      <label class="check-label"><input type="checkbox" name="epss" value="1" {% if epss_only %}checked{% endif %}> EPSS ≥ {{ epss_high }}</label>
+    </div>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Apply</button>
+      <a class="btn btn-ghost" href="{{ url_for('views.cves', view=view, tag=current_tag) }}">Reset</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>CVE</th><th>Severity</th><th>CVSS</th><th>EPSS</th><th>KEV</th>
+          <th>Products</th><th class="num">Endpoints</th><th>Published</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for cve in rows %}
+        <tr>
+          <td><a class="mono strong" href="{{ url_for('views.cve_detail', cve=cve.cve, tag=ds.tag) }}">{{ cve.cve }}</a></td>
+          <td>{{ sev_badge(cve.severity) }}</td>
+          <td class="mono">{{ '%.1f'|format(cve.cvss) }}</td>
+          <td>{{ epss_cell(cve.epss, cve.epss_percentile) }}</td>
+          <td>{{ kev_badge(cve.kev) }}</td>
+          <td>{% for product in cve.products[:3] %}<div>{{ product }}</div>{% endfor %}{% if cve.products|length > 3 %}<div class="small muted">+{{ cve.products|length - 3 }} more</div>{% endif %}</td>
+          <td class="num">{{ cve.endpoint_count }}</td>
+          <td class="small muted">{{ cve.published or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ pagination(meta) }}
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No CVEs match these filters</div>
+    <div class="empty-text">Try a different search term or reset the filters.</div>
+  </div>
+  {% endif %}
+  <div class="card-foot-note">
+    <strong>Not counted is not safe:</strong> {{ coverage.unmatched_endpoints }} of {{ coverage.endpoint_count }} endpoints ({{ coverage.unmatched_pct }}%) have no version-level NVD match. Product-level fallback rows are listed for manual review only.
+  </div>
+</section>
+
+{% endblock %}

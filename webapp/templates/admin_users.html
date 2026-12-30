@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Users{% endblock %}
+{% block page_title %}Users{% endblock %}
+{% block page_subtitle %}{{ counts.total }} account(s) · first account is the administrator{% endblock %}
+{% block content %}
+
+<section class="grid grid-4 stat-grid">
+  <div class="card stat"><span class="stat-label">Total accounts</span><span class="stat-value">{{ counts.total }}</span></div>
+  <div class="card stat"><span class="stat-label">Active</span><span class="stat-value">{{ counts.active }}</span></div>
+  <div class="card stat {{ 'stat-warn' if counts.pending else '' }}"><span class="stat-label">Pending approval</span><span class="stat-value">{{ counts.pending }}</span><span class="stat-sub">{% if require_approval %}Approval is required for new accounts{% else %}Approval is currently optional{% endif %}</span></div>
+  <div class="card stat"><span class="stat-label">Administrators</span><span class="stat-value">{{ counts.admins }}</span><span class="stat-sub">{{ active_admins }} active</span></div>
+</section>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Accounts</h2>
+      <div class="card-sub">Approve pending users, disable access, change roles or remove accounts</div>
+    </div>
+    <a class="link" href="{{ url_for('admin.settings') }}">Registration settings →</a>
+  </div>
+  {% if users %}
+  <div class="table-wrap">
+    <table class="table user-table">
+      <thead>
+        <tr>
+          <th>User</th><th>Role</th><th>Status</th><th>Created</th><th>Last sign-in</th><th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+        <tr>
+          <td>
+            <div class="user-cell">
+              <span class="avatar">{{ u.username[:2]|upper }}</span>
+              <div>
+                <div class="strong">{{ u.username }}{% if u.id == current_user.id %} <span class="badge sev-info">You</span>{% endif %}</div>
+                <div class="small muted">{{ u.email }}</div>
+              </div>
+            </div>
+          </td>
+          <td>
+            <span class="badge {{ 'badge-kev' if u.role == 'admin' else 'kind-badge' }}">{{ 'Administrator' if u.role == 'admin' else 'Analyst' }}</span>
+          </td>
+          <td>
+            <span class="badge {{ 'badge-ok' if u.status == 'active' else ('sev-high' if u.status == 'pending' else 'sev-unknown') }}">{{ u.status }}</span>
+          </td>
+          <td class="small muted">{{ (u.created_at or '')[:19]|replace('T', ' ') }}</td>
+          <td class="small muted">{{ (u.last_login or '')[:19]|replace('T', ' ') or 'Never' }}</td>
+          <td>
+            <div class="action-row">
+              {% if u.status == 'pending' %}
+              <form method="post" action="{{ url_for('admin.approve_user', user_id=u.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="btn btn-primary btn-xs" type="submit">Approve</button>
+              </form>
+              {% endif %}
+              {% if u.status == 'active' and u.id != current_user.id %}
+              <form method="post" action="{{ url_for('admin.disable_user', user_id=u.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="btn btn-outline btn-xs" type="submit" data-confirm="Disable {{ u.username }}?">Disable</button>
+              </form>
+              {% elif u.status == 'disabled' %}
+              <form method="post" action="{{ url_for('admin.enable_user', user_id=u.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="btn btn-outline btn-xs" type="submit">Enable</button>
+              </form>
+              {% endif %}
+              {% if u.id != current_user.id %}
+              <form method="post" action="{{ url_for('admin.change_role', user_id=u.id) }}" class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <select class="input input-xs" name="role" aria-label="Role for {{ u.username }}">
+                  <option value="user" {% if u.role == 'user' %}selected{% endif %}>Analyst</option>
+                  <option value="admin" {% if u.role == 'admin' %}selected{% endif %}>Administrator</option>
+                </select>
+                <button class="btn btn-ghost btn-xs" type="submit">Set role</button>
+              </form>
+              <form method="post" action="{{ url_for('admin.delete_user', user_id=u.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="btn btn-danger btn-xs" type="submit" data-confirm="Permanently delete {{ u.username }}? This cannot be undone.">Delete</button>
+              </form>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty"><div class="empty-title">No accounts yet</div></div>
+  {% endif %}
+  <div class="card-foot-note">
+    <strong>Safeguards:</strong> you cannot disable, delete or demote your own account, and the last active administrator cannot be removed. Disabling an account ends its active sessions on the next request.
+  </div>
+</section>
+
+{% endblock %}

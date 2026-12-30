@@ -1,0 +1,61 @@
+{% from "_icons.html" import icon %}
+
+{% macro sev_badge(sev) -%}
+{% set text = (sev or 'Unknown')|string|trim %}
+{% set key = text|lower %}
+{% if key == 'informational' %}{% set key = 'info' %}{% endif %}
+<span class="badge sev-{{ key if key in ('critical', 'high', 'medium', 'low', 'info') else 'unknown' }}">{{ text }}</span>
+{%- endmacro %}
+
+{% macro sev_bars(rows) -%}
+<div class="bars">
+  {% for row in rows %}
+  <div class="bar-row">
+    <span class="bar-label">{{ row.name }}</span>
+    <div class="bar-track"><div class="bar-fill sev-{{ row.name|lower }}" style="width: {{ row.pct }}%"></div></div>
+    <span class="bar-count">{{ row.count }}</span>
+  </div>
+  {% endfor %}
+</div>
+{%- endmacro %}
+
+{% macro pagination(meta) -%}
+{% if meta.total > 0 %}
+<div class="pager">
+  <span>Showing {{ meta.start }}–{{ meta.end }} of {{ meta.total }}</span>
+  {% if meta.pages > 1 %}
+  <span class="pager-btns">
+    {% if meta.page > 1 %}<a class="pager-btn" href="{{ page_url(meta.page - 1) }}">← Prev</a>{% else %}<span class="pager-btn disabled">← Prev</span>{% endif %}
+    <span class="pager-pos">Page {{ meta.page }} of {{ meta.pages }}</span>
+    {% if meta.page < meta.pages %}<a class="pager-btn" href="{{ page_url(meta.page + 1) }}">Next →</a>{% else %}<span class="pager-btn disabled">Next →</span>{% endif %}
+  </span>
+  {% endif %}
+</div>
+{% endif %}
+{%- endmacro %}
+
+{% macro status_badge(code) -%}
+{% set text = (code or '')|string|trim %}
+{% set first = text[:1] %}
+{% set cls = 'status-2' if first == '2' else ('status-3' if first == '3' else ('status-4' if first == '4' else ('status-5' if first == '5' else 'status-0'))) %}
+<span class="badge {{ cls }}">{{ text or '—' }}</span>
+{%- endmacro %}
+
+{% macro kev_badge(is_kev) -%}
+{% if is_kev %}<span class="badge badge-kev">KEV</span>{% else %}<span class="muted">—</span>{% endif %}
+{%- endmacro %}
+
+{% macro epss_cell(epss, percentile=None) -%}
+{% if epss is not none and epss >= 0 %}
+<span class="mono">{{ '%.3f'|format(epss) }}</span>{% if percentile is not none and percentile >= 0 %}<span class="muted small"> · {{ '%.0f'|format(percentile * 100) }}%ile</span>{% endif %}
+{% if epss >= 0.5 %}<span class="badge epss-high">High</span>{% endif %}
+{% else %}<span class="muted">—</span>{% endif %}
+{%- endmacro %}
+
+{% macro empty_state(title, text) -%}
+<div class="empty">
+  <div class="empty-icon">{{ icon('shield', 28) }}</div>
+  <div class="empty-title">{{ title }}</div>
+  <div class="empty-text">{{ text }}</div>
+</div>
+{%- endmacro %}
