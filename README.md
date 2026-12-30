@@ -172,7 +172,7 @@ On Windows you can instead use Task Scheduler to run:
 
 ## Local web dashboard
 
-The repository also includes a self-hosted dashboard over the reports the CLI already writes. It runs on Flask, binds to `127.0.0.1` by default, and needs no external services, CDN or OAuth provider. Nothing in it performs scanning; it only reads `reports/` and refuses any dataset that fails the same scope check as the PDF report.
+The repository also includes a self-hosted dashboard over the reports the CLI already writes. It runs on Flask, binds to `127.0.0.1` by default, and needs no external services, CDN or OAuth provider. The report pages only read `reports/` and refuse any dataset that fails the same scope check as the PDF report. The attack surface mapper (below) is DNS-only unless an operator explicitly enables active service discovery for an administrator-approved scope profile.
 
 Start it from the project root:
 
@@ -221,6 +221,27 @@ If `localhost:5000` does not answer, allow Python through Windows Defender Firew
 
 Every page carries the dataset selector (newest tag first for the configured ASN); `?tag=AS64500_20260115_120000` selects an older snapshot, and links keep the selection. Missing optional artefacts (no PDF yet, no takeover run, no drift baseline, no fingerprints) render an explicit empty state rather than an error. Verified counts stay separate from product-level or advisory rows everywhere: "not counted" is never shown as safe.
 
+**Attack surface mapper**
+
+The mapper turns user-supplied root domains and IPv4 ranges into a mapped attack surface: hostnames, IP addresses, URLs, optional open services, an interactive SVG graph, risk/service charts, tables and CSV exports.
+
+| Path | What it does |
+| --- | --- |
+| `/mapper/` | Start a mapping job inside an approved scope profile, optionally narrowing domains, IP ranges and seed hostnames; lists recent jobs and the DNS resolvers in use |
+| `/mapper/job/<id>` | Live progress while queued/running (auto-refreshing), then KPI cards, domain → hostname → IP → service graph, risk donut, top-services chart, hostname/IP/service/URL tables, run log and Hostnames/IPs/Services/URLs CSV exports |
+| `/mapper/job/<id>/status.json`, `/data.json` | JSON status for polling and the complete stored result document |
+| `/mapper/scopes` | Administrator-only scope profile management (create, edit, delete) |
+
+**Authorization model.** Scope profiles are the boundary. A fresh database seeds one `"<ASN> default scope"` profile from `ASN_RECON_ASN` and `ASN_RECON_CIDRS`; after that, only administrators manage profiles (name plus root domains and IPv4 CIDRs, single addresses or `start-end` ranges). A job may target root domains equal to or under a profile root, IP ranges entirely inside a profile range, and seed hostnames under the targeted or profile root domains. Leaving all target fields empty maps the whole profile. Validation happens before any job row is created, and every job snapshots the profile and targets it ran with.
+
+**What a job does.** DNS-only is the default and sends no packets to the targets: (1) PTR sweep of the targeted IP ranges; (2) candidate hostnames from root domains, `www.`, seeds and optionally passive subdomain enumeration (`subfinder`, which sends no traffic to the targets); (3) forward `A`/`CNAME` resolution; (4) URL derivation for every hostname with an IP and, when enabled, active service discovery on in-scope IPs only; (5) graph, risk ratings, tables and exports.
+
+Lookups use Iranian public DNS resolvers (`178.22.122.100`, `185.51.200.2`, `185.55.226.26`, `217.218.155.155`, `217.218.127.127`, `185.55.225.25`; system resolver as fallback) unless `ASN_RECON_DNS_SERVERS` overrides them. DNS-derived URLs are candidates, not proof that a web server is live; a hostname linked only by PTR is marked unconfirmed in the graph and its URLs are not shown as observed.
+
+**Active service discovery is opt-in.** The active checkbox plus the explicit authorization confirmation must both be set. Naabu finds open TCP ports and Nmap runs `-sV --version-light` plus the `ssl-cert` script against in-scope IPs inside the selected targets only (resolved in-scope IPs when no ranges are targeted, otherwise the targeted ranges). Any scanner row outside the authorized scope is discarded and counted in the run log; out-of-scope IPs and hostnames are shown for context only and never probed. Scanner failures are logged without failing the DNS results. Unidentified open ports are kept with an "observed open by Naabu" risk reason. Risk labels are heuristics (high-risk management/data ports and services, medium admin/alternate ports, low standard web, info otherwise) and are not vulnerability findings.
+
+Jobs run in one background worker; restarting the server marks queued/running jobs as failed with an interruption message. Results are stored as JSON in `state/mapper/job_<id>.json` (git-ignored, like `state/`). The page uses only self-hosted assets and vanilla SVG under the strict CSP.
+
 **Configuration**
 
 Environment variables can be set in the shell or in `.env` (see `.env.example`); real environment variables win over `.env`.
@@ -233,10 +254,17 @@ Environment variables can be set in the shell or in `.env` (see `.env.example`);
 | `ASN_RECON_WEB_DB` | `state/webapp.db` | SQLite database for users, settings and audit log |
 | `ASN_RECON_WEB_SECRET` | generated in `state/webapp_secret.key` | Flask session signing secret |
 | `ASN_RECON_WEB_PORT` | `5000` | Listen port (bind address is still `127.0.0.1`) |
+| `ASN_RECON_DNS_SERVERS` | six Iranian public resolvers | Comma/space-separated resolver IPs for mapper PTR/A/CNAME lookups; invalid input falls back to the Iranian defaults |
+| `ASN_RECON_MAPPER_DIR` | `state/mapper` | Folder for per-job result JSON files |
+| `ASN_RECON_MAPPER_SYNC` | unset | `1` runs mapping jobs inline in the request (used by the offline test suite; not for normal use) |
+| `ASN_RECON_MAPPER_MAX_IPS` | `4096` | Maximum addresses a job's target ranges may expand to |
+| `ASN_RECON_MAPPER_MAX_ACTIVE_IPS` | `1024` | Maximum addresses per job for active service discovery |
+| `ASN_RECON_MAPPER_MAX_HOSTNAMES` | `1000` | Maximum candidate hostnames resolved per job |
+| `ASN_RECON_MAPPER_MAX_SERVICES` | `3000` | Maximum Naabu endpoints passed to the Nmap stage |
 
 **Tests**
 
-`tests/test_webapp.py` covers registration, approval, login lockout, disabled sessions, CSRF, logout, password changes, admin permissions and self-protection, settings, audit search, every page and filter, tag selection, dataset scope rejection and the missing-dataset error. It uses synthetic fixtures only and runs as part of:
+`tests/test_webapp.py` covers registration, approval, login lockout, disabled sessions, CSRF, logout, password changes, admin permissions and self-protection, settings, audit search, every page and filter, tag selection, dataset scope rejection and the missing-dataset error. `tests/test_mapper.py` covers the mapper's parsing/scope rules, URL/graph derivation, active-scan row filtering, CSV exports, admin scope CRUD, job permissions, polling/status/data endpoints and failure states using injected fake DNS, Subfinder and scanner doubles (no network or scanner runs). Both are synthetic and offline, and run as part of:
 
     .venv/bin/python -m unittest discover -s tests -q
 

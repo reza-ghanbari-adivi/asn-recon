@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Authorized scopes{% endblock %}
+{% block page_title %}Authorized mapper scopes{% endblock %}
+{% block page_subtitle %}Administrator-managed root domains and IPv4 ranges that mapping jobs may target{% endblock %}
+{% block content %}
+
+<div class="back-row">
+  <a class="back-link" href="{{ url_for('mapper.index') }}">{{ icon('arrow-left', 16) }} Back to surface mapper</a>
+</div>
+
+<div class="grid grid-main-tight">
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Create scope profile</h2>
+        <div class="card-sub">A profile is the authorization boundary for mapping jobs</div>
+      </div>
+    </div>
+    <form method="post" action="{{ url_for('mapper.scope_create') }}" class="form card-pad">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label for="new_name">Profile name</label>
+        <input class="input" id="new_name" name="name" type="text" required maxlength="60" placeholder="e.g. AS62367 authorized production">
+        <div class="hint">Unique name shown when starting a mapping job (max 60 characters).</div>
+      </div>
+      <div class="field">
+        <label for="new_root_domains">Authorized root domains</label>
+        <textarea class="input" id="new_root_domains" name="root_domains" rows="3" placeholder="e.g. example.com&#10;example.net"></textarea>
+        <div class="hint">One per line or comma-separated. A job may target these roots or any of their subdomains (for example <span class="mono">portal.example.com</span>). Leave empty if this profile only authorizes IP ranges.</div>
+      </div>
+      <div class="field">
+        <label for="new_cidrs">Authorized IPv4 ranges</label>
+        <textarea class="input" id="new_cidrs" name="cidrs" rows="3" placeholder="{{ default_cidrs|replace(',', '\n') }}"></textarea>
+        <div class="hint">CIDRs, single addresses or <span class="mono">start-end</span> ranges, one per line or comma-separated. IPv4 only. The configured defaults are <span class="mono">{{ default_cidrs or 'not set' }}</span>.</div>
+      </div>
+      <div class="field">
+        <label for="new_notes">Notes <span class="muted normal">(optional)</span></label>
+        <input class="input" id="new_notes" name="notes" type="text" maxlength="500" placeholder="Authorization reference, ticket ID or owner">
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">{{ icon('shield', 16) }} Create scope profile</button>
+      </div>
+    </form>
+  </section>
+
+  <div class="col-stack">
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">How scopes are enforced</h2>
+        </div>
+      </div>
+      <div class="card-pad">
+        <ul class="mp-scope-rules">
+          <li><strong>Requested domains</strong> must equal or be a subdomain of one of the profile's root domains.</li>
+          <li><strong>Requested IP ranges</strong> must be entirely contained in one of the profile's authorized ranges.</li>
+          <li><strong>Active scanning</strong> is opt-in per job and only ever targets in-scope IPs inside the selected targets. Rows returned by the scanner outside scope are discarded.</li>
+          <li><strong>Passive lookups</strong> (PTR, A, CNAME, certificate names, passive subdomains) can surface hostnames and IPs outside the profile. They appear as external context and are never probed.</li>
+          <li><strong>Limits</strong> per job: {{ limits.max_ips|num }} addresses for DNS mapping, {{ limits.max_active_ips|num }} addresses for active discovery, {{ limits.max_hostnames|num }} forwarded hostnames.</li>
+        </ul>
+        <p class="note small">The dashboard's report dataset scope (<span class="mono">ASN_RECON_CIDRS</span>) is separate from these profiles. The default profile is seeded once from that value when the database is created.</p>
+      </div>
+    </section>
+  </div>
+</div>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Existing scope profiles</h2>
+      <div class="card-sub">{{ scopes|length }} profile(s) · edits affect new jobs only, running or completed jobs keep their recorded scope</div>
+    </div>
+  </div>
+  <div class="card-pad">
+    {% if scopes %}
+    <div class="mp-scope-edits">
+      {% for scope in scopes %}
+      <div class="mp-scope-edit">
+        <div class="mp-scope-edit-head">
+          <div>
+            <div class="strong">{{ scope.name }}</div>
+            <div class="small muted">
+              Created by {{ scope.created_by or 'system' }} · updated {{ (scope.updated_at or '')[:19]|replace('T', ' ') }}
+            </div>
+          </div>
+          <div class="chips">
+            <span class="badge kind-badge">{{ scope.domains|length }} root domain(s)</span>
+            <span class="badge kind-badge">{{ scope.networks|length }} IP range(s)</span>
+          </div>
+        </div>
+        <form method="post" action="{{ url_for('mapper.scope_update', scope_id=scope.id) }}" class="form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="field">
+            <label for="name_{{ scope.id }}">Profile name</label>
+            <input class="input" id="name_{{ scope.id }}" name="name" type="text" required maxlength="60" value="{{ scope.name }}">
+          </div>
+          <div class="mp-form-grid">
+            <div class="field">
+              <label for="domains_{{ scope.id }}">Authorized root domains</label>
+              <textarea class="input" id="domains_{{ scope.id }}" name="root_domains" rows="3">{{ scope.domains|join('\n') }}</textarea>
+              <div class="hint">One per line or comma-separated. Saving normalises hostnames to lower case.</div>
+            </div>
+            <div class="field">
+              <label for="cidrs_{{ scope.id }}">Authorized IPv4 ranges</label>
+              <textarea class="input" id="cidrs_{{ scope.id }}" name="cidrs" rows="3">{{ scope.networks|join('\n') }}</textarea>
+              <div class="hint">One CIDR, address or start-end range per line. Overlapping and adjacent ranges are merged.</div>
+            </div>
+          </div>
+          <div class="field">
+            <label for="notes_{{ scope.id }}">Notes</label>
+            <input class="input" id="notes_{{ scope.id }}" name="notes" type="text" maxlength="500" value="{{ scope.notes }}">
+          </div>
+          <div class="form-actions">
+            <button class="btn btn-primary btn-sm" type="submit">Save changes</button>
+          </div>
+        </form>
+        <form method="post" action="{{ url_for('mapper.scope_delete', scope_id=scope.id) }}" class="mp-scope-delete">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="btn btn-danger btn-sm" type="submit" data-confirm="Delete scope profile '{{ scope.name }}'? Mapping jobs that already ran keep their recorded scope.">{{ icon('trash', 15) }} Delete profile</button>
+        </form>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty">
+      <div class="empty-icon">{{ icon('target', 28) }}</div>
+      <div class="empty-title">No scope profiles</div>
+      <div class="empty-text">Create one above before starting any mapping job.</div>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='mapper.js') }}"></script>
+{% endblock %}

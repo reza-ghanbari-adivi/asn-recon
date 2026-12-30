@@ -1,0 +1,518 @@
+"""Attack surface mapper: scope profiles, background jobs, results and exports."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+from pathlib import Path
+
+from flask import (Blueprint, Response, abort, current_app, flash, g, jsonify,
+                   redirect, render_template, request, url_for)
+
+from . import db
+from . import recon
+from .auth import admin_required, client_ip, login_required
+
+bp = Blueprint("mapper", __name__, url_prefix="/mapper")
+
+EXPORT_KINDS = ("hostnames", "ips", "services", "urls")
+
+
+def _lines(value) -> list[str]:
+    return recon.split_terms(value)
+
+
+class JobRunner:
+    """Single background worker that executes mapping jobs in submission order."""
+
+    def __init__(self, config):
+        self.db_path = str(config["DATABASE"])
+        self.result_dir = Path(config["MAPPER_DIR"])
+        self.sync = bool(config.get("MAPPER_SYNC"))
+        self.dns_factory = config.get("MAPPER_DNS_FACTORY")
+        self.subfinder = config.get("MAPPER_SUBFINDER")
+        self.active_scanner = config.get("MAPPER_ACTIVE_SCANNER")
+        self.max_services = int(config.get("MAPPER_MAX_SERVICES", 3000))
+        self._queue: queue.Queue = queue.Queue()
+        self._thread = None
+        self._lock = threading.Lock()
+        self.params_base = {
+            "dns_servers": list(config.get("DNS_SERVERS") or recon.IRANIAN_DNS_SERVERS),
+            "max_ips": int(config.get("MAPPER_MAX_IPS", 4096)),
+            "max_active_ips": int(config.get("MAPPER_MAX_ACTIVE_IPS", 1024)),
+            "max_hostnames": int(config.get("MAPPER_MAX_HOSTNAMES", 1000)),
+        }
+
+    def _active_scan(self, targets, ports, rate, progress=None):
+        if self.active_scanner is not None:
+            return self.active_scanner(targets, ports, rate, progress)
+        return recon.scan_services_active(
+            targets, ports=ports, rate=rate, progress=progress,
+            max_services=self.max_services,
+        )
+
+    def submit(self, job_id: int) -> None:
+        job_id = int(job_id)
+        if self.sync:
+            self._process(job_id)
+            return
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, name="mapper-worker", daemon=True,
+                )
+                self._thread.start()
+        self._queue.put(job_id)
+
+    def _loop(self) -> None:
+        while True:
+            job_id = self._queue.get()
+            try:
+                self._process(job_id)
+            except Exception as exc:  # pragma: no cover - worker safety net
+                try:
+                    db.update_job_at(
+                        self.db_path, job_id, status="failed", stage="Failed",
+                        progress=100, error=str(exc)[:1000] or exc.__class__.__name__,
+                        finished_at=db.now_iso(),
+                    )
+                except Exception:
+                    pass
+            finally:
+                self._queue.task_done()
+
+    def _process(self, job_id: int) -> None:
+        db.update_job_at(
+            self.db_path, job_id, status="running", stage="Starting",
+            progress=1, error="", started_at=db.now_iso(),
+        )
+        job = db.get_job_at(self.db_path, job_id)
+        if job is None:
+            return
+        last = {"pct": -1, "stage": ""}
+
+        def on_progress(pct, stage=None) -> None:
+            pct = max(0, min(100, int(pct)))
+            stage_text = str(stage)[:80] if stage else last["stage"]
+            if pct != last["pct"] or stage_text != last["stage"]:
+                last["pct"] = pct
+                last["stage"] = stage_text
+                db.update_job_at(
+                    self.db_path, job_id, progress=pct, stage=stage_text,
+                    status="running",
+                )
+
+        try:
+            params = {
+                "domains": _lines(job["domains"]),
+                "networks": _lines(job["cidrs"]),
+                "seeds": _lines(job["seeds"]),
+                "scope_domains": _lines(job["scope_domains"]),
+                "scope_networks": _lines(job["scope_cidrs"]),
+                "active_scan": bool(job["active_scan"]),
+                "passive_subdomains": bool(job["passive_subdomains"]),
+                "ports": job["ports"],
+                "rate": job["rate"],
+                **self.params_base,
+            }
+            result = recon.run_mapping_job(
+                params,
+                dns_factory=self.dns_factory,
+                subfinder=self.subfinder,
+                active_scanner=self._active_scan,
+                progress=on_progress,
+            )
+            self.result_dir.mkdir(parents=True, exist_ok=True)
+            result_path = self.result_dir / f"job_{job_id}.json"
+            tmp_path = result_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            tmp_path.replace(result_path)
+            summary = {
+                "counts": result.get("counts") or {},
+                "risk": result.get("risk") or {},
+                "active": result.get("active") or {},
+                "generated_at": result.get("generated_at"),
+            }
+            db.update_job_at(
+                self.db_path, job_id, status="done", stage="Done", progress=100,
+                finished_at=db.now_iso(), result_file=str(result_path),
+                summary_json=json.dumps(summary), error="",
+            )
+        except Exception as exc:
+            db.update_job_at(
+                self.db_path, job_id, status="failed", stage="Failed", progress=100,
+                error=str(exc)[:1000] or exc.__class__.__name__,
+                finished_at=db.now_iso(),
+            )
+
+
+# -- helpers ----------------------------------------------------------------
+
+def _scope_view(row) -> dict:
+    scope = dict(row)
+    domains, _ = recon.parse_domain_list(_lines(scope.get("root_domains")))
+    networks, _ = recon.parse_cidr_list(_lines(scope.get("cidrs")))
+    scope["domains"] = domains
+    scope["networks"] = [str(network) for network in networks]
+    scope["network_count"] = len(networks)
+    return scope
+
+
+def _job_view(row) -> dict:
+    job = dict(row)
+    try:
+        job["summary"] = json.loads(job.get("summary_json") or "{}")
+    except ValueError:
+        job["summary"] = {}
+    job["domains_list"] = _lines(job.get("domains"))
+    job["cidrs_list"] = _lines(job.get("cidrs"))
+    job["seeds_list"] = _lines(job.get("seeds"))
+    job["targets_summary"] = ", ".join(
+        job["domains_list"] + job["cidrs_list"] + job["seeds_list"]
+    ) or "whole scope profile"
+    job["active_scan"] = bool(job.get("active_scan"))
+    job["passive_subdomains"] = bool(job.get("passive_subdomains"))
+    return job
+
+
+def _load_result(job) -> dict | None:
+    if job["status"] != "done":
+        return None
+    path_text = str(job["result_file"] or "")
+    if not path_text:
+        return None
+    try:
+        payload = json.loads(Path(path_text).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _limits() -> dict:
+    return {
+        "max_ips": int(current_app.config.get("MAPPER_MAX_IPS", 4096)),
+        "max_active_ips": int(current_app.config.get("MAPPER_MAX_ACTIVE_IPS", 1024)),
+        "max_hostnames": int(current_app.config.get("MAPPER_MAX_HOSTNAMES", 1000)),
+    }
+
+
+def _scope_form() -> dict:
+    return {
+        "name": (request.form.get("name") or "").strip(),
+        "root_domains": (request.form.get("root_domains") or "").strip(),
+        "cidrs": (request.form.get("cidrs") or "").strip(),
+        "notes": (request.form.get("notes") or "").strip(),
+    }
+
+
+def _validate_scope_form(form: dict, existing_id=None):
+    errors: list[str] = []
+    if not 1 <= len(form["name"]) <= 60:
+        errors.append("Scope name must be between 1 and 60 characters.")
+    else:
+        duplicate = db.find_scope_by_name(form["name"])
+        if duplicate is not None and duplicate["id"] != existing_id:
+            errors.append(f"A scope profile named {form['name']!r} already exists.")
+    domains, domain_errors = recon.parse_domain_list(form["root_domains"])
+    errors.extend(domain_errors)
+    networks, cidr_errors = recon.parse_cidr_list(form["cidrs"])
+    errors.extend(cidr_errors)
+    if len(form["notes"]) > 500:
+        errors.append("Notes must be at most 500 characters.")
+    if not domains and not networks:
+        errors.append("Add at least one authorized root domain or IP range to the scope profile.")
+    return domains, networks, errors
+
+
+# -- mapper workspace -------------------------------------------------------
+
+@bp.route("/")
+@login_required
+def index():
+    scopes = [_scope_view(row) for row in db.list_scopes()]
+    jobs = [_job_view(row) for row in db.list_jobs(limit=30)]
+    config = current_app.config
+    return render_template(
+        "mapper.html",
+        scopes=scopes,
+        jobs=jobs,
+        dns_rows=recon.dns_server_rows(config.get("DNS_SERVERS") or recon.IRANIAN_DNS_SERVERS),
+        limits=_limits(),
+    )
+
+
+@bp.route("/jobs", methods=["POST"])
+@login_required
+def job_create():
+    form = {
+        "scope_id": (request.form.get("scope_id") or "").strip(),
+        "domains": (request.form.get("domains") or "").strip(),
+        "cidrs": (request.form.get("cidrs") or "").strip(),
+        "seeds": (request.form.get("seeds") or "").strip(),
+        "ports": (request.form.get("ports") or "top100").strip().lower(),
+        "rate": (request.form.get("rate") or "300").strip(),
+    }
+    active_scan = request.form.get("active_scan") == "1"
+    authorized = request.form.get("authorized") == "1"
+    passive = request.form.get("passive_subdomains") == "1"
+    errors: list[str] = []
+
+    try:
+        scope_id = int(form["scope_id"])
+    except (TypeError, ValueError):
+        scope_id = 0
+    scope = db.get_scope(scope_id) if scope_id else None
+    if scope is None:
+        flash("Choose an authorized scope profile first.", "error")
+        return redirect(url_for("mapper.index"))
+
+    if active_scan and not authorized:
+        errors.append(
+            "Confirm you are authorized to actively scan the selected in-scope IPs, "
+            "or leave active scanning off."
+        )
+    try:
+        _, ports_label = recon.parse_ports(form["ports"])
+    except recon.MappingError as exc:
+        errors.append(str(exc))
+        ports_label = "top100"
+    try:
+        rate = recon.validate_rate(form["rate"])
+    except recon.MappingError as exc:
+        errors.append(str(exc))
+        rate = 300
+
+    scope_roots, _ = recon.parse_domain_list(_lines(scope["root_domains"]))
+    scope_nets, _ = recon.parse_cidr_list(_lines(scope["cidrs"]))
+    resolved, target_errors = recon.resolve_targets(
+        scope_roots, scope_nets, form["domains"], form["cidrs"], form["seeds"],
+    )
+    errors.extend(target_errors)
+
+    limits = _limits()
+    if resolved and resolved["networks"]:
+        total = recon.count_addresses(resolved["networks"])
+        if total > limits["max_ips"]:
+            errors.append(
+                f"Target IP ranges expand to {total} addresses, above the limit of "
+                f"{limits['max_ips']}. Narrow the ranges."
+            )
+        elif active_scan and total > limits["max_active_ips"]:
+            errors.append(
+                f"Active service discovery is limited to {limits['max_active_ips']} addresses "
+                "per job; narrow the ranges or leave active scanning off."
+            )
+
+    if errors:
+        for message in errors:
+            flash(message, "error")
+        return redirect(url_for("mapper.index"))
+
+    job_id = db.create_job(
+        scope_id=scope["id"], scope_name=scope["name"],
+        scope_domains="\n".join(scope_roots),
+        scope_cidrs="\n".join(str(network) for network in scope_nets),
+        domains="\n".join(resolved["domains"]),
+        cidrs="\n".join(str(network) for network in resolved["networks"]),
+        seeds="\n".join(resolved["seeds"]),
+        active_scan=active_scan, passive_subdomains=passive,
+        ports=ports_label, rate=rate,
+        created_by=g.user["username"], created_by_id=g.user["id"],
+    )
+    target_text = ", ".join(
+        resolved["domains"] + [str(n) for n in resolved["networks"]] + resolved["seeds"]
+    )
+    db.record_audit(
+        "mapper.job_started",
+        f"job={job_id} scope={scope['name']} active={'yes' if active_scan else 'no'} "
+        f"targets={target_text}",
+        user=g.user, ip=client_ip(),
+    )
+    current_app.extensions["mapper_runner"].submit(job_id)
+    return redirect(url_for("mapper.job_detail", job_id=job_id))
+
+
+@bp.route("/job/<int:job_id>")
+@login_required
+def job_detail(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        abort(404, description="Mapping job not found.")
+    job = _job_view(row)
+    result = _load_result(row)
+    if row["status"] == "done" and result is None:
+        flash("The stored result for this mapping job could not be loaded.", "error")
+    can_delete = bool(
+        g.user["role"] == "admin"
+        or (row["created_by_id"] is not None and g.user["id"] == row["created_by_id"])
+    )
+    return render_template(
+        "mapper_job.html", job=job, result=result,
+        can_delete=can_delete, export_kinds=EXPORT_KINDS, limits=_limits(),
+    )
+
+
+@bp.route("/job/<int:job_id>/status.json")
+@login_required
+def job_status(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        return jsonify({"error": "Mapping job not found."}), 404
+    try:
+        summary = json.loads(row["summary_json"] or "{}")
+    except ValueError:
+        summary = {}
+    return jsonify({
+        "id": row["id"], "status": row["status"], "stage": row["stage"],
+        "progress": row["progress"], "error": row["error"], "summary": summary,
+    })
+
+
+@bp.route("/job/<int:job_id>/data.json")
+@login_required
+def job_data(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        return jsonify({"error": "Mapping job not found."}), 404
+    if row["status"] != "done":
+        return jsonify({
+            "error": "Mapping results are not ready.", "status": row["status"],
+        }), 409
+    result = _load_result(row)
+    if result is None:
+        return jsonify({"error": "Mapping result file is missing."}), 404
+    return jsonify(result)
+
+
+@bp.route("/job/<int:job_id>/export/<kind>.csv")
+@login_required
+def job_export(job_id: int, kind: str):
+    kind = str(kind or "").lower()
+    if kind not in EXPORT_KINDS:
+        abort(404, description="Unknown export type.")
+    row = db.get_job(job_id)
+    if row is None:
+        abort(404, description="Mapping job not found.")
+    result = _load_result(row)
+    if result is None:
+        abort(409, description="Mapping results are not ready yet.")
+    try:
+        _, text = recon.export_csv(result, kind)
+    except ValueError as exc:
+        abort(404, description=str(exc))
+    filename = f"mapper_job_{job_id}_{kind}.csv"
+    response = Response(text, mimetype="text/csv; charset=utf-8")
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/job/<int:job_id>/delete", methods=["POST"])
+@login_required
+def job_delete(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        abort(404, description="Mapping job not found.")
+    if not (
+        g.user["role"] == "admin"
+        or (row["created_by_id"] is not None and g.user["id"] == row["created_by_id"])
+    ):
+        abort(403, description="Only the job owner or an administrator can delete this mapping job.")
+    if row["status"] in ("queued", "running"):
+        abort(409, description="This mapping job is still running. Delete it after it finishes or fails.")
+    if row["result_file"]:
+        path = Path(row["result_file"])
+        try:
+            base = Path(current_app.config["MAPPER_DIR"]).resolve()
+            if path.is_file() and path.resolve().parent == base:
+                path.unlink()
+        except OSError:
+            pass
+    db.delete_job(job_id)
+    db.record_audit(
+        "mapper.job_deleted", f"job={job_id} scope={row['scope_name']}",
+        user=g.user, ip=client_ip(),
+    )
+    flash(f"Deleted mapping job #{job_id}.", "success")
+    return redirect(url_for("mapper.index"))
+
+
+# -- authorized scope profiles (admin) -------------------------------------
+
+@bp.route("/scopes")
+@admin_required
+def scopes():
+    rows = [_scope_view(row) for row in db.list_scopes()]
+    return render_template(
+        "mapper_scopes.html", scopes=rows,
+        default_cidrs=current_app.config.get("CIDRS", "") or "",
+        limits=_limits(),
+    )
+
+
+@bp.route("/scopes", methods=["POST"])
+@admin_required
+def scope_create():
+    form = _scope_form()
+    domains, networks, errors = _validate_scope_form(form)
+    if errors:
+        for message in errors:
+            flash(message, "error")
+        return redirect(url_for("mapper.scopes"))
+    db.create_scope(
+        form["name"], "\n".join(domains),
+        "\n".join(str(network) for network in networks),
+        form["notes"], g.user["username"],
+    )
+    db.record_audit(
+        "mapper.scope_created",
+        f"name={form['name']} domains={','.join(domains)} "
+        f"cidrs={','.join(str(n) for n in networks)}",
+        user=g.user, ip=client_ip(),
+    )
+    flash(f"Created scope profile {form['name']}.", "success")
+    return redirect(url_for("mapper.scopes"))
+
+
+@bp.route("/scopes/<int:scope_id>", methods=["POST"])
+@admin_required
+def scope_update(scope_id: int):
+    row = db.get_scope(scope_id)
+    if row is None:
+        abort(404, description="Scope profile not found.")
+    form = _scope_form()
+    domains, networks, errors = _validate_scope_form(form, existing_id=scope_id)
+    if errors:
+        for message in errors:
+            flash(message, "error")
+        return redirect(url_for("mapper.scopes"))
+    db.update_scope(
+        scope_id, name=form["name"], root_domains="\n".join(domains),
+        cidrs="\n".join(str(network) for network in networks), notes=form["notes"],
+    )
+    db.record_audit(
+        "mapper.scope_updated",
+        f"name={form['name']} domains={','.join(domains)} "
+        f"cidrs={','.join(str(n) for n in networks)}",
+        user=g.user, ip=client_ip(),
+    )
+    flash(f"Saved scope profile {form['name']}.", "success")
+    return redirect(url_for("mapper.scopes"))
+
+
+@bp.route("/scopes/<int:scope_id>/delete", methods=["POST"])
+@admin_required
+def scope_delete(scope_id: int):
+    row = db.get_scope(scope_id)
+    if row is None:
+        abort(404, description="Scope profile not found.")
+    db.delete_scope(scope_id)
+    db.record_audit(
+        "mapper.scope_deleted", f"name={row['name']}", user=g.user, ip=client_ip(),
+    )
+    flash(f"Deleted scope profile {row['name']}.", "success")
+    return redirect(url_for("mapper.scopes"))
+
+
+__all__ = ["EXPORT_KINDS", "JobRunner", "bp"]

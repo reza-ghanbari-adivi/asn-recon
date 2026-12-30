@@ -58,6 +58,17 @@ def create_app(config: dict | None = None) -> Flask:
     overrides = dict(config or {})
     database = overrides.get("DATABASE", database)
     secret = overrides.get("SECRET_KEY") or _secret_key(Path(database).resolve())
+    mapper_dir = (
+        overrides.get("MAPPER_DIR")
+        or os.getenv("ASN_RECON_MAPPER_DIR")
+        or str(Path(database).resolve().parent / "mapper")
+    )
+
+    def _env_int(name: str, default: int) -> int:
+        try:
+            return int(os.getenv(name, str(default)))
+        except (TypeError, ValueError):
+            return default
 
     settings = {
         "ASN": os.getenv("ASN_RECON_ASN", DEFAULT_ASN).upper(),
@@ -65,6 +76,13 @@ def create_app(config: dict | None = None) -> Flask:
         "REPORTS_DIR": os.getenv("ASN_RECON_REPORTS_DIR", str(DEFAULT_REPORTS)),
         "DATABASE": database,
         "SECRET_KEY": secret,
+        "MAPPER_DIR": str(Path(mapper_dir).resolve()),
+        "MAPPER_SYNC": os.getenv("ASN_RECON_MAPPER_SYNC", "") == "1",
+        "MAPPER_MAX_IPS": _env_int("ASN_RECON_MAPPER_MAX_IPS", 4096),
+        "MAPPER_MAX_ACTIVE_IPS": _env_int("ASN_RECON_MAPPER_MAX_ACTIVE_IPS", 1024),
+        "MAPPER_MAX_HOSTNAMES": _env_int("ASN_RECON_MAPPER_MAX_HOSTNAMES", 1000),
+        "MAPPER_MAX_SERVICES": _env_int("ASN_RECON_MAPPER_MAX_SERVICES", 3000),
+        "DNS_SERVERS": os.getenv("ASN_RECON_DNS_SERVERS", ""),
         "SESSION_COOKIE_NAME": "asnrecon_session",
         "SESSION_COOKIE_HTTPONLY": True,
         "SESSION_COOKIE_SAMESITE": "Lax",
@@ -73,22 +91,40 @@ def create_app(config: dict | None = None) -> Flask:
     }
     settings.update(overrides)
     settings["ASN"] = str(settings["ASN"]).upper()
+    settings["MAPPER_DIR"] = str(Path(settings["MAPPER_DIR"]).resolve())
     app.config.update(settings)
 
     from . import data as data_mod
     from . import db
+    from . import recon
     from .data import DatasetError
+
+    raw_dns = app.config.get("DNS_SERVERS")
+    try:
+        if isinstance(raw_dns, str):
+            raw_dns = [part for part in raw_dns.replace(",", " ").split() if part]
+        app.config["DNS_SERVERS"] = recon.parse_dns_servers(raw_dns or recon.IRANIAN_DNS_SERVERS)
+    except ValueError:
+        app.config["DNS_SERVERS"] = list(recon.IRANIAN_DNS_SERVERS)
 
     db.init_db(app.config["DATABASE"])
     app.teardown_appcontext(db.close_db)
+    with app.app_context():
+        db.mark_interrupted_jobs()
+        db.ensure_default_scope(f"{app.config['ASN']} default scope", app.config.get("CIDRS", ""))
 
     from .admin import bp as admin_bp
     from .auth import bp as auth_bp
+    from .mapper import JobRunner
+    from .mapper import bp as mapper_bp
     from .views import bp as views_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(views_bp)
+    app.register_blueprint(mapper_bp)
+
+    app.extensions["mapper_runner"] = JobRunner(app.config)
 
     @app.before_request
     def csrf_protect():

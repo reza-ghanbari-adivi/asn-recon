@@ -40,6 +40,14 @@
 <path d="M14 4h6v6M20 4l-9 9M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>
 {%- elif name == 'check' -%}
 <path d="m5 12.5 4.5 4.5L19 7"/>
+{%- elif name == 'network' -%}
+<circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2"/><path d="M12 7.2v5.3M10 14l-3.4 3.2M14 14l3.4 3.2"/>
+{%- elif name == 'target' -%}
+<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.2"/><path d="M12 3.5V1.8M12 22.2v-1.7M3.5 12H1.8M22.2 12h-1.7"/>
+{%- elif name == 'play' -%}
+<path d="M7 4.8v14.4L19.5 12 7 4.8z"/>
+{%- elif name == 'trash' -%}
+<path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.5A1.5 1.5 0 0 0 8.8 21h6.4a1.5 1.5 0 0 0 1.5-1.5L17.5 7M10 11v6M14 11v6"/>
 {%- endif -%}
 </svg>
 {%- endmacro %}

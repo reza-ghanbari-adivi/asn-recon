@@ -43,6 +43,46 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users (status);
+
+CREATE TABLE IF NOT EXISTS mapper_scopes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    root_domains TEXT NOT NULL DEFAULT '',
+    cidrs TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mapper_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id INTEGER,
+    scope_name TEXT NOT NULL DEFAULT '',
+    scope_domains TEXT NOT NULL DEFAULT '',
+    scope_cidrs TEXT NOT NULL DEFAULT '',
+    domains TEXT NOT NULL DEFAULT '',
+    cidrs TEXT NOT NULL DEFAULT '',
+    seeds TEXT NOT NULL DEFAULT '',
+    active_scan INTEGER NOT NULL DEFAULT 0,
+    passive_subdomains INTEGER NOT NULL DEFAULT 1,
+    ports TEXT NOT NULL DEFAULT 'top100',
+    rate INTEGER NOT NULL DEFAULT 300,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed')),
+    stage TEXT NOT NULL DEFAULT 'queued',
+    progress INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    result_file TEXT NOT NULL DEFAULT '',
+    summary_json TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_by_id INTEGER,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_mapper_jobs_created ON mapper_jobs (id DESC);
+CREATE INDEX IF NOT EXISTS idx_mapper_jobs_status ON mapper_jobs (status);
 """
 
 DEFAULT_SETTINGS = {
@@ -55,6 +95,13 @@ USER_FIELDS = {
     "email", "password_hash", "role", "status", "last_login",
     "failed_attempts", "locked_until",
 }
+
+JOB_FIELDS = {
+    "status", "stage", "progress", "error", "result_file", "summary_json",
+    "started_at", "finished_at",
+}
+
+SCOPE_FIELDS = {"name", "root_domains", "cidrs", "notes", "updated_at"}
 
 
 def utcnow() -> datetime:
@@ -230,3 +277,186 @@ def list_audit(limit: int = 250, query: str = ""):
     return get_db().execute(
         "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
+
+
+# -- mapper scopes ----------------------------------------------------------
+
+def list_scopes():
+    return get_db().execute(
+        "SELECT * FROM mapper_scopes ORDER BY name COLLATE NOCASE"
+    ).fetchall()
+
+
+def get_scope(scope_id):
+    return get_db().execute(
+        "SELECT * FROM mapper_scopes WHERE id = ?", (scope_id,)
+    ).fetchone()
+
+
+def find_scope_by_name(name: str):
+    return get_db().execute(
+        "SELECT * FROM mapper_scopes WHERE name = ?", (name,)
+    ).fetchone()
+
+
+def count_scopes() -> int:
+    row = get_db().execute("SELECT COUNT(*) AS n FROM mapper_scopes").fetchone()
+    return int(row["n"]) if row else 0
+
+
+def create_scope(name: str, root_domains: str, cidrs: str, notes: str = "",
+                 created_by: str = "") -> int:
+    now = now_iso()
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO mapper_scopes "
+        "(name, root_domains, cidrs, notes, created_by, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (str(name), str(root_domains), str(cidrs), str(notes),
+         str(created_by), now, now),
+    )
+    db.commit()
+    return int(cur.lastrowid)
+
+
+def ensure_default_scope(name: str, cidrs: str) -> None:
+    """Seed one scope profile from the configured CIDRs on a fresh database."""
+    if not str(cidrs or "").strip():
+        return
+    row = get_db().execute("SELECT COUNT(*) AS n FROM mapper_scopes").fetchone()
+    if row is not None and int(row["n"]) == 0:
+        create_scope(name, "", cidrs, "Seeded from the configured CIDRs.", "system")
+
+
+def update_scope(scope_id: int, **fields) -> None:
+    unknown = set(fields) - SCOPE_FIELDS
+    if unknown:
+        raise ValueError(f"Unsupported scope field(s): {', '.join(sorted(unknown))}")
+    if not fields:
+        return
+    fields.setdefault("updated_at", now_iso())
+    assignments = ", ".join(f"{name} = ?" for name in fields)
+    values = list(fields.values()) + [scope_id]
+    db = get_db()
+    db.execute(f"UPDATE mapper_scopes SET {assignments} WHERE id = ?", values)
+    db.commit()
+
+
+def delete_scope(scope_id: int) -> None:
+    db = get_db()
+    db.execute("DELETE FROM mapper_scopes WHERE id = ?", (scope_id,))
+    db.commit()
+
+
+# -- mapper jobs ------------------------------------------------------------
+
+def create_job(
+    *,
+    scope_id,
+    scope_name: str,
+    scope_domains: str,
+    scope_cidrs: str,
+    domains: str,
+    cidrs: str,
+    seeds: str,
+    active_scan: int,
+    passive_subdomains: int,
+    ports: str,
+    rate: int,
+    created_by: str,
+    created_by_id=None,
+) -> int:
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO mapper_jobs "
+        "(scope_id, scope_name, scope_domains, scope_cidrs, domains, cidrs, seeds, "
+        " active_scan, passive_subdomains, ports, rate, status, stage, progress, "
+        " created_by, created_by_id, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Queued', 0, ?, ?, ?)",
+        (
+            scope_id, str(scope_name), str(scope_domains), str(scope_cidrs),
+            str(domains), str(cidrs), str(seeds), 1 if active_scan else 0,
+            1 if passive_subdomains else 0, str(ports), int(rate),
+            str(created_by), created_by_id, now_iso(),
+        ),
+    )
+    db.commit()
+    return int(cur.lastrowid)
+
+
+def get_job(job_id: int):
+    return get_db().execute(
+        "SELECT * FROM mapper_jobs WHERE id = ?", (job_id,)
+    ).fetchone()
+
+
+def list_jobs(limit: int = 50):
+    limit = max(1, min(int(limit), 500))
+    return get_db().execute(
+        "SELECT * FROM mapper_jobs ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+
+
+def update_job(job_id: int, **fields) -> None:
+    unknown = set(fields) - JOB_FIELDS
+    if unknown:
+        raise ValueError(f"Unsupported job field(s): {', '.join(sorted(unknown))}")
+    if not fields:
+        return
+    assignments = ", ".join(f"{name} = ?" for name in fields)
+    values = list(fields.values()) + [job_id]
+    db = get_db()
+    db.execute(f"UPDATE mapper_jobs SET {assignments} WHERE id = ?", values)
+    db.commit()
+
+
+def delete_job(job_id: int) -> None:
+    db = get_db()
+    db.execute("DELETE FROM mapper_jobs WHERE id = ?", (job_id,))
+    db.commit()
+
+
+def mark_interrupted_jobs() -> None:
+    """Fail jobs left queued/running by a previous server process."""
+    db = get_db()
+    db.execute(
+        "UPDATE mapper_jobs SET status = 'failed', stage = 'Failed', progress = 100, "
+        "error = 'Interrupted by a server restart. Start a new mapping job.', "
+        "finished_at = ? WHERE status IN ('queued', 'running')",
+        (now_iso(),),
+    )
+    db.commit()
+
+
+# -- direct connection helpers for the background worker --------------------
+
+def _direct_connect(db_path):
+    conn = sqlite3.connect(str(db_path), timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_job_at(db_path, job_id: int):
+    conn = _direct_connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT * FROM mapper_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def update_job_at(db_path, job_id: int, **fields) -> None:
+    unknown = set(fields) - JOB_FIELDS
+    if unknown:
+        raise ValueError(f"Unsupported job field(s): {', '.join(sorted(unknown))}")
+    if not fields:
+        return
+    assignments = ", ".join(f"{name} = ?" for name in fields)
+    values = list(fields.values()) + [job_id]
+    conn = _direct_connect(db_path)
+    try:
+        conn.execute(f"UPDATE mapper_jobs SET {assignments} WHERE id = ?", values)
+        conn.commit()
+    finally:
+        conn.close()

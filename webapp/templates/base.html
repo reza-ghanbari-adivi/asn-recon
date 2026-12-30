@@ -25,6 +25,16 @@
         {{ icon('dashboard') }}<span>Dashboard</span>
       </a>
 
+      <div class="nav-section">Attack surface</div>
+      <a class="nav-link {{ 'active' if ep in ('mapper.index', 'mapper.job_detail') }}" href="{{ url_for('mapper.index') }}">
+        {{ icon('network') }}<span>Surface mapper</span>
+      </a>
+      {% if current_user and current_user.role == 'admin' %}
+      <a class="nav-link {{ 'active' if ep == 'mapper.scopes' }}" href="{{ url_for('mapper.scopes') }}">
+        {{ icon('sliders') }}<span>Authorized scopes</span>
+      </a>
+      {% endif %}
+
       <div class="nav-section">Inventory</div>
       <a class="nav-link {{ 'active' if ep in ('views.assets', 'views.asset_detail') }}" href="{{ nav_url('views.assets') }}">
         {{ icon('server') }}<span>Hosts</span>
@@ -95,7 +105,7 @@
         </div>
       </div>
       <div class="topbar-right">
-        {% if tags %}
+        {% if tags and not ep.startswith('mapper.') %}
         <form method="get" class="tag-form" id="tagForm">
           {% for k, v in request.args.items() if k not in ('tag', 'page') %}
           <input type="hidden" name="{{ k }}" value="{{ v }}">
@@ -121,5 +131,6 @@
   </div>
 </div>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
+{% block scripts %}{% endblock %}
 </body>
 </html>

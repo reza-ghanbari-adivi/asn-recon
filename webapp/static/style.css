@@ -768,3 +768,186 @@ details.expand-block > summary {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* ==========================================================================
+   Attack surface mapper
+   ========================================================================== */
+
+.mp-callout { margin-bottom: 16px; }
+.mp-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.mp-active-fields { margin-top: 12px; border-top: 1px dashed var(--border); padding-top: 12px; }
+.mp-active-fields[hidden] { display: none; }
+.mp-confirm { margin-top: 10px; align-items: flex-start; line-height: 1.45; }
+.mp-confirm input { margin-top: 2px; }
+
+.mp-scope-list { display: flex; flex-direction: column; }
+.mp-scope-item { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.mp-scope-item:first-child { padding-top: 0; }
+.mp-scope-item:last-child { border-bottom: 0; padding-bottom: 0; }
+
+.mp-steps { display: flex; flex-direction: column; gap: 13px; }
+.mp-steps > div { display: flex; gap: 10px; align-items: flex-start; }
+.mp-step {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+}
+
+.mp-job-head { display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.mp-job-title { min-width: 0; }
+.mp-job-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.mp-job-name { font-size: 20px; font-weight: 700; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.mp-job-actions { display: flex; flex-direction: column; gap: 9px; align-items: flex-end; }
+.mp-export-row { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.mp-job-kv { grid-template-columns: 170px 1fr; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.mp-job-kv dd .chip { margin-bottom: 2px; }
+.mp-graph-side .kv dd .chip { margin: 0 3px 3px 0; }
+
+.mp-kpi-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+
+.mp-graph-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 14px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.mp-graph-search { min-width: 220px; flex: 1 1 220px; }
+.mp-graph-types { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; padding-bottom: 4px; }
+.mp-graph-max { min-width: 110px; }
+.mp-graph-zoom { display: flex; gap: 5px; padding-bottom: 2px; }
+.mp-graph-count { padding-bottom: 5px; }
+.mp-graph-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 310px; min-height: 560px; }
+.mp-graph-stage {
+  position: relative;
+  height: 560px;
+  overflow: hidden;
+  border-right: 1px solid var(--border);
+  background:
+    radial-gradient(600px 320px at 20% 10%, rgba(79, 107, 237, .07), transparent 70%),
+    radial-gradient(520px 320px at 85% 90%, rgba(15, 157, 143, .07), transparent 70%),
+    #fbfcff;
+}
+.mp-graph-stage svg { display: block; width: 100%; height: 100%; cursor: grab; user-select: none; touch-action: none; }
+.mp-graph-stage svg.is-dragging { cursor: grabbing; }
+.mp-graph-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.mp-graph-empty[hidden] { display: none; }
+.mp-graph-side { padding: 16px 18px; overflow-y: auto; max-height: 560px; background: var(--surface); font-size: 12.5px; }
+.mp-graph-side .kv { grid-template-columns: 104px 1fr; gap: 6px 12px; margin-top: 10px; }
+
+.mp-graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 16px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.mp-graph-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.mp-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.mp-dot-domain { background: #4f6bed; }
+.mp-dot-host { background: #0f9d8f; }
+.mp-dot-external { background: #fff; border: 2px solid var(--orange); width: 10px; height: 10px; }
+.mp-dot-ip { background: #2563eb; }
+.mp-dot-high { background: #d23f4d; }
+.mp-dot-med { background: #d6a020; }
+.mp-dot-low { background: #1f9d55; }
+.mp-line { display: inline-block; width: 22px; height: 0; border-top: 2px solid #a9b7cb; flex: none; }
+.mp-line-confirmed { border-top-color: #4f6bed; }
+.mp-line-unconfirmed { border-top: 2px dashed #dd6b20; }
+
+.mp-edge { fill: none; stroke: #a9b7cb; stroke-width: 1.4; opacity: .62; }
+.mp-edge.is-confirmed { stroke: #4f6bed; }
+.mp-edge.is-unconfirmed { stroke: #dd6b20; stroke-dasharray: 4 4; }
+.mp-edge.is-exposes { stroke: #0f9d8f; }
+.mp-edge.is-dim { opacity: .07; }
+.mp-edge.is-active { opacity: 1; stroke-width: 2.6; }
+
+.mp-node { cursor: pointer; }
+.mp-node rect { stroke-width: 1.4; rx: 8; ry: 8; }
+.mp-node text { font-family: var(--font); font-size: 11.5px; fill: var(--ink); pointer-events: none; }
+.mp-node .mp-node-sub { font-size: 9.5px; fill: var(--muted); }
+.mp-node-domain rect { fill: #eef1fe; stroke: #4f6bed; }
+.mp-node-hostname rect { fill: #e6f7f4; stroke: #0f9d8f; }
+.mp-node-hostname.is-external rect { fill: #fff; stroke: var(--orange); stroke-dasharray: 4 3; }
+.mp-node-ip rect { fill: #e9f0fe; stroke: #2563eb; }
+.mp-node-ip.is-external rect { fill: #fff; stroke: var(--orange); stroke-dasharray: 4 3; }
+.mp-node-service rect { fill: #fff; stroke: #94a3b8; }
+.mp-node-service.risk-high rect { fill: #fdecee; stroke: #d23f4d; }
+.mp-node-service.risk-medium rect { fill: #fdf5dc; stroke: #d6a020; }
+.mp-node-service.risk-low rect { fill: #e8f7ee; stroke: #1f9d55; }
+.mp-node-service.risk-info rect { fill: #f1f5f9; stroke: #64748b; }
+.mp-node.is-selected rect { stroke-width: 3; filter: drop-shadow(0 4px 8px rgba(15, 23, 42, .28)); }
+.mp-node.is-neighbor rect { stroke-width: 2.4; }
+.mp-node.is-dim { opacity: .2; }
+
+.mp-chart-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
+.mp-chart { min-height: 196px; display: flex; align-items: center; justify-content: center; }
+.mp-chart svg { width: 100%; height: auto; max-height: 230px; display: block; }
+.mp-chart text { font-family: var(--font); }
+.mp-chart-empty { color: var(--muted); font-size: 12.5px; padding: 26px 8px; text-align: center; }
+
+.mp-url-list { margin-top: 6px; display: flex; flex-direction: column; gap: 2px; max-height: 190px; overflow-y: auto; }
+
+.mp-log { max-height: 340px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.mp-log-row { display: flex; gap: 10px; align-items: baseline; }
+.mp-log-row > :first-child { flex: none; }
+
+.mp-scope-edits { display: flex; flex-direction: column; gap: 16px; }
+.mp-scope-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.mp-scope-edit-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.mp-scope-edit .form { gap: 12px; }
+.mp-scope-delete { display: flex; justify-content: flex-end; padding-top: 12px; border-top: 1px dashed var(--border); }
+.mp-scope-rules { list-style: disc; padding-left: 18px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--text-2); }
+
+@media (max-width: 1240px) {
+  .mp-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 1024px) {
+  .mp-graph-wrap { grid-template-columns: 1fr; }
+  .mp-graph-stage { border-right: 0; border-bottom: 1px solid var(--border); }
+  .mp-graph-side { max-height: 280px; }
+}
+
+@media (max-width: 720px) {
+  .mp-form-grid, .mp-chart-grid { grid-template-columns: 1fr; }
+  .mp-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mp-graph-stage { height: 460px; }
+  .mp-job-actions { align-items: flex-start; }
+  .mp-export-row { justify-content: flex-start; }
+  .mp-job-kv { grid-template-columns: 1fr; gap: 2px 0; }
+  .mp-job-kv dd { margin-bottom: 8px; }
+  .mp-graph-toolbar { padding: 12px 14px; }
+}

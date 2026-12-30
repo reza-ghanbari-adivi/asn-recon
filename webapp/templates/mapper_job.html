@@ -1,0 +1,449 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Mapping job #{{ job.id }}{% endblock %}
+{% block page_title %}Mapping job #{{ job.id }}{% endblock %}
+{% block page_subtitle %}{{ job.scope_name }} · {{ job.targets_summary }}{% endblock %}
+{% block content %}
+
+<div class="back-row">
+  <a class="back-link" href="{{ url_for('mapper.index') }}">{{ icon('arrow-left', 16) }} Back to surface mapper</a>
+</div>
+
+<section class="card">
+  <div class="card-pad">
+    <div class="mp-job-head">
+      <div class="mp-job-title">
+        <div class="mp-job-badges">
+          {% if job.status == 'done' %}<span class="badge badge-ok">Done</span>
+          {% elif job.status == 'failed' %}<span class="badge status-5">Failed</span>
+          {% elif job.status == 'running' %}<span class="badge kind-badge">Running</span>
+          {% else %}<span class="badge sev-unknown">Queued</span>{% endif %}
+          {% if job.active_scan %}<span class="badge sev-high">Active service discovery</span>{% else %}<span class="badge sev-info">DNS only</span>{% endif %}
+          {% if job.passive_subdomains %}<span class="badge kind-badge">Passive subdomains</span>{% endif %}
+        </div>
+        <h2 class="mp-job-name">Attack surface: {{ job.targets_summary }}</h2>
+        <div class="small muted">
+          Scope profile <strong>{{ job.scope_name }}</strong> ·
+          started by {{ job.created_by or 'system' }} · created {{ (job.created_at or '')[:19]|replace('T', ' ') }}
+          {% if job.finished_at %} · finished {{ (job.finished_at or '')[:19]|replace('T', ' ') }}{% endif %}
+        </div>
+      </div>
+      <div class="mp-job-actions">
+        {% if result %}
+        <div class="mp-export-row">
+          <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='hostnames') }}">{{ icon('download', 15) }} Hostnames CSV</a>
+          <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='ips') }}">{{ icon('download', 15) }} IPs CSV</a>
+          <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='services') }}">{{ icon('download', 15) }} Services CSV</a>
+          <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='urls') }}">{{ icon('download', 15) }} URLs CSV</a>
+        </div>
+        {% endif %}
+        {% if can_delete and job.status not in ('queued', 'running') %}
+        <form method="post" action="{{ url_for('mapper.job_delete', job_id=job.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="btn btn-danger btn-sm" type="submit" data-confirm="Delete mapping job #{{ job.id }} and its stored results?">{{ icon('trash', 15) }} Delete job</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+
+    <dl class="kv mp-job-kv">
+      <dt>Target root domains</dt>
+      <dd>{% if job.domains_list %}{% for d in job.domains_list %}<span class="chip mono">{{ d }}</span> {% endfor %}{% else %}<span class="muted">None</span>{% endif %}</dd>
+      <dt>Target IP ranges</dt>
+      <dd>{% if job.cidrs_list %}{% for c in job.cidrs_list %}<span class="chip mono">{{ c }}</span> {% endfor %}{% else %}<span class="muted">None</span>{% endif %}</dd>
+      <dt>Seed hostnames</dt>
+      <dd>{% if job.seeds_list %}{% for s in job.seeds_list %}<span class="chip mono">{{ s }}</span> {% endfor %}{% else %}<span class="muted">None</span>{% endif %}</dd>
+      <dt>Job settings</dt>
+      <dd class="small">
+        Active ports <span class="mono">{{ job.ports }}</span> · rate <span class="mono">{{ job.rate }}</span>/s ·
+        passive subdomains {{ 'on' if job.passive_subdomains else 'off' }}
+        {% if result %} · DNS queries <span class="mono">{{ result.counts.dns_queries }}</span> ({{ result.counts.dns_failures }} failed){% endif %}
+      </dd>
+    </dl>
+  </div>
+</section>
+
+{% if job.status in ('queued', 'running') %}
+<section class="card" data-job-poll
+         data-status-url="{{ url_for('mapper.job_status', job_id=job.id) }}"
+         data-status="{{ job.status }}">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Mapping in progress</h2>
+      <div class="card-sub">This page updates automatically and reloads when the job finishes</div>
+    </div>
+    <span class="badge kind-badge" data-job-badge>{{ job.status }}</span>
+  </div>
+  <div class="card-pad">
+    <div class="coverage-line">
+      <span data-job-stage>{{ job.stage }}</span>
+      <strong data-job-progress>{{ job.progress }}%</strong>
+    </div>
+    <div class="progress"><div class="progress-fill" data-job-bar style="width: {{ job.progress }}%"></div></div>
+    <p class="note small" data-job-note>
+      {% if job.active_scan %}Reverse DNS, passive subdomain enumeration, forward resolution and the confirmed in-scope active scan run in the background.{% else %}Reverse DNS, passive subdomain enumeration and forward resolution run in the background.{% endif %}
+      You can leave this page open; the job continues on the server.
+    </p>
+  </div>
+</section>
+{% elif job.status == 'failed' %}
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Job failed</h2>
+      <div class="card-sub">The mapping run stopped before producing results</div>
+    </div>
+  </div>
+  <div class="card-pad">
+    <div class="callout callout-warn">
+      {{ icon('alert', 18) }}
+      <div><strong>Error:</strong> {{ job.error or 'Unknown error' }}</div>
+    </div>
+    <p class="note small">Check the server log (<span class="mono">logs/webapp.log</span>) for details. Adjust the target scope, limits or installed tools and start a new job.</p>
+    <a class="btn btn-primary btn-sm spaced-top" href="{{ url_for('mapper.index') }}">Start a new job</a>
+  </div>
+</section>
+{% elif result %}
+{% set counts = result.counts %}
+{% set active = result.active %}
+{% set risk = result.risk %}
+
+<section class="grid mp-kpi-grid">
+  <div class="card stat">
+    <span class="stat-label">Hostnames</span>
+    <span class="stat-value">{{ counts.hostnames }}</span>
+    <span class="stat-sub">{{ counts.in_scope_hostnames }} in scope · {{ counts.external_hostnames }} external</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">IP addresses</span>
+    <span class="stat-value">{{ counts.ips }}</span>
+    <span class="stat-sub">{{ counts.in_scope_ips }} in scope · {{ counts.external_ips }} external</span>
+  </div>
+  <div class="card stat {{ 'stat-warn' if counts.services else '' }}">
+    <span class="stat-label">Open services</span>
+    <span class="stat-value">{{ counts.services }}</span>
+    <span class="stat-sub">{{ counts.open_ips }} IP(s) with open ports</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">URLs discovered</span>
+    <span class="stat-value">{{ counts.urls }}</span>
+    <span class="stat-sub">{{ counts.observed_urls }} observed via open ports</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">DNS queries</span>
+    <span class="stat-value">{{ counts.dns_queries }}</span>
+    <span class="stat-sub">{{ counts.dns_failures }} failed · {{ counts.range_addresses }} address(es) swept for PTR</span>
+  </div>
+  <div class="card stat {{ 'stat-danger' if risk.High else ('stat-warn' if risk.Medium else '') }}">
+    <span class="stat-label">High-risk services</span>
+    <span class="stat-value">{{ risk.High }}</span>
+    <span class="stat-sub">{{ risk.Medium }} medium · {{ risk.Low }} low · {{ risk.Info }} info</span>
+  </div>
+</section>
+
+{% if active.requested %}
+  {% if active.ran %}
+  <div class="callout callout-info mp-callout">
+    {{ icon('check', 18) }}
+    <div>
+      <strong>Active service discovery ran</strong> against {{ active.scanned_ips }} in-scope address(es)
+      ({{ active.target_basis }}), ports <span class="mono">{{ active.ports }}</span>, rate <span class="mono">{{ active.rate }}</span>/s.
+      {% if active.dropped %}{{ active.dropped }} out-of-scope row(s) returned by the scanner were discarded.{% endif %}
+    </div>
+  </div>
+  {% else %}
+  <div class="callout callout-warn mp-callout">
+    {{ icon('alert', 18) }}
+    <div><strong>Active service discovery was requested but did not run:</strong> {{ active.error or 'No in-scope targets were available.' }}</div>
+  </div>
+  {% endif %}
+{% else %}
+<div class="callout callout-info mp-callout">
+  {{ icon('shield', 18) }}
+  <div>
+    <strong>DNS-only mapping.</strong> No active packets were sent to the targets. Hostnames, IPs and URLs below come from
+    PTR lookups, passive subdomain enumeration and forward DNS through the Iranian resolvers. URLs marked
+    <span class="badge kind-badge">DNS-derived</span> are candidates, not confirmed live web servers.
+  </div>
+</div>
+{% endif %}
+
+<section class="card" id="graph">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Attack surface graph</h2>
+      <div class="card-sub">Domain → hostname → IP → service relationships. Drag to pan, scroll to zoom, click a node for details.</div>
+    </div>
+    <div class="mp-graph-stats small muted">
+      <span class="mono">{{ counts.graph_nodes }}</span> node(s) · <span class="mono">{{ counts.graph_edges }}</span> edge(s)
+    </div>
+  </div>
+  <div class="mp-graph-toolbar">
+    <div class="field mp-graph-search">
+      <label for="graphSearch">Search nodes</label>
+      <input class="input input-sm" id="graphSearch" type="search" placeholder="hostname, IP, service…" data-graph-search autocomplete="off">
+    </div>
+    <div class="mp-graph-types" role="group" aria-label="Node types">
+      <label class="check-label"><input type="checkbox" value="domain" checked data-graph-type> Domains</label>
+      <label class="check-label"><input type="checkbox" value="hostname" checked data-graph-type> Hostnames</label>
+      <label class="check-label"><input type="checkbox" value="ip" checked data-graph-type> IPs</label>
+      <label class="check-label"><input type="checkbox" value="service" checked data-graph-type> Services</label>
+    </div>
+    <div class="field mp-graph-max">
+      <label for="graphMax">Max nodes</label>
+      <select class="input input-sm" id="graphMax" data-graph-max>
+        <option value="100">100</option>
+        <option value="250" selected>250</option>
+        <option value="500">500</option>
+        <option value="1000">1000</option>
+      </select>
+    </div>
+    <div class="mp-graph-zoom">
+      <button type="button" class="btn btn-outline btn-xs" data-graph-zoom="in" title="Zoom in">+</button>
+      <button type="button" class="btn btn-outline btn-xs" data-graph-zoom="out" title="Zoom out">−</button>
+      <button type="button" class="btn btn-outline btn-xs" data-graph-fit>Fit</button>
+    </div>
+    <div class="mp-graph-count small muted" data-graph-status>Loading graph…</div>
+  </div>
+  <div class="mp-graph-wrap">
+    <div class="mp-graph-stage" data-mapper-graph data-graph-url="{{ url_for('mapper.job_data', job_id=job.id) }}">
+      <div class="mp-graph-empty" data-graph-empty>Loading graph…</div>
+    </div>
+    <aside class="mp-graph-side" data-graph-details>
+      <div class="mini-title">Node details</div>
+      <p class="muted small">Click a node in the graph to inspect its hostnames, addresses, services and URLs. Search or type filters narrow the graph.</p>
+    </aside>
+  </div>
+  <div class="mp-graph-legend">
+    <span><i class="mp-dot mp-dot-domain"></i> Authorized domain</span>
+    <span><i class="mp-dot mp-dot-host"></i> In-scope hostname</span>
+    <span><i class="mp-dot mp-dot-external"></i> External (not probed)</span>
+    <span><i class="mp-dot mp-dot-ip"></i> IP address</span>
+    <span><i class="mp-dot mp-dot-high"></i> High risk service</span>
+    <span><i class="mp-dot mp-dot-med"></i> Medium risk service</span>
+    <span><i class="mp-dot mp-dot-low"></i> Low / info service</span>
+    <span><i class="mp-line mp-line-confirmed"></i> DNS-confirmed</span>
+    <span><i class="mp-line mp-line-unconfirmed"></i> PTR / TLS only</span>
+  </div>
+  <div class="card-foot-note">External hostnames and IPs are shown for context only; they are never probed. Graph display is capped by the “Max nodes” selector while all results remain in the tables and CSV exports below.</div>
+</section>
+
+<div class="grid mp-chart-grid">
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Service risk distribution</h2>
+        <div class="card-sub">Observed open services by assessed risk</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="risk" data-risk-high="{{ risk.High }}" data-risk-medium="{{ risk.Medium }}" data-risk-low="{{ risk.Low }}" data-risk-info="{{ risk.Info }}"></div>
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Top exposed services</h2>
+        <div class="card-sub">Most common service or product names across open ports</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="products" data-graph-url="{{ url_for('mapper.job_data', job_id=job.id) }}"></div>
+    </div>
+  </section>
+</div>
+
+<section class="card" id="hostnames">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Hostnames</h2>
+      <div class="card-sub">{{ result.hostnames|length }} hostname(s) discovered from PTR, seeds, root domains, passive enumeration and TLS certificates</div>
+    </div>
+  </div>
+  {% if result.hostnames %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>Hostname</th><th>Domain</th><th>Scope</th><th>Sources</th><th>IPs</th><th>CNAME</th><th>URLs</th></tr>
+      </thead>
+      <tbody>
+        {% for row in result.hostnames %}
+        <tr>
+          <td class="mono evidence">{{ row.name }}{% if row.ptr %} <span class="badge sev-unknown">PTR</span>{% endif %}</td>
+          <td class="mono small">{{ row.domain }}</td>
+          <td>
+            {% if row.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}
+            {% if not row.domain_authorized and row.in_scope %}<span class="badge sev-unknown">via IP</span>{% endif %}
+          </td>
+          <td>{% for s in row.sources %}<span class="badge kind-badge">{{ s }}</span> {% endfor %}</td>
+          <td>{% for ip in row.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+          <td class="mono small">{% for c in row.cname %}{{ c }}{% if not loop.last %}, {% endif %}{% else %}<span class="muted">—</span>{% endfor %}</td>
+          <td class="small">
+            {% if row.urls %}
+            <details class="expand">
+              <summary>{{ row.url_count }} URL(s)</summary>
+              <div class="mp-url-list">{% for u in row.urls %}<div class="mono small">{{ u }}</div>{% endfor %}</div>
+            </details>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty"><div class="empty-title">No hostnames discovered</div><div class="empty-text">PTR lookups and forward resolution returned no hostnames for these targets. Try adding seed hostnames, enabling passive subdomains, or verifying the selected root domains.</div></div>
+  {% endif %}
+</section>
+
+<section class="card" id="ips">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">IP addresses</h2>
+      <div class="card-sub">{{ result.ips|length }} address(es) from targeted ranges, PTR sweeps, forward DNS and TLS names</div>
+    </div>
+  </div>
+  {% if result.ips %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>IP address</th><th>Scope</th><th>PTR name(s)</th><th>Hostnames</th><th>Open ports</th><th>Risk</th><th>URLs</th></tr>
+      </thead>
+      <tbody>
+        {% for row in result.ips %}
+        <tr>
+          <td class="mono">{{ row.ip }}</td>
+          <td>
+            {% if row.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}
+            {% if row.in_range %}<span class="badge sev-info">In target range</span>{% endif %}
+          </td>
+          <td class="mono small evidence">{% for n in row.ptr_names %}{{ n }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">—</span>{% endfor %}</td>
+          <td class="small evidence">{% for n in row.hostnames %}{{ n }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">—</span>{% endfor %}</td>
+          <td class="small">{% for p in row.ports %}<span class="chip mono">{{ p }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+          <td>{% if row.risk %}<span class="badge sev-{{ row.risk|lower }}">{{ row.risk }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td class="small">
+            {% if row.urls %}
+            <details class="expand">
+              <summary>{{ row.urls|length }} URL(s)</summary>
+              <div class="mp-url-list">{% for u in row.urls %}<div class="mono small">{{ u }}</div>{% endfor %}</div>
+            </details>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty"><div class="empty-title">No IP addresses</div><div class="empty-text">No addresses were found in the targeted ranges or returned by forward DNS.</div></div>
+  {% endif %}
+</section>
+
+<section class="card" id="services">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Open services</h2>
+      <div class="card-sub">{{ result.services|length }} observed open TCP endpoint(s){% if not active.requested %} · active discovery was not enabled for this job{% endif %}</div>
+    </div>
+  </div>
+  {% if result.services %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>Endpoint</th><th>Service</th><th>Product / version</th><th>Risk</th><th>TLS certificate names</th><th>URLs</th></tr>
+      </thead>
+      <tbody>
+        {% for row in result.services %}
+        <tr>
+          <td class="mono"><strong>{{ row.ip }}</strong>:{{ row.port }}<div class="small muted">{{ row.protocol }}</div></td>
+          <td>{{ row.service or '—' }}{% if row.tunnel %} <span class="badge sev-unknown">{{ row.tunnel }}</span>{% endif %}</td>
+          <td class="small">{{ row.product or '' }}{% if row.product and row.version %} {% endif %}{{ row.version or '' }}{% if row.extra %}<div class="muted">{{ row.extra }}</div>{% endif %}{% if not row.product and not row.version %}<span class="muted">—</span>{% endif %}</td>
+          <td><span class="badge sev-{{ row.risk|lower }}">{{ row.risk }}</span><div class="small muted">{{ row.risk_reason }}</div></td>
+          <td class="small evidence">{% for n in row.tls_names %}<span class="chip mono">{{ n }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+          <td class="small">
+            {% if row.urls %}
+            <details class="expand">
+              <summary>{{ row.urls|length }} URL(s)</summary>
+              <div class="mp-url-list">{% for u in row.urls %}<div class="mono small">{{ u }}</div>{% endfor %}</div>
+            </details>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">
+    <div class="empty-title">No services mapped</div>
+    <div class="empty-text">
+      {% if active.requested %}Active service discovery ran but found no open ports in the scanned set.{% else %}Active service discovery was not enabled for this job. Run a new job with active discovery enabled and authorized to map ports, versions and TLS certificate names.{% endif %}
+    </div>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card" id="urls">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">URLs</h2>
+      <div class="card-sub">Observed web endpoints on open ports plus DNS-derived URL candidates for every resolved hostname</div>
+    </div>
+  </div>
+  {% if result.urls %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>URL</th><th>Type</th><th>Host</th><th>IP(s)</th><th>Sources</th></tr>
+      </thead>
+      <tbody>
+        {% for row in result.urls %}
+        <tr>
+          <td class="mono evidence">{{ row.url }}</td>
+          <td>{% if row.observed %}<span class="badge sev-high">Observed</span>{% else %}<span class="badge kind-badge">DNS-derived</span>{% endif %}</td>
+          <td class="mono small">{{ row.host }}{% if row.port %}<span class="muted">:{{ row.port }}</span>{% endif %}</td>
+          <td class="small">{% for ip in row.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+          <td>{% for s in row.sources %}<span class="badge sev-unknown">{{ s }}</span> {% endfor %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty"><div class="empty-title">No URLs</div><div class="empty-text">No hostnames or web services were discovered that could produce a URL.</div></div>
+  {% endif %}
+  <div class="card-foot-note">URLs are derived for analysis only. “Observed” URLs come from an open port identified as HTTP(S) in the active scan; “DNS-derived” URLs are candidates built from resolved hostnames and have not been requested.</div>
+</section>
+
+<section class="card" id="log">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Run log</h2>
+      <div class="card-sub">Step-by-step record of this mapping job</div>
+    </div>
+  </div>
+  <div class="card-pad">
+    <div class="mp-log">
+      {% for entry in result.log %}
+      <div class="mp-log-row"><span class="mono muted">{{ entry.ts }}</span> <span class="mono">{{ entry.message }}</span></div>
+      {% else %}
+      <p class="muted small">No log entries were recorded.</p>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+
+{% else %}
+<section class="card">
+  <div class="empty">
+    <div class="empty-icon">{{ icon('alert', 28) }}</div>
+    <div class="empty-title">Stored result unavailable</div>
+    <div class="empty-text">This job is marked done but its result file could not be loaded from the mapper results folder. Delete the job and run it again.</div>
+  </div>
+</section>
+{% endif %}
+
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='mapper.js') }}"></script>
+{% endblock %}
