@@ -180,7 +180,18 @@ Start it from the project root:
     .venv/bin/python -m webapp
     # http://127.0.0.1:5000/  (use --port or ASN_RECON_WEB_PORT to change)
 
-On Windows, open the same address in a browser while the WSL process is running (WSL forwards `localhost` automatically). Keep the process in the foreground and press Ctrl+C to stop it.
+Open that address from a browser inside WSL. Keep the process in the foreground and press Ctrl+C to stop it.
+
+**Open it from the Windows laptop.** By default the server binds to `127.0.0.1` inside WSL, which Windows cannot reach through the WSL virtual network IP. Start it on all WSL interfaces instead:
+
+    .venv/bin/python -m webapp --host 0.0.0.0 --port 5000
+
+Then browse to either of these in Windows:
+
+- `http://localhost:5000/` - WSL 2 forwards Windows `localhost` to a WSL server bound to `0.0.0.0` (no need to look up the WSL IP).
+- `http://172.19.12.249:5000/` - the WSL `eth0` address from `ip a`; it changes when WSL restarts. Use `hostname -I | awk '{print $1}'` inside WSL to print the current one.
+
+If `localhost:5000` does not answer, allow Python through Windows Defender Firewall for the "vEthernet (WSL)" network or use the `172.x.x.x` address directly. Binding `0.0.0.0` is still confined to the WSL virtual network by default, but anyone on the same machine (or anyone you later port-forward to it) can load the login page, so keep registration approval enabled and do not forward the port from the router. To stop sharing, go back to the default `127.0.0.1` binding. `--host 0.0.0.0` prints the `localhost` and WSL-IP hints at startup.
 
 **Accounts and roles**
 

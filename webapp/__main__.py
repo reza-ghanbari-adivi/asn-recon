@@ -35,6 +35,10 @@ def main(argv=None) -> None:
 
     app = create_app()
     print(f"[+] ASN Recon dashboard: http://{args.host}:{args.port}/")
+    if args.host in ("0.0.0.0", "::"):
+        print(f"[+] Bound to all interfaces: open http://localhost:{args.port}/ from Windows,")
+        print(f"    or http://<WSL-IP>:{args.port}/ (for example http://172.19.12.249:{args.port}/).")
+        print("[+] Anyone who can reach this port can open the login page; use only on a trusted network.")
     print("[+] The first account registered becomes the administrator.")
     print("[+] Press Ctrl+C to stop.")
     app.run(host=args.host, port=args.port, debug=args.debug, use_reloader=False)
