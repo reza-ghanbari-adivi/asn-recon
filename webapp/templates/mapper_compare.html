@@ -1,0 +1,516 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Compare mapping jobs{% endblock %}
+{% block page_title %}Retest comparison{% endblock %}
+{% block page_subtitle %}{% if previous %}Job #{{ previous.id }} → job #{{ job.id }}{% else %}Job #{{ job.id }}{% endif %} · {{ job.scope_name }}{% endblock %}
+{% block content %}
+
+<div class="back-row">
+  <a class="back-link" href="{{ url_for('mapper.job_detail', job_id=job.id) }}">{{ icon('arrow-left', 16) }} Back to mapping job #{{ job.id }}</a>
+</div>
+
+<section class="card">
+  <div class="card-pad">
+    <div class="mp-job-head">
+      <div class="mp-job-title">
+        <div class="mp-job-badges">
+          <span class="badge kind-badge">Comparison</span>
+          {% if job.active_scan %}<span class="badge sev-high">Active service discovery</span>{% else %}<span class="badge sev-info">DNS only</span>{% endif %}
+          {% if previous and diff and diff.summary.has_changes %}<span class="badge sev-medium">{{ diff.summary.total_changes }} change(s)</span>
+          {% elif previous and diff %}<span class="badge badge-ok">No changes</span>{% endif %}
+        </div>
+        <h2 class="mp-job-name">
+          {% if previous %}#{{ previous.id }} → #{{ job.id }}{% else %}Job #{{ job.id }} comparison{% endif %}
+        </h2>
+        <div class="small muted">
+          Scope profile <strong>{{ job.scope_name }}</strong>
+          {% if diff %}
+          · baseline finished {{ (previous.finished_at or previous.created_at or '')[:19]|replace('T', ' ') }}
+          · current finished {{ (job.finished_at or job.created_at or '')[:19]|replace('T', ' ') }}
+          {% endif %}
+        </div>
+      </div>
+      <div class="mp-job-actions">
+        {% if diff %}
+        <div class="mp-action-row">
+          <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_compare_export', job_id=job.id, against=previous.id) }}">{{ icon('download', 15) }} Diff CSV</a>
+          <a class="btn btn-primary btn-sm" href="{{ url_for('mapper.job_detail', job_id=job.id) }}">{{ icon('network', 15) }} Open job #{{ job.id }}</a>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if baseline_jobs or previous %}
+    <form method="get" action="{{ url_for('mapper.job_compare', job_id=job.id) }}" class="mp-compare-picker">
+      <div class="field">
+        <label for="against">Compare against completed job</label>
+        <select class="input input-sm" id="against" name="against">
+          <option value="" {% if not previous %}selected{% endif %}>Auto-select previous job in this scope</option>
+          {% for item in baseline_jobs %}
+          <option value="{{ item.id }}" {% if previous and item.id == previous.id %}selected{% endif %}>
+            #{{ item.id }} — {{ item.scope_name }} · {{ item.targets_summary }} · {{ (item.finished_at or item.created_at or '')[:19]|replace('T', ' ') }}
+          </option>
+          {% endfor %}
+        </select>
+        <div class="hint">Defaults to the retest source, or the nearest earlier completed job in the same scope profile with identical targets.</div>
+      </div>
+      <button class="btn btn-outline btn-sm" type="submit">{{ icon('activity', 15) }} Compare</button>
+    </form>
+    {% endif %}
+  </div>
+</section>
+
+{% if not previous %}
+<section class="card">
+  <div class="empty">
+    <div class="empty-icon">{{ icon('activity', 28) }}</div>
+    <div class="empty-title">No completed mapping job to compare against</div>
+    <div class="empty-text">
+      This is the first completed job in this scope profile, or no explicit baseline was selected.
+      Pick another completed job above, or retest this job to create a follow-up run and compare against it.
+    </div>
+    <a class="btn btn-primary btn-sm spaced-top" href="{{ url_for('mapper.job_detail', job_id=job.id) }}">Open job #{{ job.id }} to retest</a>
+  </div>
+</section>
+{% else %}
+{% set summary = diff.summary %}
+{% set ctx = diff.context %}
+{% set counts = diff.counts %}
+{% set risk = diff.risk %}
+{% set fin = diff.findings %}
+
+{% if not ctx.same_scope or not ctx.same_targets or ctx.settings_changes %}
+<div class="callout callout-warn mp-callout">
+  {{ icon('alert', 18) }}
+  <div>
+    <strong>Configuration changed between these jobs.</strong>
+    Some differences below may come from scope, target or scan-setting changes rather than infrastructure changes.
+    <ul class="mp-context-list">
+      {% if not ctx.same_scope %}<li>Scope profile changed (baseline: {{ previous.scope_name }}; current: {{ job.scope_name }}).</li>{% endif %}
+      {% if not ctx.same_targets %}
+      <li>Targets changed{% for change in ctx.target_changes %}: {{ change.label }} added [{{ change.added|join(', ') or '—' }}], removed [{{ change.removed|join(', ') or '—' }}]{% endfor %}.</li>
+      {% endif %}
+      {% if ctx.settings_changes %}
+      <li>Settings changed: {% for change in ctx.settings_changes %}{{ change.label }} {{ change.previous }} → {{ change.current }}{% if not loop.last %}, {% endif %}{% endfor %}.</li>
+      {% endif %}
+    </ul>
+  </div>
+</div>
+{% endif %}
+
+{% if not summary.has_changes %}
+<div class="callout callout-info mp-callout">
+  {{ icon('check', 18) }}
+  <div><strong>No differences detected.</strong> Hostnames, IPs, services, URLs and findings match between job #{{ previous.id }} and job #{{ job.id }}.</div>
+</div>
+{% endif %}
+
+<section class="grid mp-kpi-grid mp-diff-kpis">
+  <div class="card stat">
+    <span class="stat-label">Hostnames</span>
+    <span class="stat-value">{{ counts.current.hostnames }}</span>
+    <span class="stat-sub">was {{ counts.previous.hostnames }} ({{ '%+d'|format(counts.delta.hostnames) }}) · +{{ summary.added_hostnames }} / −{{ summary.removed_hostnames }} · {{ summary.changed_hostnames }} changed</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">IP addresses</span>
+    <span class="stat-value">{{ counts.current.ips }}</span>
+    <span class="stat-sub">was {{ counts.previous.ips }} ({{ '%+d'|format(counts.delta.ips) }}) · +{{ summary.added_ips }} / −{{ summary.removed_ips }} · {{ summary.changed_ips }} changed</span>
+  </div>
+  <div class="card stat {{ 'stat-warn' if summary.added_services else '' }}">
+    <span class="stat-label">Open services</span>
+    <span class="stat-value">{{ counts.current.services }}</span>
+    <span class="stat-sub">was {{ counts.previous.services }} ({{ '%+d'|format(counts.delta.services) }}) · +{{ summary.added_services }} / −{{ summary.removed_services }} · {{ summary.changed_services }} changed</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">URLs</span>
+    <span class="stat-value">{{ counts.current.urls }}</span>
+    <span class="stat-sub">was {{ counts.previous.urls }} ({{ '%+d'|format(counts.delta.urls) }}) · +{{ summary.added_urls }} / −{{ summary.removed_urls }} · {{ summary.changed_urls }} changed</span>
+  </div>
+  <div class="card stat {{ 'stat-danger' if fin.by_severity.current.High or fin.new else ('stat-warn' if fin.by_severity.current.Medium else '') }}">
+    <span class="stat-label">Assessment findings</span>
+    <span class="stat-value">{{ counts.current.findings }}</span>
+    <span class="stat-sub">was {{ counts.previous.findings }} ({{ '%+d'|format(counts.delta.findings) }}) · {{ summary.new_findings }} new / {{ summary.resolved_findings }} resolved · {{ summary.changed_findings }} changed</span>
+  </div>
+  <div class="card stat {{ 'stat-danger' if risk.current.High else ('stat-warn' if risk.current.Medium else '') }}">
+    <span class="stat-label">High-risk services</span>
+    <span class="stat-value">{{ risk.current.High }}</span>
+    <span class="stat-sub">was {{ risk.previous.High }} ({{ '%+d'|format(risk.delta.High) }}) · Medium {{ risk.current.Medium }} ({{ '%+d'|format(risk.delta.Medium) }})</span>
+  </div>
+</section>
+
+<div class="grid mp-chart-grid">
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Surface size: previous vs current</h2>
+        <div class="card-sub">Job #{{ previous.id }} compared with job #{{ job.id }}</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="compare-counts" data-diff-url="{{ url_for('mapper.job_diff', job_id=job.id, against=previous.id) }}"></div>
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Findings and risk by severity</h2>
+        <div class="card-sub">Previous vs current severity distribution · F = assessment findings, R = open-service risk</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="compare-severity" data-diff-url="{{ url_for('mapper.job_diff', job_id=job.id, against=previous.id) }}"></div>
+    </div>
+  </section>
+</div>
+
+<section class="card" id="findings-diff">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Finding changes</h2>
+      <div class="card-sub">{{ summary.new_findings }} new · {{ summary.resolved_findings }} resolved · {{ summary.changed_findings }} changed · {{ summary.persisted_findings }} unchanged</div>
+    </div>
+    <div class="mp-sev-summary">
+      {% for name in ['High', 'Medium', 'Low', 'Info'] %}
+      <span class="badge sev-{{ name|lower }}">{{ name }} {{ fin.by_severity.current[name] }} ({{ '%+d'|format(fin.by_severity.delta[name]) }})</span>
+      {% endfor %}
+    </div>
+  </div>
+  <div class="card-pad mp-diff-stack">
+    <h3 class="mp-subhead">New findings <span class="badge sev-high">{{ fin.new|length }}</span></h3>
+    {% if fin.new %}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Severity</th><th>Finding</th><th>Target</th><th>Evidence</th><th>Remediation</th></tr></thead>
+        <tbody>
+          {% for row in fin.new %}
+          <tr>
+            <td><span class="badge sev-{{ row.severity|lower }}">{{ row.severity }}</span></td>
+            <td><strong>{{ row.title }}</strong><div class="small muted">{{ row.category }}</div><div class="small mp-finding-impact">{{ row.impact }}</div></td>
+            <td class="mono small">{{ row.target }}{% if row.service %}<div class="muted">{{ row.service }}</div>{% endif %}</td>
+            <td class="small">{{ row.evidence }}</td>
+            <td class="small">{{ row.remediation }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}<p class="muted small">No new findings.</p>{% endif %}
+
+    <h3 class="mp-subhead">Resolved findings <span class="badge badge-ok">{{ fin.resolved|length }}</span></h3>
+    {% if fin.resolved %}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Severity</th><th>Finding</th><th>Target</th><th>Evidence in previous job</th></tr></thead>
+        <tbody>
+          {% for row in fin.resolved %}
+          <tr>
+            <td><span class="badge sev-{{ row.severity|lower }}">{{ row.severity }}</span></td>
+            <td><strong>{{ row.title }}</strong><div class="small muted">{{ row.category }}</div></td>
+            <td class="mono small">{{ row.target }}</td>
+            <td class="small">{{ row.evidence }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}<p class="muted small">No findings were resolved since the baseline job.</p>{% endif %}
+
+    {% if fin.changed %}
+    <h3 class="mp-subhead">Changed findings <span class="badge sev-medium">{{ fin.changed|length }}</span></h3>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Finding</th><th>Target</th><th>Changes</th></tr></thead>
+        <tbody>
+          {% for row in fin.changed %}
+          <tr>
+            <td><span class="badge sev-{{ row.after.severity|lower }}">{{ row.after.severity }}</span> <strong>{{ row.after.title }}</strong></td>
+            <td class="mono small">{{ row.after.target }}</td>
+            <td class="small">{% for change in row.changes %}<div>{{ change }}</div>{% endfor %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card" id="services-diff">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Service changes</h2>
+      <div class="card-sub">{{ summary.added_services }} added · {{ summary.removed_services }} removed · {{ summary.changed_services }} changed</div>
+    </div>
+  </div>
+  <div class="card-pad mp-diff-stack">
+    {% if diff.services.added %}
+    <h3 class="mp-subhead">Newly exposed services <span class="badge sev-high">{{ diff.services.added|length }}</span></h3>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Endpoint</th><th>Service</th><th>Product / version</th><th>Category</th><th>Risk</th><th>TLS names</th></tr></thead>
+        <tbody>
+          {% for row in diff.services.added %}
+          <tr>
+            <td class="mono"><strong>{{ row.ip }}</strong>:{{ row.port }}</td>
+            <td>{{ row.service or '—' }}{% if row.tunnel %} <span class="badge sev-unknown">{{ row.tunnel }}</span>{% endif %}</td>
+            <td class="small">{{ row.product or '' }}{% if row.product and row.version %} {% endif %}{{ row.version or '' }}{% if not row.product and not row.version %}<span class="muted">—</span>{% endif %}</td>
+            <td class="small">{{ row.category or '—' }}</td>
+            <td><span class="badge sev-{{ row.risk|lower }}">{{ row.risk }}</span>{% if row.finding_count %}<div class="small muted">{{ row.finding_count }} finding(s)</div>{% endif %}</td>
+            <td class="small evidence">{% for n in row.tls_names %}<span class="chip mono">{{ n }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    {% if diff.services.removed %}
+    <h3 class="mp-subhead">Closed / removed services <span class="badge badge-ok">{{ diff.services.removed|length }}</span></h3>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Endpoint</th><th>Service</th><th>Product / version</th><th>Category</th><th>Risk in previous job</th></tr></thead>
+        <tbody>
+          {% for row in diff.services.removed %}
+          <tr>
+            <td class="mono"><strong>{{ row.ip }}</strong>:{{ row.port }}</td>
+            <td>{{ row.service or '—' }}</td>
+            <td class="small">{{ row.product or '' }} {{ row.version or '' }}</td>
+            <td class="small">{{ row.category or '—' }}</td>
+            <td><span class="badge sev-{{ row.risk|lower }}">{{ row.risk }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    {% if diff.services.changed %}
+    <h3 class="mp-subhead">Changed services <span class="badge sev-medium">{{ diff.services.changed|length }}</span></h3>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Endpoint</th><th>Changes</th><th>Risk direction</th></tr></thead>
+        <tbody>
+          {% for row in diff.services.changed %}
+          <tr>
+            <td class="mono"><strong>{{ row.ip }}</strong>:{{ row.port }}</td>
+            <td class="small">{% for change in row.changes %}<div>{{ change }}</div>{% endfor %}</td>
+            <td>
+              {% if row.risk_direction == 'up' %}<span class="badge sev-high">Risk increased</span>
+              {% elif row.risk_direction == 'down' %}<span class="badge badge-ok">Risk decreased</span>
+              {% else %}<span class="badge sev-unknown">Unchanged</span>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    {% if not diff.services.added and not diff.services.removed and not diff.services.changed %}
+    <p class="muted small">No service changes between these jobs.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card" id="ips-diff">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">IP address changes</h2>
+      <div class="card-sub">{{ summary.added_ips }} added · {{ summary.removed_ips }} removed · {{ summary.changed_ips }} changed</div>
+    </div>
+  </div>
+  <div class="card-pad mp-diff-stack">
+    {% if diff.ips.added or diff.ips.removed or diff.ips.changed %}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Change</th><th>IP address</th><th>Scope</th><th>Hostnames</th><th>Open ports</th><th>Risk</th><th>Details</th></tr></thead>
+        <tbody>
+          {% for row in diff.ips.added %}
+          <tr>
+            <td><span class="badge sev-info">Added</span></td>
+            <td class="mono">{{ row.ip }}</td>
+            <td>{% if row.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}</td>
+            <td class="small">{% for n in row.hostnames %}{{ n }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td class="small">{% for p in row.ports %}<span class="chip mono">{{ p }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% if row.risk %}<span class="badge sev-{{ row.risk|lower }}">{{ row.risk }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+            <td class="small muted">New address in results</td>
+          </tr>
+          {% endfor %}
+          {% for row in diff.ips.removed %}
+          <tr>
+            <td><span class="badge sev-unknown">Removed</span></td>
+            <td class="mono">{{ row.ip }}</td>
+            <td>{% if row.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}</td>
+            <td class="small">{% for n in row.hostnames %}{{ n }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td class="small">{% for p in row.ports %}<span class="chip mono">{{ p }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% if row.risk %}<span class="badge sev-{{ row.risk|lower }}">{{ row.risk }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+            <td class="small muted">No longer present in results</td>
+          </tr>
+          {% endfor %}
+          {% for row in diff.ips.changed %}
+          <tr>
+            <td><span class="badge sev-medium">Changed</span></td>
+            <td class="mono">{{ row.ip }}</td>
+            <td>{% if row.after.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}</td>
+            <td class="small">{% for n in row.after.hostnames %}{{ n }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td class="small">{% for p in row.after.ports %}<span class="chip mono">{{ p }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% if row.after.risk %}<span class="badge sev-{{ row.after.risk|lower }}">{{ row.after.risk }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+            <td class="small">{% for change in row.changes %}<div>{{ change }}</div>{% endfor %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted small">No IP address changes between these jobs.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card" id="hostnames-diff">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Hostname changes</h2>
+      <div class="card-sub">{{ summary.added_hostnames }} added · {{ summary.removed_hostnames }} removed · {{ summary.changed_hostnames }} changed</div>
+    </div>
+  </div>
+  <div class="card-pad mp-diff-stack">
+    {% if diff.hostnames.added or diff.hostnames.removed or diff.hostnames.changed %}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Change</th><th>Hostname</th><th>Domain</th><th>Scope</th><th>IPs</th><th>Sources</th><th>Details</th></tr></thead>
+        <tbody>
+          {% for row in diff.hostnames.added %}
+          <tr>
+            <td><span class="badge sev-info">Added</span></td>
+            <td class="mono">{{ row.name }}</td>
+            <td class="mono small">{{ row.domain }}</td>
+            <td>{% if row.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}</td>
+            <td class="small">{% for ip in row.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% for s in row.sources %}<span class="badge kind-badge">{{ s }}</span> {% endfor %}</td>
+            <td class="small muted">{{ row.url_count }} URL(s)</td>
+          </tr>
+          {% endfor %}
+          {% for row in diff.hostnames.removed %}
+          <tr>
+            <td><span class="badge sev-unknown">Removed</span></td>
+            <td class="mono">{{ row.name }}</td>
+            <td class="mono small">{{ row.domain }}</td>
+            <td>{% if row.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}</td>
+            <td class="small">{% for ip in row.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% for s in row.sources %}<span class="badge kind-badge">{{ s }}</span> {% endfor %}</td>
+            <td class="small muted">No longer resolved or discovered</td>
+          </tr>
+          {% endfor %}
+          {% for row in diff.hostnames.changed %}
+          <tr>
+            <td><span class="badge sev-medium">Changed</span></td>
+            <td class="mono">{{ row.name }}</td>
+            <td class="mono small">{{ row.after.domain }}</td>
+            <td>{% if row.after.in_scope %}<span class="badge badge-ok">In scope</span>{% else %}<span class="badge sev-high">External</span>{% endif %}</td>
+            <td class="small">{% for ip in row.after.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% for s in row.after.sources %}<span class="badge kind-badge">{{ s }}</span> {% endfor %}</td>
+            <td class="small">{% for change in row.changes %}<div>{{ change }}</div>{% endfor %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted small">No hostname changes between these jobs.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card" id="urls-diff">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">URL changes</h2>
+      <div class="card-sub">{{ summary.added_urls }} added · {{ summary.removed_urls }} removed · {{ summary.changed_urls }} changed</div>
+    </div>
+  </div>
+  <div class="card-pad mp-diff-stack">
+    {% if diff.urls.added or diff.urls.removed or diff.urls.changed %}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Change</th><th>URL</th><th>Type</th><th>IPs</th><th>Sources</th><th>Details</th></tr></thead>
+        <tbody>
+          {% for row in diff.urls.added %}
+          <tr>
+            <td><span class="badge sev-info">Added</span></td>
+            <td class="mono small">{{ row.url }}</td>
+            <td>{% if row.observed %}<span class="badge sev-high">Observed</span>{% else %}<span class="badge kind-badge">DNS-derived</span>{% endif %}</td>
+            <td class="small">{% for ip in row.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% for s in row.sources %}<span class="badge sev-unknown">{{ s }}</span> {% endfor %}</td>
+            <td class="small muted">New URL candidate</td>
+          </tr>
+          {% endfor %}
+          {% for row in diff.urls.removed %}
+          <tr>
+            <td><span class="badge sev-unknown">Removed</span></td>
+            <td class="mono small">{{ row.url }}</td>
+            <td>{% if row.observed %}<span class="badge sev-high">Observed</span>{% else %}<span class="badge kind-badge">DNS-derived</span>{% endif %}</td>
+            <td class="small">{% for ip in row.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% for s in row.sources %}<span class="badge sev-unknown">{{ s }}</span> {% endfor %}</td>
+            <td class="small muted">No longer derived</td>
+          </tr>
+          {% endfor %}
+          {% for row in diff.urls.changed %}
+          <tr>
+            <td><span class="badge sev-medium">Changed</span></td>
+            <td class="mono small">{{ row.url }}</td>
+            <td>{% if row.after.observed %}<span class="badge sev-high">Observed</span>{% else %}<span class="badge kind-badge">DNS-derived</span>{% endif %}</td>
+            <td class="small">{% for ip in row.after.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+            <td>{% for s in row.after.sources %}<span class="badge sev-unknown">{{ s }}</span> {% endfor %}</td>
+            <td class="small">{% for change in row.changes %}<div>{{ change }}</div>{% endfor %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted small">No URL changes between these jobs.</p>
+    {% endif %}
+  </div>
+</section>
+
+{% if ctx.settings_changes or ctx.target_changes or not ctx.same_scope %}
+<section class="card" id="config-diff">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Configuration and target changes</h2>
+      <div class="card-sub">Context that may explain differences in the sections above</div>
+    </div>
+  </div>
+  <div class="card-pad mp-diff-stack">
+    {% if not ctx.same_scope %}
+    <p class="small"><strong>Scope profile:</strong> baseline {{ previous.scope_name }} → current {{ job.scope_name }}</p>
+    {% endif %}
+    {% if ctx.settings_changes %}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Setting</th><th>Previous job #{{ previous.id }}</th><th>Current job #{{ job.id }}</th></tr></thead>
+        <tbody>
+          {% for change in ctx.settings_changes %}
+          <tr><td>{{ change.label }}</td><td class="mono small">{{ change.previous }}</td><td class="mono small">{{ change.current }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% for change in ctx.target_changes %}
+    <div class="small">
+      <strong>{{ change.label }}</strong>:
+      {% if change.added %}added {% for item in change.added %}<span class="chip mono">{{ item }}</span> {% endfor %}{% endif %}
+      {% if change.removed %}removed {% for item in change.removed %}<span class="chip mono">{{ item }}</span> {% endfor %}{% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endif %}
+
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='mapper.js') }}"></script>
+{% endblock %}

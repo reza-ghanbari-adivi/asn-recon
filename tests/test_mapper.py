@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -237,6 +238,13 @@ class MapperTestCase(unittest.TestCase):
         data = {"csrf_token": token}
         data.update(payload)
         return client.post("/mapper/jobs", data=data, follow_redirects=follow)
+
+    def post_retest(self, job_id, payload=None, client=None, follow=False):
+        client = client or self.client
+        token = self.csrf(f"/mapper/job/{job_id}", client=client)
+        data = {"csrf_token": token}
+        data.update(payload or {})
+        return client.post(f"/mapper/job/{job_id}/retest", data=data, follow_redirects=follow)
 
     def audit_actions(self, app=None):
         app = app or self.app
@@ -898,6 +906,328 @@ class MapperWebTests(MapperTestCase):
         self.assertIsNone(self.get_job(job_id))
 
 
+    def test_assessment_findings_page_charts_csv_and_legacy_results(self):
+        self.login_admin()
+        scoped_id = self.create_scope("Scoped", "example.test", "192.0.2.0/24")
+        response = self.post_job(
+            self.job_payload(scoped_id, active_scan="1", authorized="1"),
+        )
+        self.assertEqual(response.status_code, 302)
+        job_id = int(response.headers["Location"].rsplit("/", 1)[1])
+
+        html = self.assert_ok(
+            self.client.get(f"/mapper/job/{job_id}"),
+            "Vulnerability assessment findings",
+            "MySQL service exposed",
+            "Exposed database",
+            "Findings CSV",
+            "Assessment methodology and limitations",
+            'data-chart="categories"',
+            'data-chart="findings"',
+            'data-chart="ips"',
+            'data-chart="tls"',
+            "TLS certificate posture",
+            "Service categories",
+        )
+        self.assertIn("1 review lead(s)", html)
+
+        data = self.client.get(f"/mapper/job/{job_id}/data.json").get_json()
+        self.assertEqual(data["counts"]["findings"], 1)
+        self.assertEqual(data["counts"]["high_findings"], 1)
+        assessment = data["assessment"]
+        self.assertEqual(assessment["by_severity"], {"High": 1, "Medium": 0, "Low": 0, "Info": 0})
+        self.assertEqual(assessment["findings"][0]["title"], "MySQL service exposed")
+        self.assertEqual(assessment["findings"][0]["target"], "192.0.2.11:3306")
+        self.assertTrue(assessment["coverage"]["active_scan_ran"])
+        self.assertEqual(assessment["coverage"]["versioned_services"], 3)
+        self.assertEqual(assessment["coverage"]["services_with_findings"], 1)
+        mysql = [row for row in data["services"] if row["port"] == 3306][0]
+        self.assertEqual(mysql["finding_count"], 1)
+        self.assertEqual(mysql["finding_severity"], "High")
+        self.assertEqual(mysql["category"], "Exposed database")
+        ip_row = [row for row in data["ips"] if row["ip"] == "192.0.2.11"][0]
+        self.assertEqual(ip_row["finding_count"], 1)
+        graph = {node["id"]: node for node in data["graph"]["nodes"]}
+        self.assertEqual(graph["service:192.0.2.11:3306"]["finding_count"], 1)
+        self.assertEqual(graph["service:192.0.2.11:3306"]["category"], "Exposed database")
+        # Existing graph shape is unchanged by assessment metadata.
+        self.assertEqual(len(data["graph"]["nodes"]), 17)
+        self.assertEqual(len(data["graph"]["edges"]), 19)
+
+        export = self.client.get(f"/mapper/job/{job_id}/export/findings.csv")
+        self.assertEqual(export.status_code, 200)
+        text = export.get_data(as_text=True)
+        self.assertIn(
+            "Severity,Category,Finding,Target,IP,Port,Service,Confidence,Evidence,Impact,Remediation,References",
+            text,
+        )
+        self.assertIn("MySQL service exposed", text)
+        self.assertIn("192.0.2.11:3306", text)
+
+        # A stored result from before the assessment existed must still render.
+        row = self.get_job(job_id)
+        result_path = Path(row["result_file"])
+        legacy = json.loads(result_path.read_text(encoding="utf-8"))
+        legacy.pop("assessment", None)
+        for key in ("findings", "high_findings", "medium_findings", "low_findings", "info_findings"):
+            legacy["counts"].pop(key, None)
+        result_path.write_text(json.dumps(legacy), encoding="utf-8")
+        legacy_html = self.assert_ok(
+            self.client.get(f"/mapper/job/{job_id}"),
+            "This stored result predates the vulnerability assessment",
+            "Not assessed",
+        )
+        self.assertNotIn("Assessment methodology and limitations", legacy_html)
+
+    def test_retest_requires_authorization_clones_and_compares(self):
+        self.login_admin()
+        scoped_id = self.create_scope("Scoped", "example.test", "192.0.2.0/24")
+        response = self.post_job(
+            self.job_payload(scoped_id, active_scan="1", authorized="1"),
+        )
+        source_id = int(response.headers["Location"].rsplit("/", 1)[1])
+        self.assertEqual(self.jobs_count(), 1)
+
+        refused = self.post_retest(source_id, follow=True)
+        self.assert_ok(refused, "Confirm you are authorized to actively scan")
+        self.assertEqual(self.jobs_count(), 1)
+
+        created = self.post_retest(source_id, {"authorized": "1"})
+        self.assertEqual(created.status_code, 302)
+        new_id = int(created.headers["Location"].rsplit("/", 1)[1])
+        self.assertNotEqual(new_id, source_id)
+        self.assertEqual(self.jobs_count(), 2)
+        source = self.get_job(source_id)
+        clone = self.get_job(new_id)
+        for field in ("scope_id", "scope_name", "scope_domains", "scope_cidrs",
+                      "domains", "cidrs", "seeds", "active_scan",
+                      "passive_subdomains", "ports", "rate"):
+            self.assertEqual(clone[field], source[field], field)
+        self.assertEqual(clone["retest_of"], source_id)
+        self.assertEqual(clone["status"], "done")
+        self.assertEqual(clone["created_by"], "admin")
+        self.assertIn("mapper.job_retested", self.audit_actions())
+
+        html = self.assert_ok(
+            self.client.get(f"/mapper/job/{new_id}"),
+            f"Retest of #{source_id}",
+            f"Compare with #{source_id}",
+            "Retest this job",
+        )
+        self.assertIn(f"/mapper/job/{new_id}/retest", html)
+
+        compare_html = self.assert_ok(
+            self.client.get(f"/mapper/job/{new_id}/compare"),
+            "Retest comparison",
+            f"#{source_id} → #{new_id}",
+            "No differences detected",
+            "Finding changes",
+            'data-chart="compare-counts"',
+            'data-chart="compare-severity"',
+        )
+        self.assertIn("No differences detected", compare_html)
+        diff = self.client.get(f"/mapper/job/{new_id}/diff.json").get_json()
+        self.assertFalse(diff["summary"]["has_changes"])
+        self.assertEqual(diff["summary"]["persisted_findings"], 1)
+        self.assertTrue(diff["context"]["same_scope"])
+        self.assertTrue(diff["context"]["same_targets"])
+        csv_response = self.client.get(f"/mapper/job/{new_id}/compare.csv")
+        self.assertEqual(csv_response.status_code, 200)
+        self.assertIn('attachment; filename="mapper_compare_', csv_response.headers["Content-Disposition"])
+        self.assertTrue(csv_response.get_data(as_text=True).startswith("Entity,Change,Target,Detail"))
+
+        # DNS-only retests do not require the active-scan authorization checkbox.
+        dns_response = self.post_job(self.job_payload(scoped_id))
+        dns_id = int(dns_response.headers["Location"].rsplit("/", 1)[1])
+        dns_retest = self.post_retest(dns_id)
+        self.assertEqual(dns_retest.status_code, 302)
+        self.assertEqual(self.get_job(int(dns_retest.headers["Location"].rsplit("/", 1)[1]))["retest_of"], dns_id)
+        self.assertEqual(self.get_job(dns_id)["active_scan"], 0)
+
+    def test_retest_revalidates_scope_and_allows_other_users(self):
+        self.login_admin()
+        scoped_id = self.create_scope("Narrow", "example.test", "192.0.2.0/24")
+        response = self.post_job(
+            self.job_payload(scoped_id, active_scan="1", authorized="1"),
+        )
+        job_id = int(response.headers["Location"].rsplit("/", 1)[1])
+
+        with self.app.app_context():
+            db.update_scope(scoped_id, cidrs="192.0.2.16/29")
+        narrowed = self.post_retest(job_id, {"authorized": "1"}, follow=True)
+        self.assert_ok(narrowed, "outside this scope profile")
+        self.assertEqual(self.jobs_count(), 1)
+
+        with self.app.app_context():
+            db.update_scope(scoped_id, cidrs="192.0.2.0/24")
+        other = self.make_user_client("bob")
+        token = self.csrf(f"/mapper/job/{job_id}", client=other)
+        allowed = other.post(
+            f"/mapper/job/{job_id}/retest",
+            data={"csrf_token": token, "authorized": "1"},
+        )
+        self.assertEqual(allowed.status_code, 302)
+        new_id = int(allowed.headers["Location"].rsplit("/", 1)[1])
+        clone = self.get_job(new_id)
+        self.assertEqual(clone["retest_of"], job_id)
+        self.assertEqual(clone["created_by"], "bob")
+
+        with self.app.app_context():
+            db.delete_scope(scoped_id)
+        missing = self.post_retest(new_id, {"authorized": "1"}, follow=True, client=other)
+        self.assert_ok(missing, "scope profile no longer exists")
+        self.assertEqual(self.jobs_count(), 2)
+
+        # A queued job cannot be retested while it is still pending.
+        with self.app.app_context():
+            temp_scope = db.create_scope("Queued", "example.test", "192.0.2.0/24", "", "admin")
+            queued_id = db.create_job(
+                scope_id=temp_scope, scope_name="Queued",
+                scope_domains="example.test", scope_cidrs="192.0.2.0/24",
+                domains="example.test", cidrs="", seeds="",
+                active_scan=0, passive_subdomains=1, ports="web", rate=150,
+                created_by="admin", created_by_id=1,
+            )
+        queued = self.post_retest(queued_id)
+        self.assertEqual(queued.status_code, 409)
+
+    def test_compare_view_detects_added_removed_and_changed_items(self):
+        self.login_admin()
+        scoped_id = self.create_scope("Scoped", "example.test", "192.0.2.0/24")
+        first = self.post_job(
+            self.job_payload(scoped_id, active_scan="1", authorized="1"),
+        )
+        first_id = int(first.headers["Location"].rsplit("/", 1)[1])
+
+        # Second run: MySQL closes, Redis appears on .12, nginx on .10:80 is
+        # replaced by a vulnerable Apache banner, and www moves to .12.
+        self.scanner_rows = [
+            {
+                "ip": "192.0.2.10", "port": 80, "protocol": "tcp", "service": "http",
+                "product": "Apache httpd", "version": "2.4.49",
+            },
+            {
+                "ip": "192.0.2.10", "port": 443, "protocol": "tcp", "service": "http",
+                "tunnel": "ssl", "product": "nginx", "version": "1.24.0",
+                "tls_names": ["www.example.test", "*.example.test"],
+            },
+            {
+                "ip": "192.0.2.12", "port": 6379, "protocol": "tcp", "service": "redis",
+                "product": "Redis", "version": "7.0",
+            },
+            {"ip": "203.0.113.5", "port": 22, "protocol": "tcp", "service": "ssh"},
+        ]
+        self.dns_records["www.example.test"] = {"A": ["192.0.2.12"]}
+        second = self.post_job(
+            self.job_payload(scoped_id, active_scan="1", authorized="1"),
+        )
+        second_id = int(second.headers["Location"].rsplit("/", 1)[1])
+
+        diff = self.client.get(f"/mapper/job/{second_id}/diff.json").get_json()
+        self.assertEqual(diff["previous"]["id"], first_id)
+        self.assertEqual(diff["current"]["id"], second_id)
+        self.assertEqual(diff["summary"]["added_services"], 1)
+        self.assertEqual(diff["summary"]["removed_services"], 1)
+        self.assertGreaterEqual(diff["summary"]["changed_services"], 1)
+        self.assertEqual(diff["summary"]["added_ips"], 0)
+        self.assertGreaterEqual(diff["summary"]["changed_hostnames"], 1)
+        self.assertGreaterEqual(diff["summary"]["new_findings"], 2)
+        self.assertGreaterEqual(diff["summary"]["resolved_findings"], 1)
+        added_ports = {(row["ip"], row["port"]) for row in diff["services"]["added"]}
+        removed_ports = {(row["ip"], row["port"]) for row in diff["services"]["removed"]}
+        self.assertEqual(added_ports, {("192.0.2.12", 6379)})
+        self.assertEqual(removed_ports, {("192.0.2.11", 3306)})
+        changed = {row["key"]: row for row in diff["services"]["changed"]}
+        self.assertIn("192.0.2.10:80", changed)
+        self.assertIn("Version: 1.24.0 → 2.4.49", changed["192.0.2.10:80"]["changes"])
+        new_titles = {row["title"] for row in diff["findings"]["new"]}
+        resolved_titles = {row["title"] for row in diff["findings"]["resolved"]}
+        self.assertIn("Redis service exposed", new_titles)
+        self.assertIn("Apache httpd 2.4.49/2.4.50 path traversal/RCE candidate", new_titles)
+        self.assertIn("MySQL service exposed", resolved_titles)
+        self.assertEqual(diff["findings"]["by_severity"]["delta"]["High"], 1)
+        self.assertEqual(diff["risk"]["delta"]["High"], 0)
+        self.assertEqual(diff["risk"]["current"]["High"], 1)
+        self.assertGreater(diff["counts"]["delta"]["findings"], 0)
+
+        html = self.assert_ok(
+            self.client.get(f"/mapper/job/{second_id}/compare"),
+            "Comparison",
+            "Newly exposed services",
+            "Closed / removed services",
+            "Changed services",
+            "New findings",
+            "Resolved findings",
+            "MySQL service exposed",
+            "Redis service exposed",
+            "Apache httpd 2.4.49/2.4.50 path traversal/RCE candidate",
+            "Version: 1.24.0 → 2.4.49",
+        )
+        self.assertNotIn("Configuration changed between these jobs", html)
+
+        csv_response = self.client.get(f"/mapper/job/{second_id}/compare.csv?against={first_id}")
+        self.assertEqual(csv_response.status_code, 200)
+        csv_text = csv_response.get_data(as_text=True)
+        self.assertIn("Service,added,192.0.2.12:6379", csv_text)
+        self.assertIn("Service,removed,192.0.2.11:3306", csv_text)
+        self.assertIn("Finding,new,192.0.2.12:6379 Redis service exposed", csv_text)
+        self.assertIn("Finding,resolved,192.0.2.11:3306 MySQL service exposed", csv_text)
+
+        # Job page links to the comparison and the dashboard shows the trend chart.
+        self.assert_ok(
+            self.client.get(f"/mapper/job/{second_id}"),
+            f"Compare with #{first_id}",
+        )
+        self.assert_ok(self.client.get("/mapper/"), "Compare →", 'data-chart="trend"', "Recent completed job trend")
+
+        # Explicit baseline, self-comparison and missing baseline errors.
+        cross = self.client.get(f"/mapper/job/{first_id}/compare?against={second_id}")
+        self.assertEqual(cross.status_code, 200)
+        cross_html = cross.get_data(as_text=True)
+        self.assertIn("New findings", cross_html)
+        self.assertIn("MySQL service exposed", cross_html)
+        self_not = self.client.get(f"/mapper/job/{second_id}/compare?against={second_id}", follow_redirects=True)
+        self.assert_ok(self_not, "cannot be compared with itself")
+        missing = self.client.get(f"/mapper/job/{second_id}/compare?against=9999", follow_redirects=True)
+        self.assert_ok(missing, "was not found")
+        bad_json = self.client.get(f"/mapper/job/{second_id}/diff.json?against=9999")
+        self.assertEqual(bad_json.status_code, 404)
+        self.assertIn("error", bad_json.get_json())
+        missing_csv = self.client.get(f"/mapper/job/{second_id}/compare.csv?against=9999")
+        self.assertEqual(missing_csv.status_code, 400)
+
+    def test_compare_first_job_has_no_baseline_and_context_changes(self):
+        self.login_admin()
+        scoped_id = self.create_scope("Scoped", "example.test", "192.0.2.0/24")
+        first = self.post_job(self.job_payload(scoped_id))
+        first_id = int(first.headers["Location"].rsplit("/", 1)[1])
+        empty = self.assert_ok(
+            self.client.get(f"/mapper/job/{first_id}/compare"),
+            "No completed mapping job to compare against",
+        )
+        self.assertIn("Open job #", empty)
+        self.assertEqual(self.client.get(f"/mapper/job/{first_id}/diff.json").status_code, 404)
+
+        # Second job changes settings and narrows targets.
+        second = self.post_job(self.job_payload(
+            scoped_id, domains="www.example.test", cidrs="192.0.2.10-192.0.2.11", seeds="",
+            passive_subdomains="0", active_scan="1", authorized="1",
+        ))
+        second_id = int(second.headers["Location"].rsplit("/", 1)[1])
+        html = self.assert_ok(
+            self.client.get(f"/mapper/job/{second_id}/compare"),
+            "Configuration changed between these jobs",
+            "Settings changed:",
+            "Active service discovery False → True",
+            "Targets changed",
+            "Passive subdomain enumeration",
+            "Root domains",
+        )
+        # The auto baseline prefers identical targets; none exist here, so the
+        # nearest earlier completed job in the scope is used.
+        self.assertIn(f"#{first_id} → #{second_id}", html)
+        self.assertIn("Configuration and target changes", html)
+
 class ReconParsingTests(unittest.TestCase):
     def test_clean_hostname_and_domain_parsing(self):
         self.assertEqual(recon.clean_hostname("HTTPS://Portal.Example.TEST:8443/path?q=1"), "portal.example.test")
@@ -1273,6 +1603,341 @@ class ReconJobTests(unittest.TestCase):
         self.assertTrue(all(0 <= pct <= 100 for pct, _ in progress_events))
         self.assertEqual([entry["message"] for entry in result["log"]], log_events)
         self.assertTrue(log_events)
+
+    def test_assessment_rules_cover_services_tls_http_version_and_unidentified(self):
+        def service(ip, port, **fields):
+            base = {
+                "ip": ip, "port": port, "service": "", "product": "", "version": "",
+                "tunnel": "", "risk": "Low", "tls_names": [], "tls_subject": "",
+                "tls_issuer": "", "tls_not_after": "", "tls_self_signed": False,
+                "http_title": "",
+            }
+            base.update(fields)
+            return base
+
+        services = [
+            service("192.0.2.10", 21, service="ftp", product="vsftpd", version="2.3.4", risk="High"),
+            service(
+                "192.0.2.10", 443, service="http", product="nginx", version="1.24.0",
+                tunnel="ssl", tls_names=["www.example.test"], tls_subject="example.test",
+                tls_issuer="example.test", tls_not_after="2025-12-20T00:00:00+00:00",
+                tls_self_signed=True, http_title="phpinfo()",
+            ),
+            service(
+                "192.0.2.11", 8080, service="http", product="Apache httpd", version="2.4.49",
+                http_title="Index of /",
+            ),
+            service("192.0.2.12", 9999),
+            service("192.0.2.13", 3306, service="mysql", product="MySQL", version="8.0", risk="High"),
+            service(
+                "192.0.2.14", 8443, service="http", product="nginx", version="1.24.0",
+                tunnel="ssl", tls_names=["*.example.test"], tls_subject="other.test",
+                tls_issuer="Example CA", tls_not_after="2026-01-11T00:00:00+00:00",
+            ),
+        ]
+        hostnames = [
+            {"name": "www.example.test", "ips": ["192.0.2.10"]},
+            {"name": "unrelated.test", "ips": ["192.0.2.14"]},
+        ]
+        assessment = recon.build_assessment(
+            services, hostnames, active_info={"ran": True},
+            now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(assessment["total"], 11)
+        self.assertEqual(assessment["by_severity"], {"High": 6, "Medium": 4, "Low": 0, "Info": 1})
+        titles = {finding["title"] for finding in assessment["findings"]}
+        for expected in (
+            "FTP service exposed", "vsftpd 2.3.4 backdoor candidate",
+            "Expired TLS certificate", "Self-signed TLS certificate",
+            "phpinfo() page exposed", "Directory listing exposed",
+            "Apache httpd 2.4.49/2.4.50 path traversal/RCE candidate",
+            "Unidentified open port", "MySQL service exposed",
+            "TLS certificate expires soon", "Certificate names do not match linked hostnames",
+        ):
+            self.assertIn(expected, titles)
+        self.assertEqual(assessment["findings"][0]["severity"], "High")
+        self.assertEqual(assessment["by_category"]["TLS certificate"], 4)
+        self.assertEqual(assessment["by_category"]["Version review"], 2)
+        self.assertEqual(assessment["coverage"]["services_assessed"], 6)
+        self.assertEqual(assessment["coverage"]["versioned_services"], 5)
+        self.assertEqual(assessment["coverage"]["tls_services"], 2)
+        self.assertEqual(assessment["coverage"]["certificates_with_validity"], 2)
+        self.assertEqual(assessment["coverage"]["http_titles_observed"], 2)
+        self.assertEqual(assessment["coverage"]["services_with_findings"], 5)
+        self.assertEqual(len(assessment["findings"]), len({f["id"] for f in assessment["findings"]}))
+        self.assertTrue(assessment["methodology"])
+        expired = [f for f in assessment["findings"] if f["title"] == "Expired TLS certificate"][0]
+        self.assertIn("2025-12-20", expired["evidence"])
+        self.assertIn("12 day(s) ago", expired["evidence"])
+        mysql_finding = [f for f in assessment["findings"] if f["title"] == "MySQL service exposed"][0]
+        self.assertIn("not tested", mysql_finding["evidence"].lower())
+
+        # Classification and tokens back the assessment categories.
+        self.assertEqual(recon.service_tokens(3306, "mysql"), ["mysql"])
+        self.assertEqual(recon.service_tokens(443, "http"), [])
+        self.assertEqual(recon.service_tokens(8000, "couchdb"), ["couchdb"])
+        self.assertEqual(recon.classify_service(3306, "mysql"), "Exposed database")
+        self.assertEqual(recon.classify_service(80, "http"), "Web")
+        self.assertEqual(recon.classify_service(9999, ""), "Other")
+
+        # DNS-only jobs have no service evidence to assess.
+        empty = recon.build_assessment(
+            [], [{"name": "www.example.test", "ips": ["192.0.2.10"]}],
+            active_info={"ran": False},
+        )
+        self.assertEqual(empty["total"], 0)
+        self.assertEqual(empty["findings"], [])
+        self.assertFalse(empty["coverage"]["active_scan_ran"])
+
+    def test_parse_ssl_cert_details_and_http_title(self):
+        root = ET.Element("nmaprun")
+        host = ET.SubElement(root, "host")
+        ET.SubElement(host, "address", {"addr": "192.0.2.10", "addrtype": "ipv4"})
+        ports = ET.SubElement(host, "ports")
+        port = ET.SubElement(ports, "port", {"protocol": "tcp", "portid": "443"})
+        ET.SubElement(port, "state", {"state": "open"})
+        ET.SubElement(port, "service", {"name": "http", "tunnel": "ssl", "product": "nginx"})
+        script = ET.SubElement(port, "script", {
+            "id": "ssl-cert",
+            "output": (
+                "Subject: commonName=example.test\n"
+                "Issuer: commonName=example.test\n"
+                "Not valid before: 2025-01-01T00:00:00\n"
+                "Not valid after: 2026-01-15T00:00:00\n"
+                "Subject Alternative Name: DNS:www.example.test"
+            ),
+        })
+        subject = ET.SubElement(script, "table", {"key": "subject"})
+        ET.SubElement(subject, "elem", {"key": "commonName"}).text = "example.test"
+        issuer = ET.SubElement(script, "table", {"key": "issuer"})
+        ET.SubElement(issuer, "elem", {"key": "commonName"}).text = "example.test"
+        validity = ET.SubElement(script, "table", {"key": "validity"})
+        ET.SubElement(validity, "elem", {"key": "notBefore"}).text = "2025-01-01T00:00:00"
+        ET.SubElement(validity, "elem", {"key": "notAfter"}).text = "2026-01-15T00:00:00"
+        ET.SubElement(port, "script", {"id": "http-title", "output": "Welcome to nginx!\nMore text"})
+
+        details = recon.parse_ssl_cert_details(port)
+        self.assertEqual(details["subject"], "example.test")
+        self.assertEqual(details["issuer"], "example.test")
+        self.assertTrue(details["self_signed"])
+        self.assertEqual(details["not_before"], "2025-01-01T00:00:00+00:00")
+        self.assertEqual(details["not_after"], "2026-01-15T00:00:00+00:00")
+        self.assertEqual(details["names"], ["www.example.test", "example.test"])
+        self.assertEqual(recon.parse_http_title(port), "Welcome to nginx!")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nmap.xml"
+            ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+            rows = recon.parse_nmap_xml(path, [("192.0.2.10", 443)])
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertTrue(row["tls_self_signed"])
+        self.assertEqual(row["tls_not_after"], "2026-01-15T00:00:00+00:00")
+        self.assertEqual(row["http_title"], "Welcome to nginx!")
+        self.assertEqual(row["category"], "Web")
+
+        # A placeholder title script without a page title returns an empty string.
+        empty_title = ET.Element("port")
+        ET.SubElement(empty_title, "script", {"id": "http-title", "output": "Site doesn't have a title"})
+        self.assertEqual(recon.parse_http_title(empty_title), "")
+
+    def test_compare_results_entities_findings_context_and_csv(self):
+        def base_result():
+            return {
+                "params": {
+                    "domains": ["example.test"], "cidrs": ["192.0.2.0/24"], "seeds": [],
+                    "active_scan": True, "passive_subdomains": True,
+                    "ports": "web", "rate": 150,
+                },
+                "counts": {
+                    "hostnames": 2, "in_scope_hostnames": 2, "external_hostnames": 0,
+                    "ips": 1, "in_scope_ips": 1, "external_ips": 0,
+                    "services": 1, "urls": 1, "observed_urls": 1,
+                    "findings": 2, "high_findings": 1, "medium_findings": 1,
+                    "low_findings": 0, "info_findings": 0,
+                },
+                "risk": {"High": 1, "Medium": 0, "Low": 0, "Info": 0},
+                "hostnames": [
+                    {"name": "www.example.test", "domain": "example.test", "in_scope": True,
+                     "sources": ["seed"], "ptr": False, "ips": ["192.0.2.10"], "cname": [],
+                     "urls": ["https://www.example.test"], "url_count": 1},
+                    {"name": "old.example.test", "domain": "example.test", "in_scope": True,
+                     "sources": ["subfinder"], "ptr": False, "ips": ["192.0.2.10"], "cname": [],
+                     "urls": [], "url_count": 0},
+                ],
+                "ips": [
+                    {"ip": "192.0.2.10", "in_scope": True, "in_range": True, "ptr_names": [],
+                     "hostnames": ["www.example.test", "old.example.test"], "ports": [443],
+                     "service_count": 1, "risk": "High", "urls": ["https://www.example.test"],
+                     "finding_count": 2, "finding_severity": "High"},
+                ],
+                "services": [
+                    {"ip": "192.0.2.10", "port": 443, "protocol": "tcp", "service": "http",
+                     "product": "nginx", "version": "1.24.0", "extra": "", "tunnel": "ssl",
+                     "category": "Web", "http_title": "", "risk": "High",
+                     "risk_reason": "Exposed TLS port", "tls_names": ["www.example.test"],
+                     "tls_not_after": "2026-06-01T00:00:00+00:00", "tls_self_signed": False,
+                     "urls": ["https://www.example.test"], "finding_count": 2,
+                     "finding_severity": "High"},
+                ],
+                "urls": [
+                    {"url": "https://www.example.test", "scheme": "https", "host": "www.example.test",
+                     "port": None, "observed": True, "ips": ["192.0.2.10"],
+                     "sources": ["open_port", "dns"]},
+                ],
+                "assessment": {
+                    "by_severity": {"High": 1, "Medium": 1, "Low": 0, "Info": 0},
+                    "findings": [
+                        {"id": "tls-expired:192.0.2.10:443", "severity": "High",
+                         "category": "TLS certificate", "title": "Expired TLS certificate",
+                         "target": "192.0.2.10:443", "ip": "192.0.2.10", "port": 443,
+                         "service": "http", "confidence": "TLS", "evidence": "expired in 2025",
+                         "impact": "trust errors", "remediation": "renew", "references": []},
+                        {"id": "web-default:192.0.2.10:443", "severity": "Medium",
+                         "category": "Default page", "title": "Default page exposed",
+                         "target": "192.0.2.10:443", "ip": "192.0.2.10", "port": 443,
+                         "service": "http", "confidence": "HTTP title", "evidence": "nginx default",
+                         "impact": "placeholder", "remediation": "replace", "references": []},
+                    ],
+                },
+            }
+
+        previous = base_result()
+        current = copy.deepcopy(previous)
+        current["params"] = dict(current["params"], active_scan=False, domains=["portal.example.test"])
+        current["counts"].update({
+            "hostnames": 2, "ips": 2, "services": 2, "urls": 2, "findings": 2,
+            "high_findings": 0, "medium_findings": 1, "low_findings": 1,
+            "high_risk_services": 0,
+        })
+        current["risk"] = {"High": 0, "Medium": 1, "Low": 1, "Info": 0}
+        # Hostnames: www changed IP, old removed, new added.
+        current["hostnames"] = [
+            dict(previous["hostnames"][0], ips=["192.0.2.11"], urls=["https://www.example.test"]),
+            {"name": "new.example.test", "domain": "portal.example.test", "in_scope": True,
+             "sources": ["subfinder"], "ptr": False, "ips": ["192.0.2.11"], "cname": [],
+             "urls": [], "url_count": 0},
+        ]
+        current["ips"] = [
+            {"ip": "192.0.2.10", "in_scope": True, "in_range": True, "ptr_names": [],
+             "hostnames": ["www.example.test"], "ports": [], "service_count": 0,
+             "risk": "", "urls": [], "finding_count": 0, "finding_severity": ""},
+            {"ip": "192.0.2.11", "in_scope": True, "in_range": True, "ptr_names": [],
+             "hostnames": ["www.example.test", "new.example.test"], "ports": [8443],
+             "service_count": 1, "risk": "Medium", "urls": ["https://www.example.test"],
+             "finding_count": 1, "finding_severity": "Medium"},
+        ]
+        current["services"] = [
+            {"ip": "192.0.2.11", "port": 8443, "protocol": "tcp", "service": "http",
+             "product": "nginx", "version": "1.26.0", "extra": "", "tunnel": "ssl",
+             "category": "Web", "http_title": "Index of /", "risk": "Medium",
+             "risk_reason": "Exposed web admin port", "tls_names": ["www.example.test"],
+             "tls_not_after": "2026-06-01T00:00:00+00:00", "tls_self_signed": True,
+             "urls": ["https://www.example.test"], "finding_count": 1,
+             "finding_severity": "Medium"},
+            {"ip": "192.0.2.10", "port": 443, "protocol": "tcp", "service": "http",
+             "product": "nginx", "version": "1.24.0", "extra": "", "tunnel": "ssl",
+             "category": "Web", "http_title": "", "risk": "Low",
+             "risk_reason": "Exposed TLS port", "tls_names": ["www.example.test"],
+             "tls_not_after": "2026-06-01T00:00:00+00:00", "tls_self_signed": False,
+             "urls": [], "finding_count": 0, "finding_severity": ""},
+        ]
+        current["urls"] = [
+            {"url": "https://www.example.test", "scheme": "https", "host": "www.example.test",
+             "port": None, "observed": False, "ips": ["192.0.2.11"], "sources": ["dns"]},
+            {"url": "http://new.example.test", "scheme": "http", "host": "new.example.test",
+             "port": None, "observed": False, "ips": ["192.0.2.11"], "sources": ["dns"]},
+        ]
+        current["assessment"] = {
+            "by_severity": {"High": 0, "Medium": 1, "Low": 1, "Info": 0},
+            "findings": [
+                # First finding persists with changed evidence and lower severity.
+                {"id": "tls-expired:192.0.2.10:443", "severity": "Medium",
+                 "category": "TLS certificate", "title": "Expired TLS certificate",
+                 "target": "192.0.2.10:443", "ip": "192.0.2.10", "port": 443,
+                 "service": "http", "confidence": "TLS", "evidence": "renewed soon?",
+                 "impact": "trust errors", "remediation": "renew", "references": []},
+                {"id": "dir-listing:192.0.2.11:8443", "severity": "Low",
+                 "category": "Directory listing", "title": "Directory listing exposed",
+                 "target": "192.0.2.11:8443", "ip": "192.0.2.11", "port": 8443,
+                 "service": "http", "confidence": "HTTP title", "evidence": "Index of /",
+                 "impact": "file exposure", "remediation": "disable listing", "references": []},
+            ],
+        }
+
+        diff = recon.compare_results(
+            previous, current,
+            previous_meta={"id": 1, "scope_id": 7, "scope_name": "Scope A",
+                           "created_at": "2026-01-01T00:00:00+00:00"},
+            current_meta={"id": 2, "scope_id": 7, "scope_name": "Scope A",
+                          "created_at": "2026-01-02T00:00:00+00:00"},
+        )
+        summary = diff["summary"]
+        self.assertEqual(summary["added_hostnames"], 1)
+        self.assertEqual(summary["removed_hostnames"], 1)
+        self.assertEqual(summary["changed_hostnames"], 1)
+        self.assertEqual(summary["added_ips"], 1)
+        self.assertEqual(summary["changed_ips"], 1)
+        self.assertEqual(summary["added_services"], 1)
+        self.assertEqual(summary["removed_services"], 0)
+        self.assertEqual(summary["changed_services"], 1)
+        self.assertEqual(summary["added_urls"], 1)
+        self.assertEqual(summary["changed_urls"], 1)
+        self.assertEqual(summary["new_findings"], 1)
+        self.assertEqual(summary["resolved_findings"], 1)
+        self.assertEqual(summary["changed_findings"], 1)
+        self.assertEqual(summary["persisted_findings"], 1)
+        self.assertTrue(summary["has_changes"])
+
+        self.assertTrue(diff["context"]["same_scope"])
+        self.assertFalse(diff["context"]["same_targets"])
+        self.assertEqual([c["label"] for c in diff["context"]["target_changes"]], ["Root domains"])
+        self.assertEqual(diff["context"]["target_changes"][0]["added"], ["portal.example.test"])
+        settings = {c["field"]: c for c in diff["context"]["settings_changes"]}
+        self.assertEqual(settings["active_scan"]["previous"], True)
+        self.assertEqual(settings["active_scan"]["current"], False)
+
+        self.assertEqual(diff["counts"]["delta"]["services"], 1)
+        self.assertEqual(diff["counts"]["delta"]["findings"], 0)
+        self.assertEqual(diff["risk"]["delta"]["High"], -1)
+        self.assertEqual(diff["risk"]["current"]["Medium"], 1)
+        self.assertEqual(diff["findings"]["by_severity"]["delta"]["High"], -1)
+        self.assertEqual(diff["findings"]["by_severity"]["delta"]["Low"], 1)
+        changed_service = diff["services"]["changed"][0]
+        self.assertEqual(changed_service["key"], "192.0.2.10:443")
+        self.assertIn("Risk: High → Low", changed_service["changes"])
+        self.assertEqual(changed_service["risk_direction"], "down")
+        changed_finding = diff["findings"]["changed"][0]
+        self.assertEqual(changed_finding["severity_direction"], "down")
+        self.assertIn("Severity: High → Medium", changed_finding["changes"])
+        self.assertEqual([row["ip"] for row in diff["ips"]["changed"]], ["192.0.2.10"])
+        self.assertEqual(diff["urls"]["removed"], [])
+        self.assertEqual(
+            diff["urls"]["changed"][0]["changes"],
+            [
+                "Observation: observed open port → DNS-derived",
+                "IPs added: 192.0.2.11",
+                "IPs removed: 192.0.2.10",
+            ],
+        )
+
+        filename, text = recon.export_diff_csv(diff)
+        self.assertEqual(filename, "mapper_diff.csv")
+        lines = text.strip().splitlines()
+        self.assertEqual(lines[0], "Entity,Change,Target,Detail")
+        self.assertIn("Hostname,added,new.example.test,192.0.2.11", lines)
+        self.assertIn("Hostname,removed,old.example.test,192.0.2.10", lines)
+        self.assertTrue(any(line.startswith("Service,added,192.0.2.11:8443,") for line in lines))
+        self.assertTrue(any(line.startswith("Service,changed,192.0.2.10:443,") for line in lines))
+        self.assertTrue(any(line.startswith("Finding,new,192.0.2.11:8443 Directory listing exposed,") for line in lines))
+        self.assertTrue(any(line.startswith("Finding,resolved,192.0.2.10:443 Default page exposed,") for line in lines))
+
+        # Comparing identical results is a no-op diff (caller guards self-comparison).
+        same = recon.compare_results(previous, copy.deepcopy(previous))
+        self.assertFalse(same["summary"]["has_changes"])
+        self.assertTrue(same["context"]["same_scope"])
+        self.assertTrue(same["context"]["same_targets"])
+        self.assertEqual(same["summary"]["persisted_findings"], 2)
 
     def test_export_csv_columns_and_unknown_kind(self):
         result, _ = self.run_job(active_scan=True)

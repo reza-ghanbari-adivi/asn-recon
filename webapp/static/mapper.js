@@ -255,18 +255,375 @@
     box.appendChild(svg);
   }
 
-  function initCharts() {
-    var riskBox = $('[data-chart="risk"]');
-    if (riskBox) renderRiskDonut(riskBox, null);
-    var productsBox = $('[data-chart="products"]');
-    if (productsBox) {
-      var url = productsBox.getAttribute("data-graph-url");
-      loadJobData(url).then(function (data) {
-        renderProductsChart(productsBox, data || {});
-      }).catch(function () {
-        chartEmpty(productsBox, "Could not load service data for this chart.");
+  function renderHorizontalBars(box, rows, options) {
+    options = options || {};
+    rows = rows || [];
+    if (!rows.length) {
+      chartEmpty(box, options.empty || "No data to chart yet.");
+      return;
+    }
+    var max = 0;
+    rows.forEach(function (row) { if (row.count > max) max = row.count; });
+    if (!max) {
+      chartEmpty(box, options.empty || "No data to chart yet.");
+      return;
+    }
+    var rowH = 30;
+    var top = 8;
+    var width = 560;
+    var height = top * 2 + rows.length * rowH;
+    var svg = svgEl("svg", { viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": options.ariaLabel || "Bar chart" });
+    var trackX = 195;
+    var trackW = 290;
+    rows.forEach(function (row, index) {
+      var y = top + index * rowH;
+      var group = svgEl("g");
+      var title = svgEl("title");
+      title.textContent = (row.title || (row.label + " — " + row.count));
+      group.appendChild(title);
+      var label = svgEl("text", { x: 0, y: y + 17, "font-size": 11.5, fill: "#16202e" });
+      label.textContent = truncate(row.label, 26);
+      group.appendChild(label);
+      group.appendChild(svgEl("rect", { x: trackX, y: y + 5, width: trackW, height: 14, rx: 7, fill: "#eef1f6" }));
+      var barWidth = Math.max(4, Math.round((trackW * row.count) / max));
+      group.appendChild(svgEl("rect", { x: trackX, y: y + 5, width: barWidth, height: 14, rx: 7, fill: row.color || "#4f6bed" }));
+      var count = svgEl("text", { x: 552, y: y + 17, "text-anchor": "end", "font-size": 11.5, "font-weight": 700, fill: "#16202e" });
+      count.textContent = String(row.count);
+      group.appendChild(count);
+      svg.appendChild(group);
+    });
+    clear(box);
+    box.appendChild(svg);
+  }
+
+  function renderCategoriesChart(box, data) {
+    var countMap = {};
+    (data.services || []).forEach(function (service) {
+      var name = String(service.category || "Other").trim() || "Other";
+      countMap[name] = (countMap[name] || 0) + 1;
+    });
+    var palette = ["#d23f4d", "#dd6b20", "#d6a020", "#4f6bed", "#0f9d8f", "#7c3aed", "#64748b", "#2563eb"];
+    var rows = Object.keys(countMap).map(function (name) {
+      return { label: name, count: countMap[name] };
+    }).sort(function (a, b) {
+      return b.count - a.count || a.label.localeCompare(b.label);
+    }).slice(0, 9);
+    rows.forEach(function (row, index) {
+      row.color = palette[index % palette.length];
+      row.title = row.label + " — " + row.count + " endpoint(s)";
+    });
+    renderHorizontalBars(box, rows, {
+      ariaLabel: "Service categories",
+      empty: "No open services were observed. Enable active service discovery to classify exposed services."
+    });
+  }
+
+  function renderFindingsChart(box, data) {
+    var assessment = (data && data.assessment) || null;
+    if (!assessment) {
+      chartEmpty(box, "This stored result predates vulnerability assessment. Retest the job to generate findings.");
+      return;
+    }
+    var bySeverity = assessment.by_severity || {};
+    var rows = [
+      { label: "High", count: Number(bySeverity.High || 0), color: "#d23f4d" },
+      { label: "Medium", count: Number(bySeverity.Medium || 0), color: "#d6a020" },
+      { label: "Low", count: Number(bySeverity.Low || 0), color: "#1f9d55" },
+      { label: "Info", count: Number(bySeverity.Info || 0), color: "#64748b" }
+    ].filter(function (row) { return row.count > 0; });
+    if (!rows.length) {
+      chartEmpty(box, "No assessment findings were produced for this job. DNS-only jobs do not perform service or TLS assessment.");
+      return;
+    }
+    rows.forEach(function (row) { row.title = row.label + " severity — " + row.count + " finding(s)"; });
+    renderHorizontalBars(box, rows, { ariaLabel: "Assessment findings by severity" });
+  }
+
+  function parseChartDate(value) {
+    if (!value) return null;
+    var parsed = Date.parse(String(value));
+    return isNaN(parsed) ? null : parsed;
+  }
+
+  function tlsMatches(pattern, hostname) {
+    pattern = String(pattern || "").toLowerCase().replace(/\.$/, "");
+    hostname = String(hostname || "").toLowerCase().replace(/\.$/, "");
+    if (!pattern || !hostname) return false;
+    if (pattern.indexOf("*.") === 0) {
+      var suffix = pattern.slice(1);
+      return hostname.length > suffix.length && hostname.slice(-suffix.length) === suffix &&
+        hostname.split(".").length === pattern.split(".").length;
+    }
+    return pattern === hostname;
+  }
+
+  function renderTlsChart(box, data) {
+    var buckets = {
+      expired: { label: "Expired", count: 0, color: "#d23f4d" },
+      expiring: { label: "Expiring within 30 days", count: 0, color: "#d6a020" },
+      selfSigned: { label: "Self-signed", count: 0, color: "#dd6b20" },
+      mismatch: { label: "Hostname mismatch", count: 0, color: "#7c3aed" },
+      ok: { label: "No issue flagged", count: 0, color: "#1f9d55" },
+      unknown: { label: "Validity not observed", count: 0, color: "#64748b" }
+    };
+    var hostsByIp = {};
+    (data.hostnames || []).forEach(function (row) {
+      (row.ips || []).forEach(function (ip) {
+        if (!hostsByIp[ip]) hostsByIp[ip] = [];
+        if (row.name && hostsByIp[ip].indexOf(row.name) === -1) hostsByIp[ip].push(row.name);
+      });
+    });
+    var now = Date.now();
+    var tlsCount = 0;
+    (data.services || []).forEach(function (service) {
+      var names = service.tls_names || [];
+      var isTls = names.length || service.tls_not_after || service.tls_subject ||
+        (service.tunnel || "").toLowerCase() === "ssl" ||
+        [443, 8443, 9443].indexOf(Number(service.port)) !== -1 ||
+        String(service.service || "").toLowerCase().indexOf("https") !== -1;
+      if (!isTls) return;
+      tlsCount += 1;
+      var expires = parseChartDate(service.tls_not_after);
+      var linked = hostsByIp[service.ip] || [];
+      var mismatch = false;
+      if (names.length && linked.length) {
+        mismatch = !linked.some(function (host) {
+          return names.some(function (pattern) { return tlsMatches(pattern, host); });
+        });
+      }
+      if (expires !== null && expires <= now) buckets.expired.count += 1;
+      else if (expires !== null && expires - now <= 30 * 86400000) buckets.expiring.count += 1;
+      else if (service.tls_self_signed) buckets.selfSigned.count += 1;
+      else if (mismatch) buckets.mismatch.count += 1;
+      else if (expires !== null) buckets.ok.count += 1;
+      else buckets.unknown.count += 1;
+    });
+    if (!tlsCount) {
+      chartEmpty(box, "No TLS services were observed. Active service discovery is required to inspect certificates.");
+      return;
+    }
+    var rows = ["expired", "expiring", "selfSigned", "mismatch", "ok", "unknown"].map(function (key) {
+      return buckets[key];
+    }).filter(function (row) { return row.count > 0; });
+    rows.forEach(function (row) { row.title = row.label + " — " + row.count + " TLS service(s)"; });
+    renderHorizontalBars(box, rows, { ariaLabel: "TLS certificate posture" });
+  }
+
+  function renderTopIpsChart(box, data) {
+    var byIp = {};
+    (data.services || []).forEach(function (service) {
+      var ip = String(service.ip || "");
+      if (!ip) return;
+      if (!byIp[ip]) byIp[ip] = { ip: ip, count: 0, high: false, medium: false, findings: 0 };
+      byIp[ip].count += 1;
+      if (service.risk === "High") byIp[ip].high = true;
+      else if (service.risk === "Medium") byIp[ip].medium = true;
+      byIp[ip].findings += Number(service.finding_count || 0);
+    });
+    var rows = Object.keys(byIp).map(function (ip) {
+      var item = byIp[ip];
+      return {
+        label: ip,
+        count: item.count,
+        color: item.high ? "#d23f4d" : (item.medium ? "#d6a020" : "#4f6bed"),
+        title: ip + " — " + item.count + " open service(s), " + item.findings + " finding(s)"
+      };
+    }).sort(function (a, b) {
+      return b.count - a.count || a.label.localeCompare(b.label);
+    }).slice(0, 8);
+    renderHorizontalBars(box, rows, {
+      ariaLabel: "Top IPs by exposed services",
+      empty: "No open services were observed. Enable active service discovery to rank hosts by exposure."
+    });
+  }
+
+  function renderGroupedVertical(box, labels, series, ariaLabel) {
+    if (!labels.length) {
+      chartEmpty(box, "No comparison data is available.");
+      return;
+    }
+    var maxValue = 0;
+    series.forEach(function (item) {
+      (item.values || []).forEach(function (value) {
+        if (Number(value) > maxValue) maxValue = Number(value);
+      });
+    });
+    if (!maxValue) {
+      chartEmpty(box, "Both jobs have zero values for this chart.");
+      return;
+    }
+    var niceMax = maxValue <= 4 ? 4 : Math.ceil(maxValue / 4) * 4;
+    var width = 560;
+    var height = 236;
+    var left = 34;
+    var right = 10;
+    var top = 24;
+    var bottom = 46;
+    var plotW = width - left - right;
+    var plotH = height - top - bottom;
+    var svg = svgEl("svg", { viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": ariaLabel || "Grouped bar chart" });
+    var ticks = 4;
+    for (var t = 0; t <= ticks; t += 1) {
+      var val = (niceMax / ticks) * t;
+      var y = top + plotH - (plotH * t) / ticks;
+      svg.appendChild(svgEl("line", { x1: left, y1: y, x2: width - right, y2: y, stroke: "#e6ebf2", "stroke-width": 1 }));
+      var tickText = svgEl("text", { x: left - 6, y: y + 3.5, "text-anchor": "end", "font-size": 9.5, fill: "#7a8798" });
+      tickText.textContent = String(Math.round(val));
+      svg.appendChild(tickText);
+    }
+    series.forEach(function (item, index) {
+      var lx = left + index * 116;
+      svg.appendChild(svgEl("rect", { x: lx, y: 6, width: 10, height: 10, rx: 2.5, fill: item.color }));
+      var legend = svgEl("text", { x: lx + 14, y: 15, "font-size": 10.5, fill: "#3b4757" });
+      legend.textContent = item.name;
+      svg.appendChild(legend);
+    });
+    var groupW = plotW / labels.length;
+    var barW = Math.min(20, Math.max(6, (groupW - 12) / Math.max(1, series.length)));
+    labels.forEach(function (label, groupIndex) {
+      var center = left + groupW * groupIndex + groupW / 2;
+      var totalBarsW = barW * series.length + 2 * (series.length - 1);
+      var startX = center - totalBarsW / 2;
+      series.forEach(function (item, seriesIndex) {
+        var value = Number((item.values || [])[groupIndex] || 0);
+        var barH = niceMax ? Math.max(value > 0 ? 2 : 0, (plotH * value) / niceMax) : 0;
+        var x = startX + seriesIndex * (barW + 2);
+        var y = top + plotH - barH;
+        var group = svgEl("g");
+        var title = svgEl("title");
+        title.textContent = label + " — " + item.name + ": " + value;
+        group.appendChild(title);
+        group.appendChild(svgEl("rect", { x: x, y: y, width: barW, height: barH, rx: Math.min(3, barW / 2), fill: item.color }));
+        if (value > 0) {
+          var valueText = svgEl("text", { x: x + barW / 2, y: y - 3, "text-anchor": "middle", "font-size": 9, "font-weight": 600, fill: "#16202e" });
+          valueText.textContent = String(value);
+          group.appendChild(valueText);
+        }
+        svg.appendChild(group);
+      });
+      var xLabel = svgEl("text", { x: center, y: top + plotH + 16, "text-anchor": "middle", "font-size": 10, fill: "#3b4757" });
+      xLabel.textContent = label;
+      svg.appendChild(xLabel);
+    });
+    clear(box);
+    box.appendChild(svg);
+  }
+
+  function renderTrendChart(box) {
+    var points = [];
+    try {
+      points = JSON.parse(box.getAttribute("data-points") || "[]");
+    } catch (err) {
+      points = [];
+    }
+    if (!points.length) {
+      chartEmpty(box, "No completed mapping jobs to chart yet.");
+      return;
+    }
+    renderGroupedVertical(box, points.map(function (point) { return "#" + point.id; }), [
+      { name: "Open services", color: "#4f6bed", values: points.map(function (point) { return Number(point.services || 0); }) },
+      { name: "Assessment findings", color: "#d23f4d", values: points.map(function (point) { return Number(point.findings || 0); }) }
+    ], "Recent completed job trend");
+    var svg = box.querySelector("svg");
+    if (svg) {
+      var titles = svg.querySelectorAll("g > title");
+      var index = 0;
+      points.forEach(function (point) {
+        ["Open services", "Assessment findings"].forEach(function (seriesName) {
+          var node = titles[index];
+          if (node) {
+            node.textContent = "Job #" + point.id + " · " + point.scope + " · " + point.targets + " — " +
+              seriesName + ": " + (seriesName === "Open services" ? point.services : point.findings) +
+              (seriesName === "Assessment findings" ? " (High " + point.high_findings + ", hostnames " + point.hostnames + ", IPs " + point.ips + ")" : "");
+          }
+          index += 1;
+        });
       });
     }
+  }
+
+  function renderCompareCountsChart(box, diff) {
+    if (!diff) {
+      chartEmpty(box, "No comparison data is available.");
+      return;
+    }
+    var previous = (diff.counts && diff.counts.previous) || {};
+    var current = (diff.counts && diff.counts.current) || {};
+    var keys = [
+      { key: "hostnames", label: "Hostnames" },
+      { key: "ips", label: "IPs" },
+      { key: "services", label: "Services" },
+      { key: "urls", label: "URLs" },
+      { key: "findings", label: "Findings" }
+    ];
+    renderGroupedVertical(box,
+      keys.map(function (item) { return item.label; }),
+      [
+        { name: "Previous job", color: "#94a3b8", values: keys.map(function (item) { return Number(previous[item.key] || 0); }) },
+        { name: "Current job", color: "#4f6bed", values: keys.map(function (item) { return Number(current[item.key] || 0); }) }
+      ],
+      "Surface size previous versus current job");
+  }
+
+  function renderCompareSeverityChart(box, diff) {
+    if (!diff) {
+      chartEmpty(box, "No comparison data is available.");
+      return;
+    }
+    var findingsPrev = ((diff.findings && diff.findings.by_severity && diff.findings.by_severity.previous) || {});
+    var findingsCur = ((diff.findings && diff.findings.by_severity && diff.findings.by_severity.current) || {});
+    var riskPrev = ((diff.risk && diff.risk.previous) || {});
+    var riskCur = ((diff.risk && diff.risk.current) || {});
+    var levels = ["High", "Medium", "Low", "Info"];
+    var labels = [];
+    var prevValues = [];
+    var curValues = [];
+    levels.forEach(function (level) {
+      labels.push("F: " + level);
+      prevValues.push(Number(findingsPrev[level] || 0));
+      curValues.push(Number(findingsCur[level] || 0));
+    });
+    levels.forEach(function (level) {
+      labels.push("R: " + level);
+      prevValues.push(Number(riskPrev[level] || 0));
+      curValues.push(Number(riskCur[level] || 0));
+    });
+    renderGroupedVertical(box, labels, [
+      { name: "Previous job", color: "#94a3b8", values: prevValues },
+      { name: "Current job", color: "#d23f4d", values: curValues }
+    ], "Findings and risk by severity previous versus current job");
+  }
+
+  function chartUrl(box) {
+    return box.getAttribute("data-graph-url") || box.getAttribute("data-diff-url") || "";
+  }
+
+  function initCharts() {
+    var containers = $all("[data-chart]");
+    containers.forEach(function (box) {
+      var kind = box.getAttribute("data-chart");
+      if (kind === "risk") {
+        renderRiskDonut(box, null);
+        return;
+      }
+      if (kind === "trend") {
+        renderTrendChart(box);
+        return;
+      }
+      var url = chartUrl(box);
+      if (!url) return;
+      loadJobData(url).then(function (data) {
+        if (kind === "products") renderProductsChart(box, data || {});
+        else if (kind === "categories") renderCategoriesChart(box, data || {});
+        else if (kind === "findings") renderFindingsChart(box, data || {});
+        else if (kind === "tls") renderTlsChart(box, data || {});
+        else if (kind === "ips") renderTopIpsChart(box, data || {});
+        else if (kind === "compare-counts") renderCompareCountsChart(box, data || {});
+        else if (kind === "compare-severity") renderCompareSeverityChart(box, data || {});
+      }).catch(function () {
+        chartEmpty(box, "Could not load chart data for this view.");
+      });
+    });
   }
 
   // -- interactive graph ----------------------------------------------------

@@ -711,6 +711,25 @@ details.expand-block > summary {
 
 /* ---------- Responsive ---------- */
 
+
+.mp-action-row { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; align-items: center; }
+.mp-retest-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-end; }
+.mp-retest-confirm { margin: 0; font-size: 11.5px; color: var(--text-2); align-items: center; }
+.mp-job-links { white-space: nowrap; }
+.mp-job-links .link { display: inline-block; margin-right: 8px; }
+.mp-job-links .link:last-child { margin-right: 0; }
+.mp-sev-summary { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mp-finding-impact { color: var(--text-2); margin-top: 2px; }
+.mp-subhead { font-size: 13px; font-weight: 700; color: var(--text-2); margin: 2px 0 2px; display: flex; align-items: center; gap: 8px; }
+.mp-diff-stack { display: flex; flex-direction: column; gap: 16px; }
+.mp-compare-picker { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.mp-compare-picker .field { flex: 1 1 360px; margin: 0; }
+.mp-context-list { list-style: disc; padding-left: 18px; margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+.mp-methodology summary { cursor: pointer; color: var(--text-2); font-weight: 600; }
+.mp-methodology ul { margin-top: 8px; }
+.mp-chart-trend { min-height: 210px; }
+.mp-chart-trend svg { max-height: 280px; }
+
 @media (max-width: 1240px) {
   .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-main, .grid-main-tight { grid-template-columns: 1fr; }
@@ -812,7 +831,7 @@ details.expand-block > summary {
 .mp-job-kv dd .chip { margin-bottom: 2px; }
 .mp-graph-side .kv dd .chip { margin: 0 3px 3px 0; }
 
-.mp-kpi-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.mp-kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
 .mp-graph-toolbar {
   display: flex;
@@ -906,7 +925,7 @@ details.expand-block > summary {
 
 .mp-chart-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
 .mp-chart { min-height: 196px; display: flex; align-items: center; justify-content: center; }
-.mp-chart svg { width: 100%; height: auto; max-height: 230px; display: block; }
+.mp-chart svg { width: 100%; height: auto; max-height: 260px; display: block; }
 .mp-chart text { font-family: var(--font); }
 .mp-chart-empty { color: var(--muted); font-size: 12.5px; padding: 26px 8px; text-align: center; }
 
@@ -943,6 +962,8 @@ details.expand-block > summary {
 
 @media (max-width: 720px) {
   .mp-form-grid, .mp-chart-grid { grid-template-columns: 1fr; }
+  .mp-action-row, .mp-retest-form { justify-content: flex-start; }
+  .mp-retest-confirm { align-items: flex-start; }
   .mp-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mp-graph-stage { height: 460px; }
   .mp-job-actions { align-items: flex-start; }

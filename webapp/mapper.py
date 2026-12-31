@@ -16,7 +16,7 @@ from .auth import admin_required, client_ip, login_required
 
 bp = Blueprint("mapper", __name__, url_prefix="/mapper")
 
-EXPORT_KINDS = ("hostnames", "ips", "services", "urls")
+EXPORT_KINDS = ("hostnames", "ips", "services", "urls", "findings")
 
 
 def _lines(value) -> list[str]:
@@ -225,6 +225,82 @@ def _validate_scope_form(form: dict, existing_id=None):
     return domains, networks, errors
 
 
+def _job_meta(row) -> dict:
+    return {
+        "id": row["id"],
+        "scope_id": row["scope_id"],
+        "scope_name": row["scope_name"],
+        "created_at": row["created_at"],
+        "finished_at": row["finished_at"],
+        "targets_summary": _job_view(row)["targets_summary"],
+        "retest_of": row["retest_of"] if "retest_of" in row.keys() else None,
+    }
+
+
+def _same_targets(left, right) -> bool:
+    return all(
+        sorted(_lines(left[field])) == sorted(_lines(right[field]))
+        for field in ("domains", "cidrs", "seeds")
+    )
+
+
+def _select_previous_job(job, explicit_id=None):
+    """Pick the comparison baseline for a completed mapping job.
+
+    Returns ``(row, error)``. With no explicit id the retest source is used
+    first, then the nearest earlier completed job in the same scope profile
+    (preferring jobs with identical targets).
+    """
+    if explicit_id not in (None, ""):
+        try:
+            previous_id = int(explicit_id)
+        except (TypeError, ValueError):
+            return None, "The comparison job id is not valid."
+        previous = db.get_job(previous_id)
+        if previous is None:
+            return None, f"Comparison job #{previous_id} was not found."
+        if previous["id"] == job["id"]:
+            return None, "A mapping job cannot be compared with itself."
+        if previous["status"] != "done":
+            return None, f"Job #{previous_id} is not a completed mapping job."
+        return previous, None
+
+    retest_of = job["retest_of"] if "retest_of" in job.keys() else None
+    if retest_of:
+        previous = db.get_job(int(retest_of))
+        if previous is not None and previous["status"] == "done":
+            return previous, None
+    if job["scope_id"] is None:
+        return None, None
+    candidates = db.list_done_jobs_for_scope(
+        job["scope_id"], before_id=job["id"], exclude_id=job["id"], limit=50,
+    )
+    for previous in candidates:
+        if _same_targets(previous, job):
+            return previous, None
+    return (candidates[0], None) if candidates else (None, None)
+
+
+def _compare_jobs(job, explicit_id=None):
+    """Load the baseline/current result pair and compute the diff document."""
+    result = _load_result(job)
+    if result is None:
+        return None, None, "The stored result for this mapping job could not be loaded."
+    previous, error = _select_previous_job(job, explicit_id)
+    if error:
+        return previous, None, error
+    previous_result = _load_result(previous) if previous is not None else None
+    if previous is not None and previous_result is None:
+        return previous, None, "The stored result for the comparison job could not be loaded."
+    if previous is None:
+        return None, None, None
+    diff = recon.compare_results(
+        previous_result, result,
+        previous_meta=_job_meta(previous), current_meta=_job_meta(job),
+    )
+    return previous, diff, None
+
+
 # -- mapper workspace -------------------------------------------------------
 
 @bp.route("/")
@@ -232,11 +308,28 @@ def _validate_scope_form(form: dict, existing_id=None):
 def index():
     scopes = [_scope_view(row) for row in db.list_scopes()]
     jobs = [_job_view(row) for row in db.list_jobs(limit=30)]
+    trend_points = []
+    for job in reversed(jobs):
+        counts = (job.get("summary") or {}).get("counts") or {}
+        if job["status"] != "done" or not counts:
+            continue
+        trend_points.append({
+            "id": job["id"],
+            "scope": job["scope_name"],
+            "targets": job["targets_summary"],
+            "hostnames": int(counts.get("hostnames", 0)),
+            "ips": int(counts.get("ips", 0)),
+            "services": int(counts.get("services", 0)),
+            "findings": int(counts.get("findings", 0)),
+            "high_findings": int(counts.get("high_findings", 0)),
+        })
+    trend_points = trend_points[-10:]
     config = current_app.config
     return render_template(
         "mapper.html",
         scopes=scopes,
         jobs=jobs,
+        trend_points=trend_points,
         dns_rows=recon.dns_server_rows(config.get("DNS_SERVERS") or recon.IRANIAN_DNS_SERVERS),
         limits=_limits(),
     )
@@ -347,9 +440,18 @@ def job_detail(job_id: int):
         g.user["role"] == "admin"
         or (row["created_by_id"] is not None and g.user["id"] == row["created_by_id"])
     )
+    previous = None
+    if row["status"] == "done" and result is not None:
+        previous, _ = _select_previous_job(row)
+    retest_source = None
+    retest_of = row["retest_of"] if "retest_of" in row.keys() else None
+    if retest_of:
+        retest_source = db.get_job(int(retest_of))
     return render_template(
         "mapper_job.html", job=job, result=result,
         can_delete=can_delete, export_kinds=EXPORT_KINDS, limits=_limits(),
+        previous=previous, retest_source=retest_source,
+        can_retest=row["status"] not in ("queued", "running"),
     )
 
 
@@ -383,6 +485,163 @@ def job_data(job_id: int):
     if result is None:
         return jsonify({"error": "Mapping result file is missing."}), 404
     return jsonify(result)
+
+
+@bp.route("/job/<int:job_id>/compare")
+@login_required
+def job_compare(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        abort(404, description="Mapping job not found.")
+    if row["status"] != "done":
+        flash("Comparison is available once this mapping job has completed.", "error")
+        return redirect(url_for("mapper.job_detail", job_id=job_id))
+    previous, diff, error = _compare_jobs(row, request.args.get("against"))
+    if error:
+        flash(error, "error")
+        if request.args.get("against"):
+            return redirect(url_for("mapper.job_compare", job_id=job_id))
+        return redirect(url_for("mapper.job_detail", job_id=job_id))
+    current_job = _job_view(row)
+    baseline_jobs = []
+    for candidate in db.list_jobs(limit=200):
+        if candidate["id"] == row["id"] or candidate["status"] != "done":
+            continue
+        baseline_jobs.append(_job_meta(candidate))
+    return render_template(
+        "mapper_compare.html",
+        job=current_job,
+        previous=_job_view(previous) if previous is not None else None,
+        previous_meta=_job_meta(previous) if previous is not None else None,
+        current_meta=_job_meta(row),
+        diff=diff,
+        baseline_jobs=baseline_jobs,
+    )
+
+
+@bp.route("/job/<int:job_id>/diff.json")
+@login_required
+def job_diff(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        return jsonify({"error": "Mapping job not found."}), 404
+    if row["status"] != "done":
+        return jsonify({"error": "Mapping results are not ready.", "status": row["status"]}), 409
+    previous, diff, error = _compare_jobs(row, request.args.get("against"))
+    if error:
+        return jsonify({"error": error}), 404 if "not found" in error.lower() else 400
+    if diff is None:
+        return jsonify({"error": "No previous completed mapping job in this scope profile."}), 404
+    return jsonify(diff)
+
+
+@bp.route("/job/<int:job_id>/compare.csv")
+@login_required
+def job_compare_export(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        abort(404, description="Mapping job not found.")
+    if row["status"] != "done":
+        abort(409, description="Mapping results are not ready yet.")
+    previous, diff, error = _compare_jobs(row, request.args.get("against"))
+    if error:
+        abort(400, description=error)
+    if diff is None:
+        abort(404, description="No previous completed mapping job in this scope profile.")
+    filename, text = recon.export_diff_csv(diff)
+    filename = f"mapper_compare_{previous['id']}_{row['id']}.csv"
+    response = Response(text, mimetype="text/csv; charset=utf-8")
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/job/<int:job_id>/retest", methods=["POST"])
+@login_required
+def job_retest(job_id: int):
+    row = db.get_job(job_id)
+    if row is None:
+        abort(404, description="Mapping job not found.")
+    if row["status"] in ("queued", "running"):
+        abort(409, description="This mapping job is still running. Retest it once it finishes or fails.")
+    source = _job_view(row)
+    scope = db.get_scope(row["scope_id"]) if row["scope_id"] is not None else None
+    if scope is None:
+        flash(
+            "Cannot retest this job: its scope profile no longer exists. "
+            "An administrator must recreate the scope profile before it can be retested.",
+            "error",
+        )
+        return redirect(url_for("mapper.job_detail", job_id=job_id))
+
+    errors: list[str] = []
+    active_scan = bool(row["active_scan"])
+    authorized = request.form.get("authorized") == "1"
+    if active_scan and not authorized:
+        errors.append(
+            "Confirm you are authorized to actively scan the selected in-scope IPs "
+            "before retesting this active service discovery job."
+        )
+    try:
+        _, ports_label = recon.parse_ports(row["ports"])
+    except recon.MappingError as exc:
+        errors.append(str(exc))
+        ports_label = "top100"
+    try:
+        rate = recon.validate_rate(str(row["rate"]))
+    except recon.MappingError as exc:
+        errors.append(str(exc))
+        rate = 300
+
+    scope_roots, _ = recon.parse_domain_list(_lines(scope["root_domains"]))
+    scope_nets, _ = recon.parse_cidr_list(_lines(scope["cidrs"]))
+    resolved, target_errors = recon.resolve_targets(
+        scope_roots, scope_nets,
+        source["domains"], source["cidrs"], source["seeds"],
+    )
+    errors.extend(target_errors)
+    limits = _limits()
+    if resolved and resolved["networks"]:
+        total = recon.count_addresses(resolved["networks"])
+        if total > limits["max_ips"]:
+            errors.append(
+                f"Target IP ranges expand to {total} addresses, above the limit of "
+                f"{limits['max_ips']}. Narrow the scope profile before retesting."
+            )
+        elif active_scan and total > limits["max_active_ips"]:
+            errors.append(
+                f"Active service discovery is limited to {limits['max_active_ips']} addresses "
+                "per job; narrow the scope profile or retest with a DNS-only baseline."
+            )
+    if errors:
+        for message in errors:
+            flash(message, "error")
+        return redirect(url_for("mapper.job_detail", job_id=job_id))
+
+    new_job_id = db.create_job(
+        scope_id=scope["id"], scope_name=scope["name"],
+        scope_domains="\n".join(scope_roots),
+        scope_cidrs="\n".join(str(network) for network in scope_nets),
+        domains="\n".join(resolved["domains"]),
+        cidrs="\n".join(str(network) for network in resolved["networks"]),
+        seeds="\n".join(resolved["seeds"]),
+        active_scan=active_scan, passive_subdomains=bool(row["passive_subdomains"]),
+        ports=ports_label, rate=rate,
+        created_by=g.user["username"], created_by_id=g.user["id"],
+        retest_of=job_id,
+    )
+    target_text = ", ".join(
+        resolved["domains"] + [str(n) for n in resolved["networks"]] + resolved["seeds"]
+    )
+    db.record_audit(
+        "mapper.job_retested",
+        f"job={new_job_id} retest_of={job_id} scope={scope['name']} "
+        f"active={'yes' if active_scan else 'no'} targets={target_text}",
+        user=g.user, ip=client_ip(),
+    )
+    flash(f"Retest job #{new_job_id} queued for mapping job #{job_id}.", "success")
+    current_app.extensions["mapper_runner"].submit(new_job_id)
+    return redirect(url_for("mapper.job_detail", job_id=new_job_id))
 
 
 @bp.route("/job/<int:job_id>/export/<kind>.csv")

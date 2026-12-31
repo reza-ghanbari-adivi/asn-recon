@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS mapper_jobs (
     created_by_id INTEGER,
     created_at TEXT NOT NULL,
     started_at TEXT,
-    finished_at TEXT
+    finished_at TEXT,
+    retest_of INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_mapper_jobs_created ON mapper_jobs (id DESC);
@@ -119,6 +120,12 @@ def init_db(path) -> None:
     conn = sqlite3.connect(str(path), timeout=10)
     try:
         conn.executescript(SCHEMA)
+        # Migration for databases created before retest linkage existed.
+        job_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(mapper_jobs)").fetchall()
+        }
+        if "retest_of" not in job_columns:
+            conn.execute("ALTER TABLE mapper_jobs ADD COLUMN retest_of INTEGER")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -365,19 +372,21 @@ def create_job(
     rate: int,
     created_by: str,
     created_by_id=None,
+    retest_of=None,
 ) -> int:
     db = get_db()
     cur = db.execute(
         "INSERT INTO mapper_jobs "
         "(scope_id, scope_name, scope_domains, scope_cidrs, domains, cidrs, seeds, "
         " active_scan, passive_subdomains, ports, rate, status, stage, progress, "
-        " created_by, created_by_id, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Queued', 0, ?, ?, ?)",
+        " created_by, created_by_id, created_at, retest_of) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Queued', 0, ?, ?, ?, ?)",
         (
             scope_id, str(scope_name), str(scope_domains), str(scope_cidrs),
             str(domains), str(cidrs), str(seeds), 1 if active_scan else 0,
             1 if passive_subdomains else 0, str(ports), int(rate),
             str(created_by), created_by_id, now_iso(),
+            int(retest_of) if retest_of else None,
         ),
     )
     db.commit()
@@ -395,6 +404,22 @@ def list_jobs(limit: int = 50):
     return get_db().execute(
         "SELECT * FROM mapper_jobs ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
+
+
+def list_done_jobs_for_scope(scope_id, before_id=None, exclude_id=None, limit: int = 50):
+    """Completed jobs in one scope profile, newest first, for baselines/trends."""
+    limit = max(1, min(int(limit), 200))
+    sql = "SELECT * FROM mapper_jobs WHERE status = 'done' AND scope_id = ?"
+    params: list = [scope_id]
+    if before_id is not None:
+        sql += " AND id < ?"
+        params.append(int(before_id))
+    if exclude_id is not None:
+        sql += " AND id != ?"
+        params.append(int(exclude_id))
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    return get_db().execute(sql, params).fetchall()
 
 
 def update_job(job_id: int, **fields) -> None:

@@ -149,13 +149,13 @@
         <table class="table">
           <thead>
             <tr>
-              <th>Job</th><th>Scope</th><th>Targets</th><th>Mode</th><th>Status</th><th>Results</th><th>Created</th><th></th>
+              <th>Job</th><th>Scope</th><th>Targets</th><th>Mode</th><th>Status</th><th>Results</th><th>Created</th><th>Actions</th>
             </tr>
           </thead>
           <tbody>
             {% for job in jobs %}
             <tr>
-              <td class="mono">#{{ job.id }}</td>
+              <td class="mono">#{{ job.id }}{% if job.retest_of %}<div class="small"><span class="badge kind-badge">Retest of #{{ job.retest_of }}</span></div>{% endif %}</td>
               <td>{{ job.scope_name }}</td>
               <td class="small">
                 {% if job.targets_summary == 'whole scope profile' %}
@@ -176,6 +176,7 @@
               <td class="small">
                 {% if job.status == 'done' and job.summary and job.summary.counts %}
                 {{ job.summary.counts.get('hostnames', 0) }} hostname(s) · {{ job.summary.counts.get('ips', 0) }} IP(s) · {{ job.summary.counts.get('services', 0) }} service(s) · {{ job.summary.counts.get('urls', 0) }} URL(s)
+                {% if job.summary.counts.get('findings') is not none %} · <strong>{{ job.summary.counts.get('findings', 0) }} finding(s)</strong>{% endif %}
                 {% elif job.status == 'failed' %}
                 <span class="muted">{{ job.error[:90] }}</span>
                 {% else %}
@@ -183,7 +184,10 @@
                 {% endif %}
               </td>
               <td class="small muted">{{ (job.created_at or '')[:19]|replace('T', ' ') }}<br>by {{ job.created_by or 'system' }}</td>
-              <td><a class="link" href="{{ url_for('mapper.job_detail', job_id=job.id) }}">Open →</a></td>
+              <td class="mp-job-links">
+                <a class="link" href="{{ url_for('mapper.job_detail', job_id=job.id) }}">Open →</a>
+                {% if job.status == 'done' %}<a class="link" href="{{ url_for('mapper.job_compare', job_id=job.id) }}">Compare →</a>{% endif %}
+              </td>
             </tr>
             {% endfor %}
           </tbody>
@@ -196,6 +200,21 @@
       </div>
       {% endif %}
     </section>
+
+    {% if trend_points %}
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Recent completed job trend</h2>
+          <div class="card-sub">Oldest → newest · open services and assessment findings per completed job</div>
+        </div>
+      </div>
+      <div class="card-pad">
+        <div class="mp-chart mp-chart-trend" data-chart="trend" data-points='{{ trend_points|tojson }}'></div>
+      </div>
+      <div class="card-foot-note">Each pair of bars is one job (blue = open services, red = assessment findings). Hover a bar for scope and targets. Use Compare on a job to inspect changes against the previous run in the same scope.</div>
+    </section>
+    {% endif %}
   </div>
 
   <div class="col-stack">
@@ -261,8 +280,9 @@
           <div><span class="mp-step">1</span><div><strong>Scope check</strong><div class="small muted">Every requested domain and range is validated against the chosen profile before anything runs.</div></div></div>
           <div><span class="mp-step">2</span><div><strong>PTR sweep</strong><div class="small muted">Reverse DNS over the targeted IP ranges through the Iranian resolvers.</div></div></div>
           <div><span class="mp-step">3</span><div><strong>Hostname discovery &amp; forward DNS</strong><div class="small muted">Root domains, seeds and passive subdomains are resolved (A / CNAME) and linked to IPs.</div></div></div>
-          <div><span class="mp-step">4</span><div><strong>Optional active services</strong><div class="small muted">Naabu + Nmap map open ports, versions and TLS certificate names on in-scope IPs only.</div></div></div>
-          <div><span class="mp-step">5</span><div><strong>Graph &amp; URLs</strong><div class="small muted">Domain → hostname → IP → service graph, observed and DNS-derived URLs, risk ratings and CSV exports.</div></div></div>
+          <div><span class="mp-step">4</span><div><strong>Optional active services</strong><div class="small muted">Naabu + Nmap map open ports, versions, TLS certificate metadata and HTTP titles on in-scope IPs only.</div></div></div>
+          <div><span class="mp-step">5</span><div><strong>Assessment &amp; graph</strong><div class="small muted">Exposure, TLS, default-page and version-banner review leads, plus the domain → hostname → IP → service graph and URLs.</div></div></div>
+          <div><span class="mp-step">6</span><div><strong>Retest &amp; compare</strong><div class="small muted">Retest a job against the current scope profile and diff added, removed and changed hosts, IPs, services, URLs and findings.</div></div></div>
         </div>
       </div>
     </section>

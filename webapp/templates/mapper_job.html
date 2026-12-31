@@ -20,6 +20,7 @@
           {% else %}<span class="badge sev-unknown">Queued</span>{% endif %}
           {% if job.active_scan %}<span class="badge sev-high">Active service discovery</span>{% else %}<span class="badge sev-info">DNS only</span>{% endif %}
           {% if job.passive_subdomains %}<span class="badge kind-badge">Passive subdomains</span>{% endif %}
+          {% if retest_source %}<a class="badge kind-badge" href="{{ url_for('mapper.job_detail', job_id=retest_source.id) }}">Retest of #{{ retest_source.id }}</a>{% endif %}
         </div>
         <h2 class="mp-job-name">Attack surface: {{ job.targets_summary }}</h2>
         <div class="small muted">
@@ -35,8 +36,26 @@
           <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='ips') }}">{{ icon('download', 15) }} IPs CSV</a>
           <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='services') }}">{{ icon('download', 15) }} Services CSV</a>
           <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='urls') }}">{{ icon('download', 15) }} URLs CSV</a>
+          <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_export', job_id=job.id, kind='findings') }}">{{ icon('download', 15) }} Findings CSV</a>
         </div>
         {% endif %}
+        <div class="mp-action-row">
+          {% if result and previous %}
+          <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.job_compare', job_id=job.id) }}">{{ icon('activity', 15) }} Compare with #{{ previous.id }}</a>
+          {% endif %}
+          {% if can_retest %}
+          <form method="post" action="{{ url_for('mapper.job_retest', job_id=job.id) }}" class="mp-retest-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {% if job.active_scan %}
+            <label class="check-label mp-retest-confirm">
+              <input type="checkbox" name="authorized" value="1" required>
+              <span>I am authorized to actively rescan these in-scope IPs</span>
+            </label>
+            {% endif %}
+            <button class="btn btn-primary btn-sm" type="submit">{{ icon('refresh', 15) }} Retest this job</button>
+          </form>
+          {% endif %}
+        </div>
         {% if can_delete and job.status not in ('queued', 'running') %}
         <form method="post" action="{{ url_for('mapper.job_delete', job_id=job.id) }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -107,6 +126,9 @@
 {% set counts = result.counts %}
 {% set active = result.active %}
 {% set risk = result.risk %}
+{% set assessment = result.get('assessment') or {} %}
+{% set sev = assessment.get('by_severity') or {} %}
+{% set findings_total = counts.get('findings', assessment.get('total', 0)) %}
 
 <section class="grid mp-kpi-grid">
   <div class="card stat">
@@ -138,6 +160,22 @@
     <span class="stat-label">High-risk services</span>
     <span class="stat-value">{{ risk.High }}</span>
     <span class="stat-sub">{{ risk.Medium }} medium · {{ risk.Low }} low · {{ risk.Info }} info</span>
+  </div>
+  <div class="card stat {{ 'stat-danger' if counts.get('high_findings', sev.get('High', 0)) else ('stat-warn' if sev.get('Medium', 0) else '') }}">
+    <span class="stat-label">Assessment findings</span>
+    <span class="stat-value">{{ findings_total }}</span>
+    <span class="stat-sub">
+      {% if assessment %}
+      {{ sev.get('High', 0) }} high · {{ sev.get('Medium', 0) }} medium · {{ sev.get('Low', 0) }} low · {{ sev.get('Info', 0) }} info
+      {% else %}
+      Not assessed — retest to generate findings
+      {% endif %}
+    </span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">In-scope coverage</span>
+    <span class="stat-value">{{ counts.in_scope_hostnames + counts.in_scope_ips }}</span>
+    <span class="stat-sub">{{ counts.in_scope_hostnames }} in-scope hostname(s) · {{ counts.in_scope_ips }} in-scope IP(s)</span>
   </div>
 </section>
 
@@ -253,6 +291,136 @@
   </section>
 </div>
 
+<div class="grid mp-chart-grid">
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Service categories</h2>
+        <div class="card-sub">How the exposed services group by function or exposure class</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="categories" data-graph-url="{{ url_for('mapper.job_data', job_id=job.id) }}"></div>
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Top IPs by exposed services</h2>
+        <div class="card-sub">Addresses with the largest number of observed open ports</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="ips" data-graph-url="{{ url_for('mapper.job_data', job_id=job.id) }}"></div>
+    </div>
+  </section>
+</div>
+
+<div class="grid mp-chart-grid">
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Findings by severity</h2>
+        <div class="card-sub">Assessment review leads grouped by severity</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="findings" data-graph-url="{{ url_for('mapper.job_data', job_id=job.id) }}"></div>
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">TLS certificate posture</h2>
+        <div class="card-sub">Certificate validity, trust and hostname matching across TLS services</div>
+      </div>
+    </div>
+    <div class="card-pad">
+      <div class="mp-chart" data-chart="tls" data-graph-url="{{ url_for('mapper.job_data', job_id=job.id) }}"></div>
+    </div>
+  </section>
+</div>
+
+<section class="card" id="findings">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Vulnerability assessment findings</h2>
+      <div class="card-sub">
+        {% if assessment %}
+        {{ findings_total }} review lead(s) derived from active-scan service/version banners, TLS certificate metadata, HTTP titles and open ports
+        {% else %}
+        No assessment stored for this job
+        {% endif %}
+      </div>
+    </div>
+    {% if assessment and assessment.by_severity %}
+    <div class="mp-sev-summary">
+      {% for name in ['High', 'Medium', 'Low', 'Info'] %}
+      <span class="badge sev-{{ name|lower }}">{{ name }} {{ sev.get(name, 0) }}</span>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% if assessment and assessment.findings %}
+  <div class="table-wrap">
+    <table class="table mp-findings-table">
+      <thead>
+        <tr><th>Severity</th><th>Finding</th><th>Target</th><th>Confidence</th><th>Evidence</th><th>Remediation</th><th>References</th></tr>
+      </thead>
+      <tbody>
+        {% for finding in assessment.findings %}
+        <tr>
+          <td><span class="badge sev-{{ finding.severity|lower }}">{{ finding.severity }}</span></td>
+          <td>
+            <strong>{{ finding.title }}</strong>
+            <div class="small muted">{{ finding.category }}</div>
+            <div class="small mp-finding-impact">{{ finding.impact }}</div>
+          </td>
+          <td class="mono small">{{ finding.target }}{% if finding.service %}<div class="muted">{{ finding.service }}</div>{% endif %}</td>
+          <td class="small muted">{{ finding.confidence }}</td>
+          <td class="small">{{ finding.evidence }}</td>
+          <td class="small">{{ finding.remediation }}</td>
+          <td class="small">{% for ref in finding.references %}<span class="badge badge-kev">{{ ref }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% elif assessment %}
+  <div class="empty">
+    <div class="empty-title">No findings recorded</div>
+    <div class="empty-text">
+      {% if active.requested %}
+      The active scan did not observe any service, TLS, HTTP title or version pattern that matched the assessment rules. Review the open services and URLs below manually.
+      {% else %}
+      This was a DNS-only job: no packets were sent to the targets, so service exposure and TLS checks were not performed. Run a retest with active service discovery enabled and authorized to generate findings.
+      {% endif %}
+    </div>
+  </div>
+  {% else %}
+  <div class="card-pad">
+    <div class="callout callout-info">
+      {{ icon('shield', 18) }}
+      <div>
+        <strong>This stored result predates the vulnerability assessment.</strong>
+        Retest this job to collect the same scope with assessment findings, or run a new active job.
+      </div>
+    </div>
+  </div>
+  {% endif %}
+  {% if assessment %}
+  <div class="card-foot-note">
+    <details class="expand mp-methodology">
+      <summary>Assessment methodology and limitations</summary>
+      <ul class="mp-scope-rules">
+        {% for line in assessment.methodology or [] %}<li>{{ line }}</li>{% endfor %}
+      </ul>
+    </details>
+    Findings are review leads, not proof of exploitability. Authentication, brute force and exploit payloads are never attempted by the mapper.
+  </div>
+  {% endif %}
+</section>
+
 <section class="card" id="hostnames">
   <div class="card-header">
     <div>
@@ -350,7 +518,7 @@
   <div class="table-wrap">
     <table class="table">
       <thead>
-        <tr><th>Endpoint</th><th>Service</th><th>Product / version</th><th>Risk</th><th>TLS certificate names</th><th>URLs</th></tr>
+        <tr><th>Endpoint</th><th>Service</th><th>Product / version</th><th>Risk</th><th>Findings</th><th>TLS certificate names</th><th>URLs</th></tr>
       </thead>
       <tbody>
         {% for row in result.services %}
@@ -359,6 +527,7 @@
           <td>{{ row.service or '—' }}{% if row.tunnel %} <span class="badge sev-unknown">{{ row.tunnel }}</span>{% endif %}</td>
           <td class="small">{{ row.product or '' }}{% if row.product and row.version %} {% endif %}{{ row.version or '' }}{% if row.extra %}<div class="muted">{{ row.extra }}</div>{% endif %}{% if not row.product and not row.version %}<span class="muted">—</span>{% endif %}</td>
           <td><span class="badge sev-{{ row.risk|lower }}">{{ row.risk }}</span><div class="small muted">{{ row.risk_reason }}</div></td>
+          <td>{% if row.get('finding_count') %}<span class="badge sev-{{ (row.get('finding_severity') or 'info')|lower }}">{{ row.get('finding_count') }} {{ row.get('finding_severity') }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
           <td class="small evidence">{% for n in row.tls_names %}<span class="chip mono">{{ n }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
           <td class="small">
             {% if row.urls %}
