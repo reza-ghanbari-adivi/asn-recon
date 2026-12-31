@@ -173,7 +173,7 @@ class RipeStatClient:
         return {"asns": result, "errors": errors}
 
 
-def crt_sh_lookup(domain: str, timeout: int = 25, get_json=None) -> list[str]:
+def crt_sh_lookup(domain: str, timeout: int = 10, get_json=None) -> list[str]:
     """Return subdomains from certificate transparency via crt.sh (passive)."""
     fetcher = get_json or _http_json
     query = urllib.parse.urlencode({"q": f"%.{domain}", "output": "json"})
@@ -301,11 +301,29 @@ def discover_domain(root: str, *, scopes=None, dns_servers=None,
     errors: dict[str, str] = {}
     source_counts = {"root": 1, "common": 1, "subfinder": 0, "crt.sh": 0}
 
-    try:
-        found = subfinder(name) or []
-    except Exception as exc:
-        errors["subfinder"] = str(exc)[:250]
-    else:
+    # Subfinder and certificate transparency are independent third-party
+    # lookups; run them together so a slow/blocked source cannot serialise the
+    # wait behind the other one.
+    def collect_source(label, lookup):
+        try:
+            return label, list(lookup(name) or []), ""
+        except Exception as exc:
+            return label, [], str(exc)[:250]
+
+    with ThreadPoolExecutor(max_workers=2) as source_pool:
+        futures = [
+            source_pool.submit(collect_source, "subfinder", subfinder),
+            source_pool.submit(collect_source, "crt.sh", transparency),
+        ]
+        collected = {}
+        for future in futures:
+            item = future.result()
+            collected[item[0]] = item
+    for label in ("subfinder", "crt.sh"):
+        _, found, error = collected[label]
+        if error:
+            errors[label] = error
+            continue
         added = 0
         for raw in found:
             candidate = recon.clean_hostname(raw)
@@ -313,24 +331,8 @@ def discover_domain(root: str, *, scopes=None, dns_servers=None,
                 continue
             if candidate not in sources:
                 added += 1
-            sources.setdefault(candidate, set()).add("subfinder")
-        source_counts["subfinder"] = added
-        errors.pop("subfinder", None)
-
-    try:
-        found_ct = transparency(name) or []
-    except Exception as exc:
-        errors["crt.sh"] = str(exc)[:250]
-    else:
-        added = 0
-        for raw in found_ct:
-            candidate = recon.clean_hostname(raw)
-            if not candidate or not recon.domain_within_domain(candidate, name):
-                continue
-            if candidate not in sources:
-                added += 1
-            sources.setdefault(candidate, set()).add("crt.sh")
-        source_counts["crt.sh"] = added
+            sources.setdefault(candidate, set()).add(label)
+        source_counts[label] = added
 
     factory = dns_factory or recon.DnsClient
     try:

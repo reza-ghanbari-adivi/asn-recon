@@ -1328,6 +1328,11 @@ class MapperWebTests(MapperTestCase):
         self.assertNotIn('id="discoverAuthForm"', html)
         self.assertIn("192.0.2.0/24", html)
         self.assertIn("1 of 2 prefixes authorized", html)
+        for marker in (
+            'id="discoverForm"', 'id="discoverSubmit"', 'id="discoverStatus"',
+            'id="discoverResults"', '/static/mapper.js',
+        ):
+            self.assertIn(marker, html)
 
         # Passive preview only: no active scanner or vulnerability runner calls.
         self.assertEqual(self.scanner_calls, [])

@@ -805,6 +805,11 @@ details.expand-block > summary {
 .stat-value-sm { font-size: 20px; overflow-wrap: anywhere; }
 .mp-discover-form { display: flex; flex-direction: column; gap: 4px; }
 .mp-discover-form .field { margin-bottom: 0; }
+.mp-discover-status { margin-top: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); color: var(--text-muted); font-size: 13px; line-height: 1.45; }
+.btn.is-loading { opacity: .85; cursor: progress; }
+.btn.is-loading::before { content: ""; display: inline-block; width: 13px; height: 13px; margin-right: 8px; vertical-align: -2px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: mp-spin .8s linear infinite; }
+@keyframes mp-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .btn.is-loading::before { animation: none; } }
 .mp-discovery-form-grid { display: grid; grid-template-columns: 1fr; gap: 4px; }
 .mp-asn-list { display: flex; flex-direction: column; gap: 16px; }
 .mp-asn-card { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--surface-2); }

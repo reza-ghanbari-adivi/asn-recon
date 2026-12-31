@@ -1194,9 +1194,45 @@
     resetSide();
   }
 
+  function initDiscoverForm() {
+    var form = document.getElementById("discoverForm");
+    var button = document.getElementById("discoverSubmit");
+    var status = document.getElementById("discoverStatus");
+    var results = document.getElementById("discoverResults");
+    if (form && button) {
+      var defaultHtml = button.innerHTML;
+      form.addEventListener("submit", function () {
+        button.disabled = true;
+        button.classList.add("is-loading");
+        button.textContent = "Discovering…";
+        if (status) {
+          status.hidden = false;
+          status.textContent = "Contacting the DNS resolvers, RIPE Stat, Subfinder and crt.sh. This can take up to about a minute; keep this tab open.";
+        }
+      });
+      window.addEventListener("pageshow", function () {
+        if (!button.disabled) return;
+        button.disabled = false;
+        button.classList.remove("is-loading");
+        button.innerHTML = defaultHtml;
+        if (status) status.hidden = true;
+      });
+    }
+    if (results && window.location.search.indexOf("domain=") !== -1 && results.children.length) {
+      window.setTimeout(function () {
+        try {
+          results.scrollIntoView({ behavior: "smooth", block: "start" });
+        } catch (error) {
+          results.scrollIntoView();
+        }
+      }, 80);
+    }
+  }
+
   // -- boot -----------------------------------------------------------------
 
   function init() {
+    initDiscoverForm();
     initJobForm();
     initJobPolling();
     initGraph();

@@ -28,7 +28,7 @@
       <div class="card-sub">The apex address is resolved first; its origin ASN and announced IPv4 prefixes define the candidate scope</div>
     </div>
   </div>
-  <form method="get" action="{{ url_for('mapper.discover') }}" class="form card-pad mp-discover-form">
+  <form method="get" action="{{ url_for('mapper.discover') }}" class="form card-pad mp-discover-form" id="discoverForm">
     <div class="field">
       <label for="discover_domain">Root domain</label>
       <input class="input" id="discover_domain" name="domain" type="text" value="{{ domain }}"
@@ -36,9 +36,10 @@
       <div class="hint">Enter the organizational root, not a single hostname. Subdomains of this root are discovered passively and resolved through DNS.</div>
     </div>
     <div class="form-actions">
-      <button class="btn btn-primary" type="submit">{{ icon('search', 16) }} Discover ASN, prefixes and subdomains</button>
-      <span class="hint">Up to {{ resolve_cap|num }} hostnames are resolved during discovery; active checks are capped at {{ limits.max_active_ips|num }} addresses per job.</span>
+      <button class="btn btn-primary" type="submit" id="discoverSubmit">{{ icon('search', 16) }} Discover ASN, prefixes and subdomains</button>
+      <span class="hint">Up to {{ resolve_cap|num }} hostnames are resolved during discovery; active checks are capped at {{ limits.max_active_ips|num }} addresses per job. Subfinder and crt.sh can take up to about a minute to answer.</span>
     </div>
+    <div class="mp-discover-status" id="discoverStatus" role="status" aria-live="polite" hidden></div>
   </form>
 </section>
 
@@ -49,6 +50,7 @@
 </div>
 {% endif %}
 
+<div id="discoverResults">
 {% if discovery %}
 {% set counts = discovery.counts %}
 <section class="grid mp-kpi-grid">
@@ -344,5 +346,10 @@
   </div>
 </div>
 {% endif %}
+</div>
 
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='mapper.js') }}"></script>
 {% endblock %}
