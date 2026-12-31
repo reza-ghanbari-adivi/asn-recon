@@ -37,11 +37,23 @@
     </div>
     <div class="form-actions">
       <button class="btn btn-primary" type="submit" id="discoverSubmit">{{ icon('search', 16) }} Discover ASN, prefixes and subdomains</button>
-      <span class="hint">Up to {{ resolve_cap|num }} hostnames are resolved during discovery; active checks are capped at {{ limits.max_active_ips|num }} addresses per job. Subfinder and crt.sh can take up to about a minute to answer.</span>
+      <span class="hint">Up to {{ resolve_cap|num }} hostnames are resolved during discovery; active checks are capped at {{ limits.max_active_ips|num }} addresses per job. Subfinder and crt.sh can take up to about half a minute to answer; results are cached for a few hours and scope authorization is always re-checked live.</span>
+      {% if domain %}<a class="btn btn-secondary" href="{{ url_for('mapper.discover', domain=domain, refresh=1) }}">{{ icon('refresh', 16) }} Refresh passive discovery</a>{% endif %}
     </div>
     <div class="mp-discover-status" id="discoverStatus" role="status" aria-live="polite" hidden></div>
   </form>
 </section>
+
+{% if cached and domain %}
+<div class="callout callout-info mp-callout">
+  {{ icon('refresh', 18) }}
+  <div>
+    <strong>Cached passive discovery{% if cache_updated_at %} from {{ cache_updated_at }}{% endif %}.</strong>
+    Scope authorization below is recalculated against the current scope profiles.
+    <a class="link" href="{{ url_for('mapper.discover', domain=domain, refresh=1) }}">Re-run passive discovery now</a>.
+  </div>
+</div>
+{% endif %}
 
 {% if error %}
 <div class="callout callout-warn mp-callout">

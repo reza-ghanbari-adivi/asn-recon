@@ -283,16 +283,111 @@ def lookup_root_asns(root: str, *, dns_servers=None, dns_factory=None,
     }
 
 
+SUBFINDER_PREVIEW_TIMEOUT = 25
+
+
+def apply_scopes(result: dict, scopes=None) -> dict:
+    """(Re)compute scope-dependent fields on a discovery result.
+
+    Cached discovery results keep only the passive observations; this function
+    re-evaluates every prefix/hostname against the current scope profiles so a
+    cache hit can never report stale authorization after an admin edits scope.
+    """
+    scope_list = _scope_entries(scopes)
+    asns = result.get("asns") or []
+    for asn in asns:
+        prefix_rows = []
+        for prefix in asn.get("prefixes") or []:
+            network = ipaddress.ip_network(prefix, strict=False)
+            covering = [
+                scope["name"] for scope in scope_list
+                if any(network.version == allowed.version and network.subnet_of(allowed)
+                       for allowed in scope["networks"])
+            ]
+            prefix_rows.append({
+                "prefix": prefix,
+                "addresses": network.num_addresses,
+                "authorized": bool(covering),
+                "scopes": covering,
+            })
+        asn["prefix_rows"] = prefix_rows
+        asn["all_prefixes_authorized"] = bool(prefix_rows) and all(
+            item["authorized"] for item in prefix_rows
+        )
+        asn["authorized_prefixes"] = sum(1 for item in prefix_rows if item["authorized"])
+
+    hostnames = result.get("hostnames") or []
+    for row in hostnames:
+        ips = list(row.get("ips") or [])
+        hits = []
+        for scope in scope_list:
+            domain_ok = _scope_domain_authorized(row.get("name") or "", scope)
+            ip_ok = _scope_ips_authorized(ips, scope)
+            if domain_ok or ip_ok:
+                hits.append({
+                    "id": scope["id"],
+                    "name": scope["name"],
+                    "domain_authorized": domain_ok,
+                    "ip_authorized": ip_ok,
+                })
+        row["domain_authorized"] = any(hit["domain_authorized"] for hit in hits)
+        row["ip_authorized"] = any(hit["ip_authorized"] for hit in hits)
+        row["active_eligible"] = any(hit["ip_authorized"] for hit in hits)
+        row["in_scope"] = bool(hits)
+        row["scopes"] = hits
+
+    root = str(result.get("root") or "")
+    root_ips = list(result.get("root_ips") or [])
+    root_scopes = [
+        scope for scope in scope_list
+        if _scope_domain_authorized(root, scope)
+    ]
+    root_scope_rows = [
+        {
+            "id": scope["id"],
+            "name": scope["name"],
+            "ip_authorized": _scope_ips_authorized(root_ips, scope),
+        }
+        for scope in root_scopes
+    ]
+    root_scope_ids = {scope["id"] for scope in root_scopes}
+
+    counts = result.setdefault("counts", {})
+    counts["asns"] = len(asns)
+    counts["prefixes"] = sum(len(row.get("prefixes") or []) for row in asns)
+    counts["authorized_prefixes"] = sum(
+        int(row.get("authorized_prefixes") or 0) for row in asns
+    )
+    counts["prefix_addresses"] = sum(int(row.get("address_count") or 0) for row in asns)
+    counts["hostnames"] = len(hostnames)
+    counts["in_scope_hostnames"] = sum(1 for row in hostnames if row.get("in_scope"))
+    counts["active_eligible_hostnames"] = sum(
+        1 for row in hostnames if row.get("active_eligible")
+    )
+    result["root_authorized"] = bool(root_scope_rows)
+    result["root_scopes"] = root_scope_rows
+    result["scope_matches"] = [
+        {"id": scope["id"], "name": scope["name"]}
+        for scope in scope_list
+        if any(hit["id"] == scope["id"] for row in hostnames for hit in row.get("scopes") or [])
+        or scope["id"] in root_scope_ids
+    ]
+    return result
+
+
 def discover_domain(root: str, *, scopes=None, dns_servers=None,
                     dns_factory=None, subfinder=None, transparency=None,
                     asn_lookup=None, max_resolve: int = MAX_PREVIEW_RESOLVE,
-                    workers: int = 16, timeout: int = DEFAULT_TIMEOUT) -> dict:
+                    workers: int = 16, timeout: int = DEFAULT_TIMEOUT,
+                    subfinder_timeout: int = SUBFINDER_PREVIEW_TIMEOUT) -> dict:
     """Collect passive ASN, prefix and subdomain intelligence for a root."""
     name = recon.clean_hostname(root)
     if not name:
         raise recon.MappingError("Enter a valid root domain such as example.com.")
-    scope_list = _scope_entries(scopes)
-    subfinder = subfinder or recon.subfinder_lookup
+    preview_timeout = max(1, int(subfinder_timeout or SUBFINDER_PREVIEW_TIMEOUT))
+    if subfinder is None:
+        def subfinder(domain):
+            return recon.subfinder_lookup(domain, timeout=preview_timeout)
     transparency = transparency or crt_sh_lookup
 
     sources: dict[str, set[str]] = {name: {"root"}}
@@ -383,34 +478,15 @@ def discover_domain(root: str, *, scopes=None, dns_servers=None,
             raw_asn = str(row.get("asn") or "").strip().upper()
             asn = raw_asn if raw_asn.startswith("AS") else f"AS{raw_asn}" if raw_asn else ""
             matched_ips = [str(ip) for ip in row.get("matched_ips") or [] if str(ip).strip()]
-            prefix_rows = []
-            for prefix in prefixes:
-                network = ipaddress.ip_network(prefix, strict=False)
-                covering = [
-                    scope["name"] for scope in scope_list
-                    if any(network.version == allowed.version and network.subnet_of(allowed)
-                           for allowed in scope["networks"])
-                ]
-                prefix_rows.append({
-                    "prefix": prefix,
-                    "addresses": network.num_addresses,
-                    "authorized": bool(covering),
-                    "scopes": covering,
-                })
             asns.append({
                 "asn": asn,
                 "holder": str(row.get("holder") or "").strip(),
                 "prefixes": prefixes,
-                "prefix_rows": prefix_rows,
                 "matched_ips": matched_ips,
                 "address_count": sum(
                     ipaddress.ip_network(prefix, strict=False).num_addresses
                     for prefix in prefixes
                 ),
-                "all_prefixes_authorized": bool(prefix_rows) and all(
-                    item["authorized"] for item in prefix_rows
-                ),
-                "authorized_prefixes": sum(1 for item in prefix_rows if item["authorized"]),
             })
         asns.sort(key=lambda item: int(item["asn"][2:]) if item["asn"][2:].isdigit() else 10**9)
     else:
@@ -424,76 +500,37 @@ def discover_domain(root: str, *, scopes=None, dns_servers=None,
         cname = list(record["cname"]) if record else []
         if ips:
             resolved_hostnames += 1
-        hits = []
-        for scope in scope_list:
-            domain_ok = _scope_domain_authorized(candidate, scope)
-            ip_ok = _scope_ips_authorized(ips, scope)
-            if domain_ok or ip_ok:
-                hits.append({
-                    "id": scope["id"],
-                    "name": scope["name"],
-                    "domain_authorized": domain_ok,
-                    "ip_authorized": ip_ok,
-                })
         hostnames.append({
             "name": candidate,
             "sources": sorted(sources[candidate]),
             "ips": ips,
             "cname": cname,
             "resolved": bool(ips),
-            "domain_authorized": any(hit["domain_authorized"] for hit in hits),
-            "ip_authorized": any(hit["ip_authorized"] for hit in hits),
-            "active_eligible": any(hit["ip_authorized"] for hit in hits),
-            "in_scope": bool(hits),
-            "scopes": hits,
         })
-
-    root_scopes = [
-        scope for scope in scope_list
-        if _scope_domain_authorized(name, scope)
-    ]
-    root_scope_rows = [
-        {
-            "id": scope["id"],
-            "name": scope["name"],
-            "ip_authorized": _scope_ips_authorized(root_ips, scope),
-        }
-        for scope in root_scopes
-    ]
 
     counts = {
         "asns": len(asns),
         "prefixes": sum(len(row["prefixes"]) for row in asns),
-        "authorized_prefixes": sum(row["authorized_prefixes"] for row in asns),
         "prefix_addresses": sum(row["address_count"] for row in asns),
         "hostnames": len(all_names),
         "resolved_hostnames": resolved_hostnames,
         "unresolved_hostnames": max(0, len(to_resolve) - resolved_hostnames),
         "skipped_hostnames": skipped,
-        "in_scope_hostnames": sum(1 for row in hostnames if row["in_scope"]),
-        "active_eligible_hostnames": sum(1 for row in hostnames if row["active_eligible"]),
     }
 
-    return {
+    result = {
         "generated_at": now_iso(),
         "root": name,
         "root_ips": root_ips,
         "root_cname": list(root_record.get("cname") or []),
-        "root_authorized": bool(root_scope_rows),
-        "root_scopes": root_scope_rows,
         "asns": asns,
         "hostnames": hostnames,
         "counts": counts,
-        "scope_matches": [
-            {"id": scope["id"], "name": scope["name"]}
-            for scope in scope_list
-            if any(hit["id"] == scope["id"] for row in hostnames for hit in row["scopes"])
-            or scope in root_scopes
-        ],
         "source_counts": source_counts,
         "resolve_cap": resolve_cap,
         "errors": errors,
     }
+    return apply_scopes(result, scopes)
 
 
 __all__ = [

@@ -749,22 +749,34 @@ def subfinder_lookup(domain: str, timeout: int = 120) -> list[str]:
     executable = shutil.which("subfinder")
     if not executable:
         raise RuntimeError("subfinder is not installed or not on PATH")
+
+    def parse(output) -> list[str]:
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", "replace")
+        names: list[str] = []
+        for line in str(output or "").splitlines():
+            name = clean_hostname(line)
+            if (
+                name
+                and domain_within_domain(name, domain)
+                and name not in names
+            ):
+                names.append(name)
+        return names
+
     try:
         completed = subprocess.run(
             [executable, "-d", domain, "-silent", "-max-time", "2"],
             capture_output=True, text=True, timeout=timeout, check=False,
         )
     except subprocess.TimeoutExpired as exc:
+        # Keep whatever Subfinder already printed: a bounded preview lookup
+        # can still show partial results instead of throwing everything away.
+        names = parse(exc.stdout)
+        if names:
+            return names
         raise RuntimeError(f"subfinder timed out after {timeout}s for {domain}") from exc
-    names: list[str] = []
-    for line in (completed.stdout or "").splitlines():
-        name = clean_hostname(line)
-        if (
-            name
-            and domain_within_domain(name, domain)
-            and name not in names
-        ):
-            names.append(name)
+    names = parse(completed.stdout)
     if completed.returncode != 0 and not names:
         raise RuntimeError(f"subfinder exited with code {completed.returncode} for {domain}")
     return names

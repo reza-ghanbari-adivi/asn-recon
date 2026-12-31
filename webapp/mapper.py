@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import (Blueprint, Response, abort, current_app, flash, g, jsonify,
@@ -771,6 +772,26 @@ def _discovery_kwargs() -> dict:
     }
 
 
+def _discovery_cache_ttl() -> int:
+    try:
+        return max(0, int(current_app.config.get("MAPPER_DISCOVERY_CACHE_TTL", 21600)))
+    except (TypeError, ValueError):
+        return 21600
+
+
+def _discovery_cache_fresh(updated_at, ttl: int) -> bool:
+    if ttl <= 0:
+        return False
+    try:
+        stamp = datetime.fromisoformat(str(updated_at))
+    except (TypeError, ValueError):
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    return 0 <= age <= ttl
+
+
 @bp.route("/discover")
 @login_required
 def discover():
@@ -778,6 +799,10 @@ def discover():
     scopes = [_scope_view(row) for row in db.list_scopes()]
     discovery = None
     error = ""
+    cached = False
+    cache_updated_at = ""
+    refresh = request.args.get("refresh") == "1"
+    ttl = _discovery_cache_ttl()
     resolve_cap = max(
         1,
         min(
@@ -787,13 +812,40 @@ def discover():
     )
     if raw_domain:
         try:
-            kwargs = _discovery_kwargs()
-            discovery = intel.discover_domain(
-                raw_domain,
-                scopes=scopes,
-                max_resolve=resolve_cap,
-                **kwargs,
-            )
+            root_name = recon.clean_hostname(raw_domain)
+            if not root_name:
+                raise recon.MappingError("Enter a valid root domain such as example.com.")
+            if not refresh and ttl > 0:
+                row = db.get_discovery(root_name)
+                if row is not None and _discovery_cache_fresh(row["updated_at"], ttl):
+                    try:
+                        stored = json.loads(row["result_json"])
+                    except (TypeError, ValueError):
+                        stored = None
+                    if isinstance(stored, dict):
+                        discovery = intel.apply_scopes(stored, scopes)
+                        cached = True
+                        cache_updated_at = str(row["updated_at"])
+            if discovery is None:
+                kwargs = _discovery_kwargs()
+                try:
+                    subfinder_timeout = int(current_app.config.get(
+                        "MAPPER_DISCOVERY_SUBFINDER_TIMEOUT", intel.SUBFINDER_PREVIEW_TIMEOUT
+                    ))
+                except (TypeError, ValueError):
+                    subfinder_timeout = intel.SUBFINDER_PREVIEW_TIMEOUT
+                discovery = intel.discover_domain(
+                    raw_domain,
+                    scopes=scopes,
+                    max_resolve=resolve_cap,
+                    subfinder_timeout=subfinder_timeout,
+                    **kwargs,
+                )
+                try:
+                    db.save_discovery(discovery["root"], discovery)
+                    cache_updated_at = str(discovery.get("generated_at") or "")
+                except Exception:
+                    cache_updated_at = ""
         except recon.MappingError as exc:
             error = str(exc)
         except Exception as exc:  # pragma: no cover - upstream/network safety net
@@ -803,6 +855,8 @@ def discover():
         domain=raw_domain,
         discovery=discovery,
         error=error,
+        cached=cached,
+        cache_updated_at=cache_updated_at,
         scopes=scopes,
         limits=_limits(),
         resolve_cap=resolve_cap,

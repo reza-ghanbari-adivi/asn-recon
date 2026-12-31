@@ -3,6 +3,7 @@
 import copy
 import json
 import re
+import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -1360,6 +1361,126 @@ class MapperWebTests(MapperTestCase):
             'name="vuln_scan"', 'name="vuln_nuclei"', 'name="vuln_nmap"',
             'id="vulnScanFields"', "Vulnerability checks (opt-in)",
         )
+
+    def test_root_discovery_cache_reuses_results_and_rechecks_scope(self):
+        asn_calls = []
+
+        def asn_lookup(ips):
+            asn_calls.append(list(ips))
+            return {
+                "asns": [{
+                    "asn": "AS64500",
+                    "holder": "Example Holder",
+                    "prefixes": ["192.0.2.0/24", "198.51.100.0/24"],
+                    "matched_ips": ["192.0.2.10"],
+                }],
+                "errors": {},
+            }
+
+        self.app = self.build_app(MAPPER_ASN_LOOKUP=asn_lookup)
+        self.client = self.app.test_client()
+        self.login_admin()
+
+        first = self.assert_ok(
+            self.client.get("/mapper/discover?domain=example.test"),
+            "1 of 2 prefixes authorized", "Refresh passive discovery",
+        )
+        self.assertNotIn("Cached passive discovery", first)
+        self.assertEqual(len(asn_calls), 1)
+        self.assertEqual(len(self.dns_factory_calls), 1)
+        self.assertEqual(len(self.subfinder_calls), 1)
+
+        # A second lookup is served from cache without repeating passive sources.
+        second = self.assert_ok(
+            self.client.get("/mapper/discover?domain=example.test"),
+            "Cached passive discovery", "1 of 2 prefixes authorized",
+            "Re-run passive discovery now",
+        )
+        self.assertNotIn("Cached passive discovery from .", second)
+        self.assertEqual(len(asn_calls), 1)
+        self.assertEqual(len(self.dns_factory_calls), 1)
+        self.assertEqual(len(self.subfinder_calls), 1)
+
+        # Scope authorization is recalculated on cache hits after an admin edit.
+        self.create_scope("Second network", "other.test", "198.51.100.0/24")
+        self.assert_ok(
+            self.client.get("/mapper/discover?domain=example.test"),
+            "Cached passive discovery", "All prefixes authorized",
+        )
+        self.assertEqual(len(asn_calls), 1)
+
+        # Explicit refresh bypasses the cache.
+        refreshed = self.assert_ok(
+            self.client.get("/mapper/discover?domain=example.test&refresh=1"),
+            "All prefixes authorized",
+        )
+        self.assertNotIn("Cached passive discovery", refreshed)
+        self.assertEqual(len(asn_calls), 2)
+        self.assertEqual(len(self.subfinder_calls), 2)
+
+        # A stale cache entry triggers a fresh lookup.
+        with self.app.app_context():
+            db.get_db().execute(
+                "UPDATE mapper_discoveries SET updated_at = ? WHERE root = ?",
+                ("2000-01-01T00:00:00+00:00", "example.test"),
+            )
+            db.get_db().commit()
+        self.assert_ok(
+            self.client.get("/mapper/discover?domain=example.test"),
+            "All prefixes authorized",
+        )
+        self.assertEqual(len(asn_calls), 3)
+        self.assertEqual(len(self.subfinder_calls), 3)
+
+    def test_root_discovery_cache_can_be_disabled(self):
+        asn_calls = []
+
+        def asn_lookup(ips):
+            asn_calls.append(list(ips))
+            return {
+                "asns": [{
+                    "asn": "AS64500", "holder": "Example Holder",
+                    "prefixes": ["192.0.2.0/24"], "matched_ips": ["192.0.2.10"],
+                }],
+                "errors": {},
+            }
+
+        self.app = self.build_app(
+            MAPPER_ASN_LOOKUP=asn_lookup, MAPPER_DISCOVERY_CACHE_TTL=0,
+        )
+        self.client = self.app.test_client()
+        self.login_admin()
+        for _ in range(2):
+            self.assert_ok(
+                self.client.get("/mapper/discover?domain=example.test"),
+                "All prefixes authorized",
+            )
+        self.assertEqual(len(asn_calls), 2)
+        self.assertEqual(len(self.subfinder_calls), 2)
+
+    def test_subfinder_lookup_keeps_partial_output_after_timeout(self):
+        timeout = subprocess.TimeoutExpired(
+            cmd="subfinder", timeout=2,
+            output="api.example.test\nbad.other.test\n",
+        )
+        with mock.patch("webapp.recon.shutil.which", return_value="/usr/bin/subfinder"), \
+                mock.patch("webapp.recon.subprocess.run", side_effect=timeout):
+            names = recon.subfinder_lookup("example.test", timeout=2)
+        self.assertEqual(names, ["api.example.test"])
+
+        bytes_timeout = subprocess.TimeoutExpired(
+            cmd="subfinder", timeout=2, output=b"ct.example.test\n",
+        )
+        with mock.patch("webapp.recon.shutil.which", return_value="/usr/bin/subfinder"), \
+                mock.patch("webapp.recon.subprocess.run", side_effect=bytes_timeout):
+            names = recon.subfinder_lookup("example.test", timeout=2)
+        self.assertEqual(names, ["ct.example.test"])
+
+        empty_timeout = subprocess.TimeoutExpired(cmd="subfinder", timeout=2, output="")
+        with mock.patch("webapp.recon.shutil.which", return_value="/usr/bin/subfinder"), \
+                mock.patch("webapp.recon.subprocess.run", side_effect=empty_timeout):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                recon.subfinder_lookup("example.test", timeout=2)
 
     def test_root_discovery_authorize_creates_scope_and_runs_full_assessment(self):
         asn_calls = []

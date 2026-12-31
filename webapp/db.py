@@ -6,6 +6,7 @@ All queries use parameters; no user input is interpolated into SQL.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +87,13 @@ CREATE TABLE IF NOT EXISTS mapper_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_mapper_jobs_created ON mapper_jobs (id DESC);
 CREATE INDEX IF NOT EXISTS idx_mapper_jobs_status ON mapper_jobs (status);
+
+CREATE TABLE IF NOT EXISTS mapper_discoveries (
+    root TEXT PRIMARY KEY,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -315,6 +323,31 @@ def find_scope_by_name(name: str):
 def count_scopes() -> int:
     row = get_db().execute("SELECT COUNT(*) AS n FROM mapper_scopes").fetchone()
     return int(row["n"]) if row else 0
+
+
+def get_discovery(root: str):
+    return get_db().execute(
+        "SELECT * FROM mapper_discoveries WHERE root = ?", (str(root),)
+    ).fetchone()
+
+
+def save_discovery(root: str, result: dict) -> None:
+    now = now_iso()
+    db = get_db()
+    db.execute(
+        "INSERT INTO mapper_discoveries (root, result_json, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(root) DO UPDATE SET result_json = excluded.result_json, "
+        "updated_at = excluded.updated_at",
+        (str(root), json.dumps(result, ensure_ascii=False), now, now),
+    )
+    db.commit()
+
+
+def delete_discovery(root: str) -> None:
+    db = get_db()
+    db.execute("DELETE FROM mapper_discoveries WHERE root = ?", (str(root),))
+    db.commit()
 
 
 def create_scope(name: str, root_domains: str, cidrs: str, notes: str = "",
