@@ -12,7 +12,9 @@ from unittest import mock
 
 from webapp import create_app
 from webapp import db
+from webapp import intel
 from webapp import recon
+from webapp import vulnscan
 
 GOOD_PASSWORD = "StrongPass123!"
 
@@ -95,6 +97,8 @@ class MapperTestCase(unittest.TestCase):
         self.scanner_rows = [dict(row) for row in SCANNER_ROWS]
         self.scanner_calls = []
         self.subfinder_calls = []
+        self.ct_calls = []
+        self.vuln_calls = []
         self.dns_factory_calls = []
         self.app = self.build_app()
         self.client = self.app.test_client()
@@ -112,10 +116,61 @@ class MapperTestCase(unittest.TestCase):
                 progress(1.0)
             return [dict(row) for row in self.scanner_rows]
 
+        def transparency(domain):
+            self.ct_calls.append(domain)
+            return []
+
+        def vuln_runner(engine, services, networks, progress=None):
+            self.vuln_calls.append({
+                "engine": engine,
+                "services": [(row["ip"], row["port"]) for row in services],
+                "networks": [str(network) for network in networks],
+            })
+            if progress is not None:
+                progress(1.0)
+            if engine == "nuclei":
+                return {
+                    "engine": "nuclei",
+                    "targets": 2,
+                    "target_basis": "in-scope HTTP(S) endpoints",
+                    "rows": [
+                        {
+                            "IP": "192.0.2.10", "Port": "443", "Service": "https",
+                            "Template_ID": "CVE-2024-0001",
+                            "Template_Name": "Example critical HTTP template",
+                            "Severity": "critical", "Matched_At": "https://192.0.2.10:443/",
+                            "Matcher_Name": "status", "Extracted_Results": "example",
+                            "Tags": "cve,kev", "Description": "Example template description.",
+                            "Reference": "https://nvd.nist.gov/vuln/detail/CVE-2024-0001",
+                        },
+                        {
+                            "IP": "203.0.113.5", "Port": "443", "Service": "https",
+                            "Template_ID": "CVE-2024-9999",
+                            "Template_Name": "Out of scope template", "Severity": "critical",
+                        },
+                    ],
+                }
+            return {
+                "engine": "nmap",
+                "targets": 3,
+                "target_basis": "in-scope open ports",
+                "rows": [
+                    {
+                        "IP": "192.0.2.10", "Port": "443", "Service": "https",
+                        "Script_ID": "http-vuln-cve2017-5638", "Severity": "high",
+                        "Confidence": "high", "CVEs": "CVE-2017-5638",
+                        "Product": "nginx", "Version": "1.24.0",
+                        "Output": "VULNERABLE: example output",
+                    },
+                ],
+            }
+
         return {
             "MAPPER_DNS_FACTORY": dns_factory,
             "MAPPER_SUBFINDER": fake_subfinder_factory(self.subfinder_calls),
             "MAPPER_ACTIVE_SCANNER": scanner,
+            "MAPPER_CRT_SH": transparency,
+            "MAPPER_VULN_RUNNER": vuln_runner,
         }
 
     def build_app(self, **overrides):
@@ -935,7 +990,10 @@ class MapperWebTests(MapperTestCase):
         self.assertEqual(data["counts"]["findings"], 1)
         self.assertEqual(data["counts"]["high_findings"], 1)
         assessment = data["assessment"]
-        self.assertEqual(assessment["by_severity"], {"High": 1, "Medium": 0, "Low": 0, "Info": 0})
+        self.assertEqual(
+            assessment["by_severity"],
+            {"Critical": 0, "High": 1, "Medium": 0, "Low": 0, "Info": 0},
+        )
         self.assertEqual(assessment["findings"][0]["title"], "MySQL service exposed")
         self.assertEqual(assessment["findings"][0]["target"], "192.0.2.11:3306")
         self.assertTrue(assessment["coverage"]["active_scan_ran"])
@@ -1228,6 +1286,647 @@ class MapperWebTests(MapperTestCase):
         self.assertIn(f"#{first_id} → #{second_id}", html)
         self.assertIn("Configuration and target changes", html)
 
+
+    def test_root_discovery_page_passive_preview_and_permissions(self):
+        self.dns_records["ct.example.test"] = {"A": ["192.0.2.14"]}
+        asn_calls = []
+
+        def asn_lookup(ips):
+            asn_calls.append(list(ips))
+            return {
+                "asns": [{
+                    "asn": "AS64500",
+                    "holder": "Example Holder",
+                    "prefixes": ["192.0.2.0/24", "198.51.100.0/24"],
+                    "matched_ips": ["192.0.2.10"],
+                }],
+                "errors": {"asn": "partial RIPE Stat warning"},
+            }
+
+        ct_names = ["ct.example.test", "external.example.test", "*.wild.example.test", "bad.other.test"]
+
+        def transparency(domain):
+            self.ct_calls.append(domain)
+            return list(ct_names) if domain == "example.test" else []
+
+        self.app = self.build_app(MAPPER_ASN_LOOKUP=asn_lookup, MAPPER_CRT_SH=transparency)
+        self.client = self.app.test_client()
+        self.login_admin()
+        self.create_scope("Scoped", "example.test", "192.0.2.0/24")
+        user_client = self.make_user_client("watcher")
+
+        preview = user_client.get("/mapper/discover?domain=example.test")
+        html = self.assert_ok(
+            preview,
+            "Discovery is passive", "AS64500", "Example Holder",
+            "192.0.2.0/24", "198.51.100.0/24", "api.example.test",
+            "external.example.test", "ct.example.test", "wild.example.test",
+            "Domain + IP authorized", "Domain authorized; IP out of scope",
+            "Out of scope", "0 not authorized", "Authorization required",
+            "partial RIPE Stat warning",
+        )
+        self.assertNotIn('id="discoverAuthForm"', html)
+        self.assertIn("192.0.2.0/24", html)
+        self.assertIn("1 of 2 prefixes authorized", html)
+
+        # Passive preview only: no active scanner or vulnerability runner calls.
+        self.assertEqual(self.scanner_calls, [])
+        self.assertEqual(self.vuln_calls, [])
+        self.assertEqual(asn_calls, [["192.0.2.10"]])
+        self.assertEqual(self.subfinder_calls, ["example.test"])
+        self.assertEqual(self.ct_calls, ["example.test"])
+        self.assertEqual(self.jobs_count(), 0)
+
+        admin_html = self.assert_ok(
+            self.client.get("/mapper/discover?domain=example.test"),
+            'id="discoverAuthForm"', "Create a new scope profile",
+            "Add to existing: Scoped", "Start a full assessment job after saving",
+            "Save scope and run full assessment", "example.test assessment",
+        )
+        self.assertIn('name="authorized"', admin_html)
+
+        invalid = self.client.get("/mapper/discover?domain=not%20a%20domain")
+        self.assert_ok(invalid, "Discovery failed", "Enter a valid root domain")
+
+        # Root discovery link and vulnerability-scan controls on the mapper page.
+        self.assert_ok(
+            self.client.get("/mapper/"),
+            "Root discovery", "Discover from a root domain",
+            'name="vuln_scan"', 'name="vuln_nuclei"', 'name="vuln_nmap"',
+            'id="vulnScanFields"', "Vulnerability checks (opt-in)",
+        )
+
+    def test_root_discovery_authorize_creates_scope_and_runs_full_assessment(self):
+        asn_calls = []
+
+        def asn_lookup(ips):
+            asn_calls.append(list(ips))
+            return {
+                "asns": [{
+                    "asn": "AS64500",
+                    "holder": "Example Holder",
+                    "prefixes": ["192.0.2.0/24", "198.51.100.0/24"],
+                    "matched_ips": list(ips),
+                }],
+                "errors": {},
+            }
+
+        self.app = self.build_app(MAPPER_ASN_LOOKUP=asn_lookup)
+        self.client = self.app.test_client()
+        self.login_admin()
+
+        token = self.csrf("/mapper/discover?domain=example.test")
+        response = self.client.post(
+            "/mapper/discover/authorize",
+            data={
+                "csrf_token": token, "root": "example.test",
+                "scope_choice": "new", "new_name": "Example root assessment",
+                "run": "1", "authorized": "1",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/mapper/job/", response.headers["Location"])
+        job_id = int(response.headers["Location"].rsplit("/", 1)[1])
+        self.assertEqual(self.jobs_count(), 1)
+        self.assertEqual(asn_calls, [["192.0.2.10"], ["192.0.2.10"]])
+
+        with self.app.app_context():
+            scope_row = db.find_scope_by_name("Example root assessment")
+            self.assertIsNotNone(scope_row)
+            scope = dict(scope_row)
+        self.assertEqual(scope["root_domains"], "example.test")
+        self.assertEqual(
+            set(scope["cidrs"].splitlines()),
+            {"192.0.2.0/24", "198.51.100.0/24"},
+        )
+        self.assertIn("Created from root discovery for example.test", scope["notes"])
+
+        job = self.get_job(job_id)
+        self.assertEqual(job["scope_id"], scope["id"])
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["domains"], "example.test")
+        self.assertEqual(job["cidrs"], "")
+        self.assertEqual(job["active_scan"], 1)
+        self.assertEqual(job["vuln_scan"], 1)
+        self.assertEqual(job["vuln_engines"], "nuclei,nmap")
+        self.assertEqual(job["ports"], "top1000")
+        self.assertEqual(job["rate"], 300)
+
+        self.assertEqual(len(self.scanner_calls), 1)
+        self.assertEqual(
+            sorted(self.scanner_calls[0]["targets"]),
+            ["192.0.2.10", "192.0.2.12"],
+        )
+        self.assertEqual(self.scanner_calls[0]["ports"], "top1000")
+        self.assertEqual(self.scanner_calls[0]["rate"], 300)
+        self.assertEqual([call["engine"] for call in self.vuln_calls], ["nuclei", "nmap"])
+        for call in self.vuln_calls:
+            self.assertEqual(call["services"], [("192.0.2.10", 80), ("192.0.2.10", 443)])
+            self.assertEqual(call["networks"], ["192.0.2.0/24", "198.51.100.0/24"])
+
+        data = self.client.get(f"/mapper/job/{job_id}/data.json").get_json()
+        self.assertTrue(data["active"]["ran"])
+        self.assertEqual(data["active"]["target_basis"], "in-scope IPs resolved from DNS")
+        self.assertTrue(data["vuln_scan"]["requested"])
+        self.assertTrue(data["vuln_scan"]["ran"])
+        self.assertEqual(data["vuln_scan"]["engines_requested"], ["nuclei", "nmap"])
+        self.assertEqual(data["vuln_scan"]["engines_ran"], ["nuclei", "nmap"])
+        self.assertEqual(data["vuln_scan"]["results"], {"nuclei": 1, "nmap": 1})
+        self.assertEqual(data["vuln_scan"]["dropped"], 1)
+        self.assertEqual(data["vuln_scan"]["errors"], {"nuclei": "", "nmap": ""})
+        self.assertEqual(data["counts"]["critical_findings"], 1)
+        self.assertGreaterEqual(data["counts"]["high_findings"], 1)
+        self.assertEqual(data["assessment"]["by_severity"]["Critical"], 1)
+        self.assertEqual(data["assessment"]["coverage"]["scanner_matches"], 2)
+        self.assertEqual(data["assessment"]["coverage"]["nuclei_matches"], 1)
+        self.assertEqual(data["assessment"]["coverage"]["nmap_nse_matches"], 1)
+        categories = {row["category"] for row in data["assessment"]["findings"]}
+        self.assertIn("Nuclei template", categories)
+        self.assertIn("Nmap NSE check", categories)
+        titles = {row["title"] for row in data["assessment"]["findings"]}
+        self.assertIn("Example critical HTTP template (CVE-2024-0001)", titles)
+        self.assertIn("Nmap NSE: http-vuln-cve2017-5638", titles)
+
+        html = self.assert_ok(
+            self.client.get(f"/mapper/job/{job_id}"),
+            "Vulnerability checks: nuclei, nmap", "Vulnerability checks ran",
+            "Nuclei HTTP templates", "Nmap NSE", "critical",
+            "Example critical HTTP template", "http-vuln-cve2017-5638",
+            "Nmap NSE: http-vuln-cve2017-5638", "Vulnerability assessment findings",
+            "discarded",
+        )
+
+        actions = self.audit_actions()
+        self.assertIn("mapper.scope_from_discovery", actions)
+        self.assertIn("mapper.root_assessment_started", actions)
+
+        # Without the explicit authorization checkbox nothing is saved or queued.
+        token = self.csrf("/mapper/discover?domain=example.test")
+        refused = self.client.post(
+            "/mapper/discover/authorize",
+            data={
+                "csrf_token": token, "root": "example.test",
+                "scope_choice": "new", "new_name": "Should not exist", "run": "1",
+            },
+            follow_redirects=True,
+        )
+        self.assert_ok(refused, "Confirm you are authorized")
+        self.assertEqual(self.jobs_count(), 1)
+        with self.app.app_context():
+            self.assertIsNone(db.find_scope_by_name("Should not exist"))
+
+        # Non-admins cannot authorize scopes or start assessments.
+        viewer = self.make_user_client("viewer")
+        token = self.csrf("/mapper/discover?domain=example.test", client=viewer)
+        denied = viewer.post(
+            "/mapper/discover/authorize",
+            data={
+                "csrf_token": token, "root": "example.test",
+                "scope_choice": "new", "new_name": "Viewer scope",
+            },
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(self.jobs_count(), 1)
+
+        # Authorizing into an existing profile merges root domains and prefixes.
+        existing_id = self.create_scope("Existing", "other.test", "10.0.0.0/24")
+        token = self.csrf("/mapper/discover?domain=example.test")
+        merged = self.client.post(
+            "/mapper/discover/authorize",
+            data={
+                "csrf_token": token, "root": "example.test",
+                "scope_choice": str(existing_id), "new_name": "",
+            },
+        )
+        self.assertEqual(merged.status_code, 302)
+        self.assertTrue(merged.headers["Location"].endswith("/mapper/scopes"))
+        with self.app.app_context():
+            existing = dict(db.get_scope(existing_id))
+        domains = set(existing["root_domains"].splitlines())
+        self.assertEqual(domains, {"other.test", "example.test"})
+        self.assertEqual(
+            set(existing["cidrs"].splitlines()),
+            {"10.0.0.0/24", "192.0.2.0/24", "198.51.100.0/24"},
+        )
+        self.assertEqual(self.jobs_count(), 1)
+        self.assertEqual(self.audit_actions().count("mapper.scope_from_discovery"), 2)
+
+    def test_vuln_scan_job_validation_display_compare_and_retest(self):
+        self.login_admin()
+        scoped_id = self.create_scope("Scoped", "example.test", "192.0.2.0/24")
+
+        no_engine = self.post_job(
+            self.job_payload(
+                scoped_id, vuln_scan="1", active_scan="1", authorized="1",
+            ),
+            follow=True,
+        )
+        self.assert_ok(no_engine, "Choose at least one vulnerability scanner")
+        self.assertEqual(self.jobs_count(), 0)
+
+        unauthorized = self.post_job(
+            self.job_payload(scoped_id, vuln_scan="1", vuln_nuclei="1"),
+            follow=True,
+        )
+        self.assert_ok(unauthorized, "Confirm you are authorized to actively scan")
+        self.assertEqual(self.jobs_count(), 0)
+        self.assertEqual(self.scanner_calls, [])
+        self.assertEqual(self.vuln_calls, [])
+
+        baseline = self.post_job(self.job_payload(scoped_id))
+        baseline_id = int(baseline.headers["Location"].rsplit("/", 1)[1])
+        self.assertEqual(self.get_job(baseline_id)["vuln_scan"], 0)
+
+        response = self.post_job(self.job_payload(
+            scoped_id, active_scan="0", vuln_scan="1",
+            vuln_nuclei="1", vuln_nmap="1", authorized="1",
+        ))
+        self.assertEqual(response.status_code, 302)
+        vuln_id = int(response.headers["Location"].rsplit("/", 1)[1])
+        self.assertEqual(self.jobs_count(), 2)
+        self.assertEqual(len(self.scanner_calls), 1)
+        self.assertEqual([call["engine"] for call in self.vuln_calls], ["nuclei", "nmap"])
+
+        job = self.get_job(vuln_id)
+        self.assertEqual(job["active_scan"], 1)
+        self.assertEqual(job["vuln_scan"], 1)
+        self.assertEqual(job["vuln_engines"], "nuclei,nmap")
+
+        html = self.assert_ok(
+            self.client.get(f"/mapper/job/{vuln_id}"),
+            "Active service discovery", "Vulnerability checks: nuclei, nmap",
+            "Vulnerability checks ran", "Nmap NSE vulnerability scripts",
+            "critical", "Example critical HTTP template",
+            "http-vuln-cve2017-5638",
+        )
+        self.assertIn("discarded", html)
+
+        data = self.client.get(f"/mapper/job/{vuln_id}/data.json").get_json()
+        self.assertEqual(data["vuln_scan"]["results"], {"nuclei": 1, "nmap": 1})
+        self.assertEqual(data["counts"]["critical_findings"], 1)
+        summary = self.get_job(vuln_id)["summary_json"]
+        summary = json.loads(summary)
+        self.assertEqual(summary["counts"]["critical_findings"], 1)
+        self.assertEqual(summary["vuln_scan"]["results"], {"nuclei": 1, "nmap": 1})
+
+        dashboard = self.assert_ok(
+            self.client.get("/mapper/"),
+            "Vuln scan", "critical", "1 critical",
+        )
+        self.assertIn("Recent completed job trend", dashboard)
+
+        compare_html = self.assert_ok(
+            self.client.get(f"/mapper/job/{vuln_id}/compare"),
+            f"#{baseline_id} → #{vuln_id}",
+            "Configuration changed between these jobs",
+            "Vulnerability checks False → True",
+            "Vulnerability scanners",
+            "New findings", "Example critical HTTP template",
+            "http-vuln-cve2017-5638", "Critical",
+        )
+        self.assertIn("Finding changes", compare_html)
+        diff = self.client.get(f"/mapper/job/{vuln_id}/diff.json").get_json()
+        fields = {row["field"] for row in diff["context"]["settings_changes"]}
+        self.assertIn("active_scan", fields)
+        self.assertIn("vuln_scan", fields)
+        self.assertIn("vuln_engines", fields)
+        self.assertEqual(diff["findings"]["by_severity"]["delta"]["Critical"], 1)
+        self.assertGreaterEqual(diff["summary"]["new_findings"], 2)
+        new_titles = {row["title"] for row in diff["findings"]["new"]}
+        self.assertIn("Example critical HTTP template (CVE-2024-0001)", new_titles)
+        self.assertIn("Nmap NSE: http-vuln-cve2017-5638", new_titles)
+
+        refused = self.post_retest(vuln_id, follow=True)
+        self.assert_ok(refused, "Confirm you are authorized")
+        self.assertEqual(self.jobs_count(), 2)
+
+        retested = self.post_retest(vuln_id, {"authorized": "1"})
+        self.assertEqual(retested.status_code, 302)
+        retest_id = int(retested.headers["Location"].rsplit("/", 1)[1])
+        self.assertEqual(self.jobs_count(), 3)
+        clone = self.get_job(retest_id)
+        self.assertEqual(clone["retest_of"], vuln_id)
+        self.assertEqual(clone["active_scan"], 1)
+        self.assertEqual(clone["vuln_scan"], 1)
+        self.assertEqual(clone["vuln_engines"], "nuclei,nmap")
+        self.assertEqual(len(self.vuln_calls), 4)
+        self.assert_ok(
+            self.client.get(f"/mapper/job/{retest_id}"),
+            f"Retest of #{vuln_id}", "Vulnerability checks ran",
+            "Example critical HTTP template",
+        )
+
+
+class IntelAndVulnScanTests(unittest.TestCase):
+    def test_ripe_stat_lookup_collapses_prefixes_and_caches(self):
+        calls = []
+
+        def fake_get(url, timeout):
+            calls.append(url)
+            if "network-info" in url:
+                return {"status": "ok", "data": {"asns": ["64500"], "prefix": "192.0.2.0/24"}}
+            if "announced-prefixes" in url:
+                return {"status": "ok", "data": {"prefixes": [
+                    {"prefix": "192.0.2.0/24"},
+                    {"prefix": "198.51.100.0/24"},
+                    {"prefix": "198.51.100.0/24"},
+                    {"prefix": "2001:db8::/32"},
+                ]}}
+            if "as-overview" in url:
+                return {"status": "ok", "data": {"holder": "Example Holder"}}
+            raise AssertionError(url)
+
+        client = intel.RipeStatClient(get_json=fake_get)
+        first = client.lookup_ips(["192.0.2.10"])
+        second = client.lookup_ips(["192.0.2.10"])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(first, second)
+        self.assertEqual(first["errors"], {})
+        asn = first["asns"][0]
+        self.assertEqual(asn["asn"], "AS64500")
+        self.assertEqual(asn["holder"], "Example Holder")
+        self.assertEqual(asn["prefixes"], ["192.0.2.0/24", "198.51.100.0/24"])
+        self.assertEqual(asn["matched_ips"], ["192.0.2.10"])
+        self.assertEqual(asn["address_count"], 512)
+
+        def failing_get(url, timeout):
+            if "network-info" in url:
+                return {"status": "ok", "data": {"asns": ["64500"], "prefix": "192.0.2.0/24"}}
+            return {"status": "error", "messages": [["E", "prefix lookup exploded"]]}
+
+        partial = intel.RipeStatClient(get_json=failing_get).lookup_ips(["192.0.2.10"])
+        self.assertEqual(partial["asns"][0]["prefixes"], ["192.0.2.0/24"])
+        self.assertEqual(partial["errors"]["AS64500:prefixes"], "prefix lookup exploded")
+        self.assertEqual(partial["errors"]["AS64500:holder"], "prefix lookup exploded")
+
+    def test_lookup_root_asns_handles_apex_dns_and_errors(self):
+        seen = []
+
+        def asn_lookup(ips):
+            seen.append(list(ips))
+            return {
+                "asns": [{
+                    "asn": "64500", "holder": "Example Holder",
+                    "prefixes": ["192.0.2.0/24", "192.0.2.0/24"],
+                    "matched_ips": ["192.0.2.10"],
+                }],
+                "errors": {"note": "partial warning"},
+            }
+
+        dns = FakeDns({"example.test": {"A": ["192.0.2.10"], "CNAME": ["edge.example.test"]}})
+        result = intel.lookup_root_asns(
+            "Example.TEST.", dns_factory=lambda *args, **kwargs: dns,
+            asn_lookup=asn_lookup,
+        )
+        self.assertEqual(result["root"], "example.test")
+        self.assertEqual(result["root_ips"], ["192.0.2.10"])
+        self.assertEqual(result["cname"], ["edge.example.test"])
+        self.assertEqual(result["asns"][0]["asn"], "AS64500")
+        self.assertEqual(result["asns"][0]["prefixes"], ["192.0.2.0/24"])
+        self.assertEqual(result["errors"], {"note": "partial warning"})
+        self.assertEqual(seen, [["192.0.2.10"]])
+
+        empty = intel.lookup_root_asns(
+            "example.test", dns_factory=lambda *args, **kwargs: FakeDns({}),
+            asn_lookup=lambda ips: self.fail("asn lookup must not run without an A record"),
+        )
+        self.assertEqual(empty["asns"], [])
+        self.assertIn("No IPv4 address was resolved", empty["errors"]["dns"])
+
+        with self.assertRaises(recon.MappingError):
+            intel.lookup_root_asns("bad domain")
+
+    def test_discover_domain_collects_asn_prefixes_subdomains_and_scope_status(self):
+        records = copy.deepcopy(DNS_RECORDS)
+        records["ct.example.test"] = {"A": ["192.0.2.14"]}
+        asn_inputs = []
+
+        def subfinder(domain):
+            return [
+                "api.example.test", "external.example.test", "www.example.test",
+                "bad.other.test",
+            ]
+
+        def transparency(domain):
+            return ["ct.example.test", "external.example.test", "wild.example.test", "bad.other.test"]
+
+        def asn_lookup(ips):
+            asn_inputs.append(list(ips))
+            return {
+                "asns": [{
+                    "asn": "64500", "holder": "Example Holder",
+                    "prefixes": ["192.0.2.0/24", "203.0.113.0/24", "192.0.2.0/24"],
+                    "matched_ips": ["192.0.2.10"],
+                }],
+                "errors": {"asn": "partial warning"},
+            }
+
+        scopes = [
+            {"id": 1, "name": "Root scope", "root_domains": "example.test", "cidrs": "192.0.2.0/24"},
+            {"id": 2, "name": "Other", "root_domains": "other.test", "cidrs": "198.51.100.0/24"},
+        ]
+        result = intel.discover_domain(
+            "example.test", scopes=scopes,
+            dns_factory=lambda *args, **kwargs: FakeDns(records),
+            subfinder=subfinder, transparency=transparency, asn_lookup=asn_lookup,
+        )
+        self.assertEqual(asn_inputs, [["192.0.2.10"]])
+        self.assertEqual(result["root_ips"], ["192.0.2.10"])
+        self.assertTrue(result["root_authorized"])
+        self.assertEqual(result["root_scopes"], [{"id": 1, "name": "Root scope", "ip_authorized": True}])
+        self.assertEqual([scope["name"] for scope in result["scope_matches"]], ["Root scope"])
+        self.assertEqual(result["errors"], {"asn": "partial warning"})
+
+        asn = result["asns"][0]
+        self.assertEqual(asn["asn"], "AS64500")
+        self.assertEqual(asn["prefixes"], ["192.0.2.0/24", "203.0.113.0/24"])
+        self.assertFalse(asn["all_prefixes_authorized"])
+        self.assertEqual(asn["authorized_prefixes"], 1)
+        self.assertEqual(asn["address_count"], 512)
+        prefix_rows = {row["prefix"]: row for row in asn["prefix_rows"]}
+        self.assertTrue(prefix_rows["192.0.2.0/24"]["authorized"])
+        self.assertEqual(prefix_rows["192.0.2.0/24"]["scopes"], ["Root scope"])
+        self.assertFalse(prefix_rows["203.0.113.0/24"]["authorized"])
+        self.assertEqual(prefix_rows["203.0.113.0/24"]["scopes"], [])
+
+        self.assertEqual(result["counts"], {
+            "asns": 1,
+            "prefixes": 2,
+            "authorized_prefixes": 1,
+            "prefix_addresses": 512,
+            "hostnames": 6,
+            "resolved_hostnames": 5,
+            "unresolved_hostnames": 1,
+            "skipped_hostnames": 0,
+            "in_scope_hostnames": 6,
+            "active_eligible_hostnames": 4,
+        })
+        self.assertEqual(result["source_counts"], {
+            "root": 1, "common": 1, "subfinder": 2, "crt.sh": 2,
+        })
+        hostnames = {row["name"]: row for row in result["hostnames"]}
+        self.assertEqual(set(hostnames), {
+            "example.test", "www.example.test", "api.example.test",
+            "external.example.test", "ct.example.test", "wild.example.test",
+        })
+        self.assertEqual(hostnames["api.example.test"]["sources"], ["subfinder"])
+        self.assertEqual(hostnames["api.example.test"]["ips"], ["192.0.2.12"])
+        self.assertTrue(hostnames["api.example.test"]["active_eligible"])
+        self.assertEqual(hostnames["external.example.test"]["sources"], ["crt.sh", "subfinder"])
+        self.assertTrue(hostnames["external.example.test"]["domain_authorized"])
+        self.assertFalse(hostnames["external.example.test"]["ip_authorized"])
+        self.assertTrue(hostnames["external.example.test"]["in_scope"])
+        self.assertFalse(hostnames["external.example.test"]["active_eligible"])
+        self.assertFalse(hostnames["wild.example.test"]["resolved"])
+        self.assertEqual(hostnames["wild.example.test"]["ips"], [])
+
+        # With only a CIDR-authorized profile the root domain is not authorized,
+        # but hostnames resolving into the CIDR remain active-eligible.
+        ip_only = intel.discover_domain(
+            "example.test", scopes=[{"name": "Default", "cidrs": "192.0.2.0/24"}],
+            dns_factory=lambda *args, **kwargs: FakeDns(records),
+            subfinder=subfinder, transparency=transparency, asn_lookup=asn_lookup,
+        )
+        self.assertFalse(ip_only["root_authorized"])
+        ip_hosts = {row["name"]: row for row in ip_only["hostnames"]}
+        self.assertTrue(ip_hosts["api.example.test"]["ip_authorized"])
+        self.assertTrue(ip_hosts["api.example.test"]["active_eligible"])
+        self.assertFalse(ip_hosts["external.example.test"]["in_scope"])
+        self.assertFalse(ip_hosts["wild.example.test"]["in_scope"])
+
+    def test_vulnscan_engine_parsing_row_builders_and_empty_target_safety(self):
+        self.assertEqual(
+            vulnscan.parse_engines("Nuclei, nmap;bogus,NUCLEI"), ["nuclei", "nmap"],
+        )
+        self.assertEqual(vulnscan.parse_engines(["nmap", "", "nmap"]), ["nmap"])
+        self.assertEqual(vulnscan.parse_engines(""), [])
+        self.assertEqual(vulnscan.options_from_config({"MAPPER_NUCLEI_RATE_LIMIT": "17"})["nuclei_rate_limit"], 17)
+
+        services = [
+            {"ip": "192.0.2.10", "port": 443, "service": "http", "tunnel": "ssl",
+             "tls_names": ["www.example.test"]},
+            {"ip": "192.0.2.10", "port": 8443, "service": "", "tunnel": "ssl"},
+            {"ip": "203.0.113.5", "port": 80, "service": "http"},
+            {"ip": "192.0.2.11", "port": 3306, "service": "mysql"},
+            {"ip": "192.0.2.12", "port": "bad", "service": "http"},
+        ]
+        networks = ["192.0.2.0/24"]
+        nuclei_rows = vulnscan.nuclei_scan_rows(services, networks)
+        self.assertEqual(
+            [(row["IP"], row["Port"], row["Service"]) for row in nuclei_rows],
+            [("192.0.2.10", "443", "http"), ("192.0.2.10", "8443", "https"), ("192.0.2.11", "3306", "mysql")],
+        )
+        self.assertEqual(nuclei_rows[0]["TLS_certificate_names_on_this_port"], "www.example.test")
+        self.assertEqual(nuclei_rows[1]["TLS_certificate_names_on_this_port"], "present")
+        self.assertEqual(
+            vulnscan.nmap_scan_rows(services, networks),
+            [{"IP": "192.0.2.10", "Port": "443"}, {"IP": "192.0.2.10", "Port": "8443"}, {"IP": "192.0.2.11", "Port": "3306"}],
+        )
+        self.assertFalse(vulnscan.in_scope("203.0.113.5", networks))
+        self.assertFalse(vulnscan.in_scope("not-an-ip", networks))
+
+        # Empty service lists never launch a scanner binary.
+        for engine in ("nuclei", "nmap"):
+            out = vulnscan.run_engine(engine, [], networks)
+            self.assertEqual(out["engine"], engine)
+            self.assertEqual(out["rows"], [])
+            self.assertEqual(out["targets"], 0)
+        with self.assertRaises(ValueError):
+            vulnscan.run_engine("openvas", [], networks)
+
+        progress = []
+        with mock.patch.object(vulnscan.nuclei_scan, "run_nuclei", return_value=[{"IP": "192.0.2.10", "Port": "443"}]) as run_nuclei:
+            out = vulnscan.run_engine(
+                "nuclei", services[:1], networks, progress=progress.append,
+                options={"nuclei_tags": "cve,kev", "nuclei_rate_limit": 12,
+                         "nuclei_concurrency": 7, "nuclei_request_timeout": 5,
+                         "nuclei_timeout": 600},
+            )
+        self.assertEqual(out["targets"], 1)
+        self.assertEqual(out["rows"], [{"IP": "192.0.2.10", "Port": "443"}])
+        self.assertEqual(progress, [0.05, 0.95])
+        kwargs = run_nuclei.call_args.kwargs
+        self.assertEqual(kwargs["tags"], "cve,kev")
+        self.assertEqual(kwargs["rate_limit"], 12)
+        self.assertEqual(kwargs["concurrency"], 7)
+        self.assertEqual(kwargs["request_timeout"], 5)
+        self.assertEqual(kwargs["timeout"], 600)
+        sent_rows = run_nuclei.call_args.args[0]
+        self.assertEqual(len(sent_rows), 1)
+        self.assertEqual(sent_rows[0]["IP"], "192.0.2.10")
+
+        with mock.patch.object(vulnscan.nmap_vuln, "run_scan") as run_scan, \
+                mock.patch.object(vulnscan.nmap_vuln, "parse_results", return_value=[{"IP": "192.0.2.10", "Script_ID": "x"}]) as parse_results:
+            out = vulnscan.run_engine(
+                "nmap", [services[1]], networks,
+                options={"nmap_scripts": "vuln and not dos", "nmap_script_timeout": "30s",
+                         "nmap_host_timeout": "5m", "nmap_timeout": 900},
+            )
+        self.assertEqual(out["targets"], 1)
+        self.assertEqual(out["rows"], [{"IP": "192.0.2.10", "Script_ID": "x"}])
+        run_scan.assert_called_once()
+        self.assertEqual(run_scan.call_args.kwargs["script_expr"], "vuln and not dos")
+        self.assertEqual(run_scan.call_args.kwargs["script_timeout"], "30s")
+        self.assertEqual(run_scan.call_args.kwargs["host_timeout"], "5m")
+        self.assertEqual(run_scan.call_args.kwargs["timeout"], 900)
+        parse_results.assert_called_once()
+
+    def test_normalise_scanner_findings_and_assessment_merge_filtering(self):
+        services = [{"ip": "192.0.2.10", "port": 443, "service": "https"}]
+        scanner_results = {
+            "nuclei": [
+                {
+                    "IP": "192.0.2.10", "Port": "443", "Service": "https",
+                    "Template_ID": "CVE-2024-0001", "Template_Name": "Example template",
+                    "Severity": "critical", "Matched_At": "https://192.0.2.10:443/",
+                    "Matcher_Name": "status", "Extracted_Results": "ok",
+                    "Tags": "cve,kev", "Description": "Example description",
+                    "Reference": "https://example.test/ref1;https://example.test/ref2",
+                },
+                {"IP": "203.0.113.5", "Port": "443", "Template_ID": "bad-ip", "Severity": "high"},
+                {"IP": "192.0.2.10", "Port": "8080", "Template_ID": "bad-port", "Severity": "high"},
+                {"IP": "192.0.2.10", "Port": "443", "Severity": "high"},
+            ],
+            "nmap": [
+                {
+                    "IP": "192.0.2.10", "Port": "443", "Service": "https",
+                    "Script_ID": "http-vuln-cve2017-5638", "Severity": "high",
+                    "Confidence": "high", "CVEs": "CVE-2017-5638",
+                    "Product": "nginx", "Version": "1.24.0", "Output": "VULNERABLE",
+                },
+                {"IP": "192.0.2.10", "Port": "443", "Script_ID": "empty-output", "Severity": "high"},
+                {"IP": "192.0.2.10", "Port": "22", "Script_ID": "bad-port", "Severity": "high", "Output": "x"},
+            ],
+        }
+        findings = recon.normalise_scanner_findings(scanner_results, services)
+        self.assertEqual(len(findings), 2)
+        by_category = {row["category"]: row for row in findings}
+        nuclei = by_category["Nuclei template"]
+        self.assertEqual(nuclei["severity"], "Critical")
+        self.assertEqual(nuclei["title"], "Example template (CVE-2024-0001)")
+        self.assertEqual(nuclei["target"], "192.0.2.10:443")
+        self.assertEqual(nuclei["ip"], "192.0.2.10")
+        self.assertEqual(nuclei["port"], 443)
+        self.assertEqual(nuclei["references"], ["https://example.test/ref1", "https://example.test/ref2"])
+        self.assertIn("Nuclei template CVE-2024-0001 matched https://192.0.2.10:443/", nuclei["evidence"])
+        nmap = by_category["Nmap NSE check"]
+        self.assertEqual(nmap["severity"], "High")
+        self.assertEqual(nmap["title"], "Nmap NSE: http-vuln-cve2017-5638")
+        self.assertEqual(nmap["target"], "192.0.2.10:443")
+        self.assertIn("CVE-2017-5638", nmap["evidence"])
+        self.assertIn("https://nmap.org/nsedoc/scripts/http-vuln-cve2017-5638.html", nmap["references"])
+
+        assessment = recon.build_assessment(
+            services, [], active_info={"ran": True}, scanner_results=scanner_results,
+            now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(assessment["by_severity"]["Critical"], 1)
+        self.assertEqual(assessment["by_severity"]["High"], 1)
+        self.assertEqual(assessment["coverage"]["scanner_matches"], 2)
+        self.assertEqual(assessment["coverage"]["nuclei_matches"], 1)
+        self.assertEqual(assessment["coverage"]["nmap_nse_matches"], 1)
+
+
 class ReconParsingTests(unittest.TestCase):
     def test_clean_hostname_and_domain_parsing(self):
         self.assertEqual(recon.clean_hostname("HTTPS://Portal.Example.TEST:8443/path?q=1"), "portal.example.test")
@@ -1470,12 +2169,16 @@ class ReconJobTests(unittest.TestCase):
             "rate": 150,
             "dns_servers": ["178.22.122.100"],
         }
+        transparency = overrides.pop("transparency", None)
+        vuln_runner = overrides.pop("vuln_runner", None)
         params.update(overrides)
         result = recon.run_mapping_job(
             params,
             dns_factory=dns_factory,
             subfinder=fake_subfinder_factory(self.subfinder_calls),
             active_scanner=scanner,
+            transparency=transparency,
+            vuln_runner=vuln_runner,
         )
         return result, created
 
@@ -1530,6 +2233,122 @@ class ReconJobTests(unittest.TestCase):
         )
         self.assertEqual(result["active"]["target_basis"], "in-scope IPs resolved from DNS")
         self.assertNotIn("203.0.113.7", self.scanner_calls[0]["targets"])
+
+    def test_vuln_scan_implies_active_filters_rows_and_isolates_engine_errors(self):
+        calls = []
+
+        def vuln_runner(engine, services, networks, progress=None):
+            calls.append({
+                "engine": engine,
+                "services": [(row["ip"], row["port"]) for row in services],
+                "networks": [str(n) for n in networks],
+            })
+            if engine == "nuclei":
+                if progress is not None:
+                    progress(0.5)
+                return {
+                    "engine": "nuclei", "targets": 1,
+                    "target_basis": "in-scope HTTP(S) endpoints",
+                    "rows": [
+                        {
+                            "IP": "192.0.2.10", "Port": "443",
+                            "Template_ID": "CVE-2024-0001",
+                            "Template_Name": "Example critical template",
+                            "Severity": "critical",
+                            "Matched_At": "https://192.0.2.10:443/",
+                            "Tags": "cve,kev",
+                            "Reference": "https://nvd.nist.gov/vuln/detail/CVE-2024-0001",
+                        },
+                        # Not an observed service endpoint -> must be discarded.
+                        {"IP": "192.0.2.10", "Port": "8080", "Template_ID": "x", "Severity": "high"},
+                        # Out of scope -> must be discarded.
+                        {"IP": "203.0.113.5", "Port": "443", "Template_ID": "y", "Severity": "high"},
+                    ],
+                }
+            raise RuntimeError("nmap NSE runner unavailable")
+
+        result, _ = self.run_job(vuln_scan=True, vuln_engines=["nuclei", "nmap"], vuln_runner=vuln_runner)
+        self.assertEqual([call["engine"] for call in calls], ["nuclei", "nmap"])
+        self.assertEqual(
+            calls[0]["services"],
+            [("192.0.2.11", 3306), ("192.0.2.10", 80), ("192.0.2.10", 443)],
+        )
+        self.assertEqual(calls[0]["networks"], ["192.0.2.0/24"])
+        self.assertTrue(result["active"]["requested"])
+        self.assertTrue(result["active"]["ran"])
+        self.assertEqual(result["params"]["vuln_scan"], True)
+        self.assertEqual(result["params"]["vuln_engines"], ["nuclei", "nmap"])
+        vuln = result["vuln_scan"]
+        self.assertTrue(vuln["requested"])
+        self.assertTrue(vuln["ran"])
+        self.assertEqual(vuln["engines_ran"], ["nuclei"])
+        self.assertEqual(vuln["results"], {"nuclei": 1, "nmap": 0})
+        self.assertEqual(vuln["dropped"], 2)
+        self.assertEqual(vuln["errors"]["nmap"], "nmap NSE runner unavailable")
+        self.assertEqual(vuln["errors"]["nuclei"], "")
+        self.assertEqual(result["counts"]["critical_findings"], 1)
+        self.assertEqual(result["assessment"]["by_severity"]["Critical"], 1)
+        self.assertEqual(result["assessment"]["coverage"]["nuclei_matches"], 1)
+        self.assertEqual(result["assessment"]["coverage"]["nmap_nse_matches"], 0)
+        scanner_finding = [
+            row for row in result["assessment"]["findings"]
+            if row["category"] == "Nuclei template"
+        ][0]
+        self.assertEqual(scanner_finding["severity"], "Critical")
+        self.assertEqual(scanner_finding["target"], "192.0.2.10:443")
+        self.assertIn("Nuclei template CVE-2024-0001", scanner_finding["evidence"])
+        self.assertEqual(scanner_finding["references"], ["https://nvd.nist.gov/vuln/detail/CVE-2024-0001"])
+        self.assertTrue(any("nmap NSE runner unavailable" in entry["message"] for entry in result["log"]))
+
+        # Passive certificate transparency feeds candidate hostnames when supplied.
+        ct_calls = []
+
+        def transparency(domain):
+            ct_calls.append(domain)
+            return ["ct.example.test", "evil.other.test"]
+
+        self.records["ct.example.test"] = {"A": ["192.0.2.14"]}
+        ct_result, _ = self.run_job(transparency=transparency)
+        self.assertEqual(ct_calls, ["example.test"])
+        row = [item for item in ct_result["hostnames"] if item["name"] == "ct.example.test"][0]
+        self.assertIn("crt.sh", row["sources"])
+        self.assertEqual(row["ips"], ["192.0.2.14"])
+        self.assertNotIn("evil.other.test", [item["name"] for item in ct_result["hostnames"]])
+
+    def test_vuln_scan_skipped_when_active_discovery_cannot_run(self):
+        params = {
+            "scope_domains": ["example.test"],
+            "scope_networks": ["192.0.2.0/24"],
+            "domains": ["example.test"],
+            "networks": ["192.0.2.8/29"],
+            "seeds": [],
+            "vuln_scan": True,
+            "vuln_engines": ["nuclei"],
+            "passive_subdomains": False,
+            "ports": "web",
+            "rate": 150,
+        }
+        called = []
+
+        def broken(targets, ports, rate, progress=None):
+            raise RuntimeError("naabu failed")
+
+        def vuln_runner(*args, **kwargs):
+            called.append(args)
+            return []
+
+        result = recon.run_mapping_job(
+            params,
+            dns_factory=lambda servers: FakeDns(self.records),
+            subfinder=lambda domain: [],
+            active_scanner=broken,
+            vuln_runner=vuln_runner,
+        )
+        self.assertEqual(called, [])
+        self.assertTrue(result["vuln_scan"]["requested"])
+        self.assertFalse(result["vuln_scan"]["ran"])
+        self.assertEqual(result["vuln_scan"]["results"], {"nuclei": 0, "nmap": 0})
+        self.assertIn("naabu failed", result["vuln_scan"]["error"])
 
     def test_active_job_records_scanner_failure_without_failing_the_job(self):
         def broken(targets, ports, rate, progress=None):
@@ -1644,7 +2463,10 @@ class ReconJobTests(unittest.TestCase):
             now=datetime(2026, 1, 1, tzinfo=timezone.utc),
         )
         self.assertEqual(assessment["total"], 11)
-        self.assertEqual(assessment["by_severity"], {"High": 6, "Medium": 4, "Low": 0, "Info": 1})
+        self.assertEqual(
+            assessment["by_severity"],
+            {"Critical": 0, "High": 6, "Medium": 4, "Low": 0, "Info": 1},
+        )
         titles = {finding["title"] for finding in assessment["findings"]}
         for expected in (
             "FTP service exposed", "vsftpd 2.3.4 backdoor candidate",

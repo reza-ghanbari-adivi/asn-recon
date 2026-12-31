@@ -1,0 +1,348 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Root-domain discovery{% endblock %}
+{% block page_title %}Root-domain discovery{% endblock %}
+{% block page_subtitle %}Enter a root domain such as pna.co.ir · discover its ASN, announced IPv4 prefixes and subdomains · authorize it as a scope profile{% endblock %}
+{% block content %}
+
+<div class="back-row">
+  <a class="back-link" href="{{ url_for('mapper.index') }}">{{ icon('arrow-left', 16) }} Back to surface mapper</a>
+</div>
+
+<div class="callout callout-info mp-callout">
+  {{ icon('shield', 18) }}
+  <div>
+    <strong>Discovery is passive.</strong>
+    Looking up a root domain resolves it through the configured DNS resolvers, asks RIPE Stat which ASN
+    originates the apex address and which IPv4 prefixes that ASN announces, and enumerates subdomains through
+    Subfinder and certificate transparency (crt.sh). This page does not send packets to the discovered hosts.
+    An administrator must turn a discovered root and its ASN prefixes into an authorized scope profile before
+    any active service discovery or vulnerability check can run against them.
+  </div>
+</div>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Look up a root domain</h2>
+      <div class="card-sub">The apex address is resolved first; its origin ASN and announced IPv4 prefixes define the candidate scope</div>
+    </div>
+  </div>
+  <form method="get" action="{{ url_for('mapper.discover') }}" class="form card-pad mp-discover-form">
+    <div class="field">
+      <label for="discover_domain">Root domain</label>
+      <input class="input" id="discover_domain" name="domain" type="text" value="{{ domain }}"
+             placeholder="e.g. pna.co.ir" autocomplete="off" required>
+      <div class="hint">Enter the organizational root, not a single hostname. Subdomains of this root are discovered passively and resolved through DNS.</div>
+    </div>
+    <div class="form-actions">
+      <button class="btn btn-primary" type="submit">{{ icon('search', 16) }} Discover ASN, prefixes and subdomains</button>
+      <span class="hint">Up to {{ resolve_cap|num }} hostnames are resolved during discovery; active checks are capped at {{ limits.max_active_ips|num }} addresses per job.</span>
+    </div>
+  </form>
+</section>
+
+{% if error %}
+<div class="callout callout-warn mp-callout">
+  {{ icon('alert', 18) }}
+  <div><strong>Discovery failed:</strong> {{ error }}</div>
+</div>
+{% endif %}
+
+{% if discovery %}
+{% set counts = discovery.counts %}
+<section class="grid mp-kpi-grid">
+  <div class="card stat">
+    <span class="stat-label">Root domain</span>
+    <span class="stat-value stat-value-sm mono">{{ discovery.root }}</span>
+    <span class="stat-sub">
+      {% if discovery.root_ips %}{{ discovery.root_ips|length }} apex IPv4 address(es){% else %}No apex IPv4 address resolved{% endif %}
+      {% if discovery.root_authorized %} · authorized{% else %} · not yet authorized{% endif %}
+    </span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Origin ASNs</span>
+    <span class="stat-value">{{ counts.asns }}</span>
+    <span class="stat-sub">{{ discovery.asns|map(attribute='asn')|join(', ') or 'None found' }}</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Announced IPv4 prefixes</span>
+    <span class="stat-value">{{ counts.prefixes }}</span>
+    <span class="stat-sub">{{ counts.authorized_prefixes }} authorized · {{ counts.prefix_addresses|num }} address(es) · {{ discovery.asns|map(attribute='holder')|select|first or 'holder unknown' }}</span>
+  </div>
+  <div class="card stat">
+    <span class="stat-label">Discovered hostnames</span>
+    <span class="stat-value">{{ counts.hostnames }}</span>
+    <span class="stat-sub">{{ counts.resolved_hostnames }} resolved · {{ counts.active_eligible_hostnames }} eligible for active checks{% if counts.skipped_hostnames %} · {{ counts.skipped_hostnames }} not resolved (cap){% endif %}</span>
+  </div>
+</section>
+
+{% if discovery.errors %}
+<div class="callout callout-warn mp-callout">
+  {{ icon('alert', 18) }}
+  <div>
+    <strong>Some passive sources did not answer.</strong> Results below come from the sources that did.
+    <ul class="mp-context-list">
+      {% for source, message in discovery.errors.items() %}
+      <li><span class="mono">{{ source }}</span>: {{ message }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+</div>
+{% endif %}
+
+<div class="grid grid-main-tight">
+  <div class="col-stack">
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">ASN and IPv4 prefixes</h2>
+          <div class="card-sub">Origin ASNs of {{ discovery.root }} and every IPv4 prefix each ASN announces according to RIPE Stat · checked against authorized scope profiles</div>
+        </div>
+      </div>
+      {% if discovery.asns %}
+      <div class="card-pad mp-asn-list">
+        {% for asn in discovery.asns %}
+        <div class="mp-asn-card">
+          <div class="mp-asn-head">
+            <div>
+              <div class="strong mono">{{ asn.asn or 'Unknown ASN' }}</div>
+              <div class="small muted">{{ asn.holder or 'Holder name unavailable' }}</div>
+            </div>
+            <div class="chips">
+              {% if asn.all_prefixes_authorized %}
+              <span class="badge badge-ok">All prefixes authorized</span>
+              {% elif asn.authorized_prefixes %}
+              <span class="badge sev-medium">{{ asn.authorized_prefixes }} of {{ asn.prefixes|length }} prefixes authorized</span>
+              {% else %}
+              <span class="badge sev-high">Not authorized</span>
+              {% endif %}
+              <span class="badge kind-badge">{{ asn.address_count|num }} address(es)</span>
+            </div>
+          </div>
+          <div class="small muted">Root address(es) in this ASN:
+            {% for ip in asn.matched_ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}
+          </div>
+          <div class="table-wrap spaced-top">
+            <table class="table">
+              <thead><tr><th>Announced IPv4 prefix</th><th>Addresses</th><th>Scope authorization</th><th>Covering profile(s)</th></tr></thead>
+              <tbody>
+                {% for row in asn.prefix_rows %}
+                <tr>
+                  <td class="mono">{{ row.prefix }}</td>
+                  <td class="small">{{ row.addresses|num }}</td>
+                  <td>
+                    {% if row.authorized %}<span class="badge badge-ok">Authorized</span>
+                    {% else %}<span class="badge sev-high">Out of scope</span>{% endif %}
+                  </td>
+                  <td class="small">{% for name in row.scopes %}<span class="chip">{{ name }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty">
+        <div class="empty-icon">{{ icon('globe', 28) }}</div>
+        <div class="empty-title">No origin ASN found</div>
+        <div class="empty-text">
+          {% if discovery.root_ips %}
+          RIPE Stat did not return an origin ASN for {{ discovery.root_ips|join(', ') }}. Check the lookup error above or create a scope profile manually.
+          {% else %}
+          No apex IPv4 address was resolved for {{ discovery.root }}. Verify the domain spelling and DNS resolvers, or add a seed hostname under this root to a scope profile manually.
+          {% endif %}
+        </div>
+      </div>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Discovered hostnames</h2>
+          <div class="card-sub">{{ discovery.hostnames|length }} hostname(s) from the root, common names, Subfinder and crt.sh · DNS resolution through the configured resolvers</div>
+        </div>
+        <div class="mp-sev-summary">
+          <span class="badge badge-ok">{{ counts.in_scope_hostnames }} authorized</span>
+          <span class="badge sev-high">{{ discovery.hostnames|length - counts.in_scope_hostnames }} not authorized</span>
+        </div>
+      </div>
+      {% if discovery.hostnames %}
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th>Hostname</th><th>Sources</th><th>IPv4 address(es)</th><th>CNAME</th><th>Scope status</th></tr>
+          </thead>
+          <tbody>
+            {% for row in discovery.hostnames %}
+            <tr>
+              <td class="mono evidence">{{ row.name }}{% if row.name == discovery.root %} <span class="badge kind-badge">root</span>{% endif %}</td>
+              <td>{% for source in row.sources %}<span class="badge kind-badge">{{ source }}</span> {% endfor %}</td>
+              <td class="small">{% for ip in row.ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">—</span>{% endfor %}</td>
+              <td class="mono small">{% for cname in row.cname %}{{ cname }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">—</span>{% endfor %}</td>
+              <td class="small">
+                {% if row.domain_authorized and row.ip_authorized %}
+                <span class="badge badge-ok">Domain + IP authorized</span>
+                {% elif row.domain_authorized %}
+                <span class="badge sev-medium">Domain authorized; IP out of scope</span>
+                {% elif row.ip_authorized %}
+                <span class="badge sev-info">IP authorized via profile range</span>
+                {% elif row.in_scope %}
+                <span class="badge sev-info">In scope</span>
+                {% else %}
+                <span class="badge sev-high">Not authorized</span>
+                {% endif %}
+                {% if row.active_eligible %}<div class="small muted">Active checks allowed after authorization</div>{% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="card-foot-note">
+        Hostnames outside every authorized scope are shown for context only and are never probed by mapping jobs.
+        Certificate transparency and Subfinder are passive third-party sources and can list stale or unrelated names.
+      </div>
+      {% else %}
+      <div class="empty">
+        <div class="empty-title">No hostnames discovered</div>
+        <div class="empty-text">Subfinder and crt.sh returned no subdomains for this root.</div>
+      </div>
+      {% endif %}
+    </section>
+  </div>
+
+  <div class="col-stack">
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Root summary</h2>
+          <div class="card-sub">What was learned about {{ discovery.root }}</div>
+        </div>
+      </div>
+      <div class="card-pad">
+        <dl class="kv">
+          <dt>Root domain</dt>
+          <dd><span class="chip mono">{{ discovery.root }}</span></dd>
+          <dt>Apex IPv4</dt>
+          <dd>{% for ip in discovery.root_ips %}<span class="chip mono">{{ ip }}</span> {% else %}<span class="muted">None resolved</span>{% endfor %}</dd>
+          <dt>Apex CNAME</dt>
+          <dd class="small">{% for cname in discovery.root_cname %}<span class="mono">{{ cname }}</span>{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">—</span>{% endfor %}</dd>
+          <dt>Authorized root</dt>
+          <dd>
+            {% if discovery.root_authorized %}
+            <span class="badge badge-ok">Yes</span>
+            <div class="small muted spaced-top">{% for scope in discovery.root_scopes %}<span class="chip">{{ scope.name }}</span> {% endfor %}</div>
+            {% else %}
+            <span class="badge sev-high">No</span>
+            <div class="small muted">No scope profile lists this root or a parent of it.</div>
+            {% endif %}
+          </dd>
+          <dt>Matching scopes</dt>
+          <dd>{% for scope in discovery.scope_matches %}<span class="chip">{{ scope.name }}</span> {% else %}<span class="muted">None</span>{% endfor %}</dd>
+          <dt>Passive sources</dt>
+          <dd class="small">Subfinder: {{ discovery.source_counts.subfinder }} new · crt.sh: {{ discovery.source_counts['crt.sh'] }} new</dd>
+        </dl>
+        <p class="note small spaced-top">
+          Announcements describe the whole ASN and its prefixes, which can cover many customers. Only authorize a root
+          domain and prefixes that you own or are formally authorized to test.
+        </p>
+      </div>
+    </section>
+
+    {% if current_user and current_user.role == 'admin' %}
+    <section class="card" id="authorize">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Authorize scope and run assessment</h2>
+          <div class="card-sub">Administrator only · saves {{ discovery.root }} and the discovered ASN IPv4 prefixes as an authorized scope profile</div>
+        </div>
+      </div>
+      {% if discovery.asns %}
+      <form method="post" action="{{ url_for('mapper.discover_authorize') }}" class="form card-pad" id="discoverAuthForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="root" value="{{ discovery.root }}">
+        <div class="field">
+          <label for="scope_choice">Scope profile</label>
+          <select class="input" id="scope_choice" name="scope_choice">
+            <option value="new">Create a new scope profile</option>
+            {% for scope in scopes %}
+            <option value="{{ scope.id }}">Add to existing: {{ scope.name }}</option>
+            {% endfor %}
+          </select>
+          <div class="hint">Adding to an existing profile merges the root domain and the discovered prefixes into that profile. Running or completed jobs keep their recorded scope.</div>
+        </div>
+        <div class="field">
+          <label for="new_name">New profile name</label>
+          <input class="input" id="new_name" name="new_name" type="text" maxlength="60"
+                 value="{{ (discovery.root ~ ' assessment')[:60] }}" placeholder="e.g. pna.co.ir assessment">
+          <div class="hint">Used only when creating a new profile. Must be unique, 1–60 characters.</div>
+        </div>
+        <div class="toggle-row">
+          <label class="toggle">
+            <input type="checkbox" name="run" value="1" checked>
+            <span class="toggle-track"></span>
+            <span class="toggle-text">
+              <strong>Start a full assessment job after saving</strong>
+              <em>Map {{ discovery.root }} and all passively discovered subdomains, run Naabu + Nmap version detection against in-scope IPs, then run Nuclei HTTP templates and Nmap NSE <span class="mono">vuln and not dos</span> checks on observed services.</em>
+            </span>
+          </label>
+        </div>
+        <label class="check-label mp-confirm">
+          <input type="checkbox" name="authorized" value="1" required>
+          <span>I confirm I own {{ discovery.root }} or am formally authorized to actively scan it and the IP ranges derived from its announced ASN prefixes.</span>
+        </label>
+        <div class="form-actions">
+          <button class="btn btn-primary" type="submit">{{ icon('shield', 16) }} Save scope and run full assessment</button>
+          <span class="hint">Ports <span class="mono">top1000</span> · rate <span class="mono">300</span>/s · active service discovery capped at {{ limits.max_active_ips|num }} addresses.</span>
+        </div>
+        <p class="note small">
+          Scanner findings are review leads, not proof of exploitability. Nuclei runs its non-intrusive HTTP profile
+          (intrusive, fuzz, brute-force, OAST, headless, file and code templates excluded); Nmap NSE runs vulnerability
+          scripts without DoS. Authentication, brute force and exploit payloads are never attempted.
+        </p>
+      </form>
+      {% else %}
+      <div class="card-pad">
+        <p class="muted small">No ASN prefix could be discovered for this root, so there is nothing to authorize automatically. Create or edit a scope profile manually under <a class="link" href="{{ url_for('mapper.scopes') }}">Authorized scopes</a>.</p>
+      </div>
+      {% endif %}
+    </section>
+    {% else %}
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Authorization required</h2>
+          <div class="card-sub">Only an administrator can turn this discovery into an authorized scope profile</div>
+        </div>
+      </div>
+      <div class="card-pad">
+        <p class="small muted">This lookup is passive and changed nothing. Ask an administrator to open this page, review the root and ASN prefixes, and authorize them as a scope profile before starting any active scan.</p>
+      </div>
+    </section>
+    {% endif %}
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">What the full assessment runs</h2>
+        </div>
+      </div>
+      <div class="card-pad">
+        <div class="mp-steps">
+          <div><span class="mp-step">1</span><div><strong>Passive enumeration</strong><div class="small muted">Root domain, common www name, Subfinder passive sources and certificate transparency.</div></div></div>
+          <div><span class="mp-step">2</span><div><strong>Scope validation</strong><div class="small muted">Only hostnames resolving into authorized ranges and in-scope IPs are ever probed; external results stay passive context.</div></div></div>
+          <div><span class="mp-step">3</span><div><strong>Service discovery</strong><div class="small muted">Naabu + Nmap <span class="mono">-sV --version-light</span> with TLS certificate and HTTP title scripts on in-scope targets.</div></div></div>
+          <div><span class="mp-step">4</span><div><strong>Vulnerability checks</strong><div class="small muted">Opt-in Nuclei HTTP templates and Nmap NSE vulnerability scripts against observed open services only.</div></div></div>
+          <div><span class="mp-step">5</span><div><strong>Assessment and reporting</strong><div class="small muted">Findings, graph, CSV exports, retest and comparison against a previous job.</div></div></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+{% endif %}
+
+{% endblock %}

@@ -11,7 +11,9 @@ from flask import (Blueprint, Response, abort, current_app, flash, g, jsonify,
                    redirect, render_template, request, url_for)
 
 from . import db
+from . import intel
 from . import recon
+from . import vulnscan
 from .auth import admin_required, client_ip, login_required
 
 bp = Blueprint("mapper", __name__, url_prefix="/mapper")
@@ -33,6 +35,9 @@ class JobRunner:
         self.dns_factory = config.get("MAPPER_DNS_FACTORY")
         self.subfinder = config.get("MAPPER_SUBFINDER")
         self.active_scanner = config.get("MAPPER_ACTIVE_SCANNER")
+        self.transparency = config.get("MAPPER_CRT_SH") or intel.crt_sh_lookup
+        self.vuln_runner = config.get("MAPPER_VULN_RUNNER")
+        self.vuln_options = vulnscan.options_from_config(config)
         self.max_services = int(config.get("MAPPER_MAX_SERVICES", 3000))
         self._queue: queue.Queue = queue.Queue()
         self._thread = None
@@ -50,6 +55,13 @@ class JobRunner:
         return recon.scan_services_active(
             targets, ports=ports, rate=rate, progress=progress,
             max_services=self.max_services,
+        )
+
+    def _run_vuln_engine(self, engine, services, networks, progress=None):
+        if self.vuln_runner is not None:
+            return self.vuln_runner(engine, services, networks, progress)
+        return vulnscan.run_engine(
+            engine, services, networks, progress=progress, options=self.vuln_options,
         )
 
     def submit(self, job_id: int) -> None:
@@ -112,6 +124,8 @@ class JobRunner:
                 "scope_networks": _lines(job["scope_cidrs"]),
                 "active_scan": bool(job["active_scan"]),
                 "passive_subdomains": bool(job["passive_subdomains"]),
+                "vuln_scan": bool(job["vuln_scan"]) if "vuln_scan" in job.keys() else False,
+                "vuln_engines": vulnscan.parse_engines(job["vuln_engines"]) if "vuln_engines" in job.keys() else [],
                 "ports": job["ports"],
                 "rate": job["rate"],
                 **self.params_base,
@@ -121,6 +135,8 @@ class JobRunner:
                 dns_factory=self.dns_factory,
                 subfinder=self.subfinder,
                 active_scanner=self._active_scan,
+                transparency=self.transparency,
+                vuln_runner=self._run_vuln_engine,
                 progress=on_progress,
             )
             self.result_dir.mkdir(parents=True, exist_ok=True)
@@ -132,6 +148,12 @@ class JobRunner:
                 "counts": result.get("counts") or {},
                 "risk": result.get("risk") or {},
                 "active": result.get("active") or {},
+                "vuln_scan": {
+                    "requested": bool((result.get("vuln_scan") or {}).get("requested")),
+                    "ran": bool((result.get("vuln_scan") or {}).get("ran")),
+                    "engines_requested": (result.get("vuln_scan") or {}).get("engines_requested") or [],
+                    "results": (result.get("vuln_scan") or {}).get("results") or {},
+                },
                 "generated_at": result.get("generated_at"),
             }
             db.update_job_at(
@@ -173,6 +195,10 @@ def _job_view(row) -> dict:
     ) or "whole scope profile"
     job["active_scan"] = bool(job.get("active_scan"))
     job["passive_subdomains"] = bool(job.get("passive_subdomains"))
+    job["vuln_scan"] = bool(job.get("vuln_scan"))
+    job["vuln_engines_list"] = vulnscan.parse_engines(job.get("vuln_engines"))
+    if job["vuln_scan"] and not job["vuln_engines_list"]:
+        job["vuln_engines_list"] = list(recon.DEFAULT_VULN_ENGINES)
     return job
 
 
@@ -321,6 +347,7 @@ def index():
             "ips": int(counts.get("ips", 0)),
             "services": int(counts.get("services", 0)),
             "findings": int(counts.get("findings", 0)),
+            "critical_findings": int(counts.get("critical_findings", 0)),
             "high_findings": int(counts.get("high_findings", 0)),
         })
     trend_points = trend_points[-10:]
@@ -335,43 +362,35 @@ def index():
     )
 
 
-@bp.route("/jobs", methods=["POST"])
-@login_required
-def job_create():
-    form = {
-        "scope_id": (request.form.get("scope_id") or "").strip(),
-        "domains": (request.form.get("domains") or "").strip(),
-        "cidrs": (request.form.get("cidrs") or "").strip(),
-        "seeds": (request.form.get("seeds") or "").strip(),
-        "ports": (request.form.get("ports") or "top100").strip().lower(),
-        "rate": (request.form.get("rate") or "300").strip(),
-    }
-    active_scan = request.form.get("active_scan") == "1"
-    authorized = request.form.get("authorized") == "1"
-    passive = request.form.get("passive_subdomains") == "1"
+def _create_job_from_inputs(scope, *, domains, cidrs, seeds, active_scan,
+                            authorized, passive, vuln_scan, engines,
+                            ports_text, rate_text, created_by, created_by_id,
+                            audit_action="mapper.job_started", retest_of=None):
+    """Validate job inputs against the scope and start a background job.
+
+    Returns ``(job_id, errors)``.  The caller handles flashing/redirecting.
+    """
     errors: list[str] = []
-
-    try:
-        scope_id = int(form["scope_id"])
-    except (TypeError, ValueError):
-        scope_id = 0
-    scope = db.get_scope(scope_id) if scope_id else None
-    if scope is None:
-        flash("Choose an authorized scope profile first.", "error")
-        return redirect(url_for("mapper.index"))
-
+    vuln_scan = bool(vuln_scan)
+    active_scan = bool(active_scan) or vuln_scan
+    engines = vulnscan.parse_engines(engines) if vuln_scan else []
+    if vuln_scan and not engines:
+        errors.append(
+            "Choose at least one vulnerability scanner (Nuclei or Nmap NSE), "
+            "or turn vulnerability scanning off."
+        )
     if active_scan and not authorized:
         errors.append(
             "Confirm you are authorized to actively scan the selected in-scope IPs, "
             "or leave active scanning off."
         )
     try:
-        _, ports_label = recon.parse_ports(form["ports"])
+        _, ports_label = recon.parse_ports(ports_text)
     except recon.MappingError as exc:
         errors.append(str(exc))
         ports_label = "top100"
     try:
-        rate = recon.validate_rate(form["rate"])
+        rate = recon.validate_rate(rate_text)
     except recon.MappingError as exc:
         errors.append(str(exc))
         rate = 300
@@ -379,7 +398,7 @@ def job_create():
     scope_roots, _ = recon.parse_domain_list(_lines(scope["root_domains"]))
     scope_nets, _ = recon.parse_cidr_list(_lines(scope["cidrs"]))
     resolved, target_errors = recon.resolve_targets(
-        scope_roots, scope_nets, form["domains"], form["cidrs"], form["seeds"],
+        scope_roots, scope_nets, domains, cidrs, seeds,
     )
     errors.extend(target_errors)
 
@@ -396,11 +415,8 @@ def job_create():
                 f"Active service discovery is limited to {limits['max_active_ips']} addresses "
                 "per job; narrow the ranges or leave active scanning off."
             )
-
     if errors:
-        for message in errors:
-            flash(message, "error")
-        return redirect(url_for("mapper.index"))
+        return None, errors
 
     job_id = db.create_job(
         scope_id=scope["id"], scope_name=scope["name"],
@@ -409,20 +425,67 @@ def job_create():
         domains="\n".join(resolved["domains"]),
         cidrs="\n".join(str(network) for network in resolved["networks"]),
         seeds="\n".join(resolved["seeds"]),
-        active_scan=active_scan, passive_subdomains=passive,
+        active_scan=active_scan, passive_subdomains=bool(passive),
+        vuln_scan=vuln_scan, vuln_engines=",".join(engines),
         ports=ports_label, rate=rate,
-        created_by=g.user["username"], created_by_id=g.user["id"],
+        created_by=created_by, created_by_id=created_by_id,
+        retest_of=retest_of,
     )
     target_text = ", ".join(
         resolved["domains"] + [str(n) for n in resolved["networks"]] + resolved["seeds"]
     )
-    db.record_audit(
-        "mapper.job_started",
+    detail = (
         f"job={job_id} scope={scope['name']} active={'yes' if active_scan else 'no'} "
-        f"targets={target_text}",
-        user=g.user, ip=client_ip(),
+        f"vuln_scan={'yes:' + ','.join(engines) if vuln_scan else 'no'} targets={target_text}"
     )
+    if retest_of:
+        detail += f" retest_of={retest_of}"
+    db.record_audit(audit_action, detail, user=g.user, ip=client_ip())
     current_app.extensions["mapper_runner"].submit(job_id)
+    return job_id, []
+
+
+@bp.route("/jobs", methods=["POST"])
+@login_required
+def job_create():
+    form = {
+        "scope_id": (request.form.get("scope_id") or "").strip(),
+        "domains": (request.form.get("domains") or "").strip(),
+        "cidrs": (request.form.get("cidrs") or "").strip(),
+        "seeds": (request.form.get("seeds") or "").strip(),
+        "ports": (request.form.get("ports") or "top100").strip().lower(),
+        "rate": (request.form.get("rate") or "300").strip(),
+    }
+    active_scan = request.form.get("active_scan") == "1"
+    authorized = request.form.get("authorized") == "1"
+    passive = request.form.get("passive_subdomains") == "1"
+    vuln_scan = request.form.get("vuln_scan") == "1"
+    engines = [
+        engine for engine, field in (("nuclei", "vuln_nuclei"), ("nmap", "vuln_nmap"))
+        if request.form.get(field) == "1"
+    ]
+
+    try:
+        scope_id = int(form["scope_id"])
+    except (TypeError, ValueError):
+        scope_id = 0
+    scope = db.get_scope(scope_id) if scope_id else None
+    if scope is None:
+        flash("Choose an authorized scope profile first.", "error")
+        return redirect(url_for("mapper.index"))
+
+    job_id, errors = _create_job_from_inputs(
+        scope,
+        domains=form["domains"], cidrs=form["cidrs"], seeds=form["seeds"],
+        active_scan=active_scan, authorized=authorized, passive=passive,
+        vuln_scan=vuln_scan, engines=engines,
+        ports_text=form["ports"], rate_text=form["rate"],
+        created_by=g.user["username"], created_by_id=g.user["id"],
+    )
+    if errors:
+        for message in errors:
+            flash(message, "error")
+        return redirect(url_for("mapper.index"))
     return redirect(url_for("mapper.job_detail", job_id=job_id))
 
 
@@ -575,7 +638,11 @@ def job_retest(job_id: int):
         return redirect(url_for("mapper.job_detail", job_id=job_id))
 
     errors: list[str] = []
-    active_scan = bool(row["active_scan"])
+    active_scan = bool(row["active_scan"]) or bool(row["vuln_scan"])
+    vuln_scan = bool(row["vuln_scan"])
+    engines = vulnscan.parse_engines(row["vuln_engines"]) if vuln_scan else []
+    if vuln_scan and not engines:
+        engines = list(recon.DEFAULT_VULN_ENGINES)
     authorized = request.form.get("authorized") == "1"
     if active_scan and not authorized:
         errors.append(
@@ -618,29 +685,23 @@ def job_retest(job_id: int):
             flash(message, "error")
         return redirect(url_for("mapper.job_detail", job_id=job_id))
 
-    new_job_id = db.create_job(
-        scope_id=scope["id"], scope_name=scope["name"],
-        scope_domains="\n".join(scope_roots),
-        scope_cidrs="\n".join(str(network) for network in scope_nets),
-        domains="\n".join(resolved["domains"]),
-        cidrs="\n".join(str(network) for network in resolved["networks"]),
-        seeds="\n".join(resolved["seeds"]),
-        active_scan=active_scan, passive_subdomains=bool(row["passive_subdomains"]),
-        ports=ports_label, rate=rate,
+    new_job_id, job_errors = _create_job_from_inputs(
+        scope,
+        domains="\n".join(_lines(row["domains"])),
+        cidrs="\n".join(_lines(row["cidrs"])),
+        seeds="\n".join(_lines(row["seeds"])),
+        active_scan=active_scan, authorized=authorized,
+        passive=bool(row["passive_subdomains"]),
+        vuln_scan=vuln_scan, engines=engines,
+        ports_text=row["ports"], rate_text=str(row["rate"]),
         created_by=g.user["username"], created_by_id=g.user["id"],
-        retest_of=job_id,
+        audit_action="mapper.job_retested", retest_of=job_id,
     )
-    target_text = ", ".join(
-        resolved["domains"] + [str(n) for n in resolved["networks"]] + resolved["seeds"]
-    )
-    db.record_audit(
-        "mapper.job_retested",
-        f"job={new_job_id} retest_of={job_id} scope={scope['name']} "
-        f"active={'yes' if active_scan else 'no'} targets={target_text}",
-        user=g.user, ip=client_ip(),
-    )
+    if job_errors:
+        for message in job_errors:
+            flash(message, "error")
+        return redirect(url_for("mapper.job_detail", job_id=job_id))
     flash(f"Retest job #{new_job_id} queued for mapping job #{job_id}.", "success")
-    current_app.extensions["mapper_runner"].submit(new_job_id)
     return redirect(url_for("mapper.job_detail", job_id=new_job_id))
 
 
@@ -695,6 +756,191 @@ def job_delete(job_id: int):
     )
     flash(f"Deleted mapping job #{job_id}.", "success")
     return redirect(url_for("mapper.index"))
+
+
+# -- root-domain discovery -> ASN/prefix -> full assessment ------------------
+
+def _discovery_kwargs() -> dict:
+    config = current_app.config
+    return {
+        "dns_servers": config.get("DNS_SERVERS"),
+        "dns_factory": config.get("MAPPER_DNS_FACTORY"),
+        "subfinder": config.get("MAPPER_SUBFINDER"),
+        "transparency": config.get("MAPPER_CRT_SH"),
+        "asn_lookup": config.get("MAPPER_ASN_LOOKUP"),
+    }
+
+
+@bp.route("/discover")
+@login_required
+def discover():
+    raw_domain = (request.args.get("domain") or "").strip()
+    scopes = [_scope_view(row) for row in db.list_scopes()]
+    discovery = None
+    error = ""
+    resolve_cap = max(
+        1,
+        min(
+            int(_limits()["max_hostnames"]),
+            int(current_app.config.get("MAPPER_PREVIEW_RESOLVE", intel.MAX_PREVIEW_RESOLVE)),
+        ),
+    )
+    if raw_domain:
+        try:
+            kwargs = _discovery_kwargs()
+            discovery = intel.discover_domain(
+                raw_domain,
+                scopes=scopes,
+                max_resolve=resolve_cap,
+                **kwargs,
+            )
+        except recon.MappingError as exc:
+            error = str(exc)
+        except Exception as exc:  # pragma: no cover - upstream/network safety net
+            error = f"Root discovery failed: {exc}"
+    return render_template(
+        "mapper_discover.html",
+        domain=raw_domain,
+        discovery=discovery,
+        error=error,
+        scopes=scopes,
+        limits=_limits(),
+        resolve_cap=resolve_cap,
+        default_ports="top1000",
+    )
+
+
+@bp.route("/discover/authorize", methods=["POST"])
+@admin_required
+def discover_authorize():
+    """Admin: turn discovered root + ASN prefixes into a scope profile.
+
+    The ASN/prefix lookup is repeated server-side rather than trusting values
+    posted by the browser.  When requested, a full root assessment job is
+    started immediately after the scope has been saved.
+    """
+    root = recon.clean_hostname(request.form.get("root"))
+    if not root:
+        flash("Enter a valid root domain to authorize.", "error")
+        return redirect(url_for("mapper.discover"))
+    run_after = request.form.get("run") == "1"
+    authorized = request.form.get("authorized") == "1"
+    if run_after and not authorized:
+        flash(
+            "Confirm you are authorized to run active service discovery and vulnerability "
+            "checks before starting the full assessment.",
+            "error",
+        )
+        return redirect(url_for("mapper.discover", domain=root))
+
+    try:
+        info = intel.lookup_root_asns(
+            root,
+            dns_servers=current_app.config.get("DNS_SERVERS"),
+            dns_factory=current_app.config.get("MAPPER_DNS_FACTORY"),
+            asn_lookup=current_app.config.get("MAPPER_ASN_LOOKUP"),
+        )
+    except Exception as exc:
+        flash(f"Could not resolve ASN information for {root}: {exc}", "error")
+        return redirect(url_for("mapper.discover", domain=root))
+    all_prefixes = []
+    for asn in info.get("asns") or []:
+        for prefix in asn.get("prefixes") or []:
+            if prefix not in all_prefixes:
+                all_prefixes.append(prefix)
+    if not info.get("asns") or not all_prefixes:
+        flash(
+            f"No announced IPv4 ASN prefixes could be resolved for {root}; nothing was authorized.",
+            "error",
+        )
+        return redirect(url_for("mapper.discover", domain=root))
+    networks, network_errors = recon.parse_cidr_list("\n".join(all_prefixes))
+    if network_errors or not networks:
+        flash("The discovered ASN prefixes could not be parsed; nothing was authorized.", "error")
+        return redirect(url_for("mapper.discover", domain=root))
+
+    choice = (request.form.get("scope_choice") or "new").strip()
+    asn_labels = ", ".join(asn["asn"] for asn in info["asns"] if asn.get("asn"))
+    if choice == "new":
+        name = (request.form.get("new_name") or "").strip()
+        if not 1 <= len(name) <= 60:
+            flash("Scope name must be between 1 and 60 characters.", "error")
+            return redirect(url_for("mapper.discover", domain=root))
+        if db.find_scope_by_name(name) is not None:
+            flash(f"A scope profile named {name!r} already exists. Choose it in the list instead.", "error")
+            return redirect(url_for("mapper.discover", domain=root))
+        notes = f"Created from root discovery for {root} ({asn_labels})."
+        scope_id = db.create_scope(
+            name, root, "\n".join(str(network) for network in networks),
+            notes[:500], g.user["username"],
+        )
+        db.record_audit(
+            "mapper.scope_from_discovery",
+            f"scope={name} root={root} asns={asn_labels} prefixes={','.join(str(n) for n in networks)}",
+            user=g.user, ip=client_ip(),
+        )
+        flash(
+            f"Created scope profile {name} with {root} and {len(networks)} ASN IPv4 prefix(es).",
+            "success",
+        )
+    else:
+        try:
+            scope_id = int(choice)
+        except (TypeError, ValueError):
+            scope_id = 0
+        existing = db.get_scope(scope_id) if scope_id else None
+        if existing is None:
+            abort(404, description="Scope profile not found.")
+        existing_domains, _ = recon.parse_domain_list(existing["root_domains"])
+        existing_networks, _ = recon.parse_cidr_list(existing["cidrs"])
+        merged_domains = list(existing_domains)
+        if root not in merged_domains:
+            merged_domains.append(root)
+        merged_networks, _ = recon.parse_cidr_list(
+            "\n".join(str(network) for network in list(existing_networks) + list(networks))
+        )
+        db.update_scope(
+            scope_id,
+            root_domains="\n".join(merged_domains),
+            cidrs="\n".join(str(network) for network in merged_networks),
+        )
+        db.record_audit(
+            "mapper.scope_from_discovery",
+            f"scope={existing['name']} action=update root={root} asns={asn_labels} "
+            f"prefixes={','.join(str(n) for n in networks)}",
+            user=g.user, ip=client_ip(),
+        )
+        flash(
+            f"Added {root} and {len(networks)} ASN IPv4 prefix(es) to scope profile {existing['name']}.",
+            "success",
+        )
+
+    scope = db.get_scope(scope_id)
+    if not run_after:
+        return redirect(url_for("mapper.scopes"))
+
+    job_id, job_errors = _create_job_from_inputs(
+        scope,
+        domains=root, cidrs="", seeds="",
+        active_scan=True, authorized=True, passive=True,
+        vuln_scan=True, engines=list(recon.DEFAULT_VULN_ENGINES),
+        ports_text="top1000", rate_text="300",
+        created_by=g.user["username"], created_by_id=g.user["id"],
+        audit_action="mapper.root_assessment_started",
+    )
+    if job_errors:
+        for message in job_errors:
+            flash(message, "error")
+        flash(
+            f"Scope profile {scope['name']} was saved, but the assessment job could not be started.",
+            "error",
+        )
+        return redirect(url_for("mapper.discover", domain=root))
+    flash(
+        f"Started full assessment job #{job_id} for {root} against scope profile {scope['name']}.",
+        "success",
+    )
+    return redirect(url_for("mapper.job_detail", job_id=job_id))
 
 
 # -- authorized scope profiles (admin) -------------------------------------

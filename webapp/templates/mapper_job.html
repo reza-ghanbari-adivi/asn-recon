@@ -20,6 +20,7 @@
           {% else %}<span class="badge sev-unknown">Queued</span>{% endif %}
           {% if job.active_scan %}<span class="badge sev-high">Active service discovery</span>{% else %}<span class="badge sev-info">DNS only</span>{% endif %}
           {% if job.passive_subdomains %}<span class="badge kind-badge">Passive subdomains</span>{% endif %}
+          {% if job.vuln_scan %}<span class="badge sev-critical">Vulnerability checks: {{ job.vuln_engines_list|join(', ') }}</span>{% endif %}
           {% if retest_source %}<a class="badge kind-badge" href="{{ url_for('mapper.job_detail', job_id=retest_source.id) }}">Retest of #{{ retest_source.id }}</a>{% endif %}
         </div>
         <h2 class="mp-job-name">Attack surface: {{ job.targets_summary }}</h2>
@@ -75,7 +76,9 @@
       <dt>Job settings</dt>
       <dd class="small">
         Active ports <span class="mono">{{ job.ports }}</span> · rate <span class="mono">{{ job.rate }}</span>/s ·
-        passive subdomains {{ 'on' if job.passive_subdomains else 'off' }}
+        passive subdomains {{ 'on' if job.passive_subdomains else 'off' }} ·
+        vulnerability checks
+        {% if job.vuln_scan %}<span class="mono">{{ job.vuln_engines_list|join(', ') }}</span>{% else %}off{% endif %}
         {% if result %} · DNS queries <span class="mono">{{ result.counts.dns_queries }}</span> ({{ result.counts.dns_failures }} failed){% endif %}
       </dd>
     </dl>
@@ -100,7 +103,7 @@
     </div>
     <div class="progress"><div class="progress-fill" data-job-bar style="width: {{ job.progress }}%"></div></div>
     <p class="note small" data-job-note>
-      {% if job.active_scan %}Reverse DNS, passive subdomain enumeration, forward resolution and the confirmed in-scope active scan run in the background.{% else %}Reverse DNS, passive subdomain enumeration and forward resolution run in the background.{% endif %}
+      {% if job.active_scan %}Reverse DNS, passive subdomain enumeration, forward resolution, the confirmed in-scope active scan{% if job.vuln_scan %} and opt-in vulnerability checks{% endif %} run in the background.{% else %}Reverse DNS, passive subdomain enumeration and forward resolution run in the background.{% endif %}
       You can leave this page open; the job continues on the server.
     </p>
   </div>
@@ -161,12 +164,12 @@
     <span class="stat-value">{{ risk.High }}</span>
     <span class="stat-sub">{{ risk.Medium }} medium · {{ risk.Low }} low · {{ risk.Info }} info</span>
   </div>
-  <div class="card stat {{ 'stat-danger' if counts.get('high_findings', sev.get('High', 0)) else ('stat-warn' if sev.get('Medium', 0) else '') }}">
+  <div class="card stat {{ 'stat-danger' if counts.get('critical_findings', sev.get('Critical', 0)) or counts.get('high_findings', sev.get('High', 0)) else ('stat-warn' if sev.get('Medium', 0) else '') }}">
     <span class="stat-label">Assessment findings</span>
     <span class="stat-value">{{ findings_total }}</span>
     <span class="stat-sub">
       {% if assessment %}
-      {{ sev.get('High', 0) }} high · {{ sev.get('Medium', 0) }} medium · {{ sev.get('Low', 0) }} low · {{ sev.get('Info', 0) }} info
+      {{ sev.get('Critical', 0) }} critical · {{ sev.get('High', 0) }} high · {{ sev.get('Medium', 0) }} medium · {{ sev.get('Low', 0) }} low · {{ sev.get('Info', 0) }} info
       {% else %}
       Not assessed — retest to generate findings
       {% endif %}
@@ -202,6 +205,48 @@
     <strong>DNS-only mapping.</strong> No active packets were sent to the targets. Hostnames, IPs and URLs below come from
     PTR lookups, passive subdomain enumeration and forward DNS through the Iranian resolvers. URLs marked
     <span class="badge kind-badge">DNS-derived</span> are candidates, not confirmed live web servers.
+  </div>
+</div>
+{% endif %}
+
+{% set vuln = result.get('vuln_scan') or {} %}
+{% if vuln.requested %}
+  {% if vuln.ran and vuln.results %}
+  <div class="callout callout-info mp-callout">
+    {{ icon('shield', 18) }}
+    <div>
+      <strong>Vulnerability checks ran.</strong>
+      Nuclei HTTP templates: <span class="mono">{{ vuln.results.nuclei or 0 }}</span> match(es) ·
+      Nmap NSE vulnerability scripts: <span class="mono">{{ vuln.results.nmap or 0 }}</span> match(es).
+      {% if vuln.dropped %}{{ vuln.dropped }} scanner row(s) outside the observed in-scope endpoints were discarded.{% endif %}
+      Matches are review leads, not exploit proof — validate each one manually before acting.
+      {% if vuln.errors %}
+      <ul class="mp-context-list">
+        {% for engine, message in vuln.errors.items() %}{% if message %}<li><span class="mono">{{ engine }}</span>: {{ message }}</li>{% endif %}{% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </div>
+  {% else %}
+  <div class="callout callout-warn mp-callout">
+    {{ icon('alert', 18) }}
+    <div>
+      <strong>Vulnerability checks were requested but did not produce scanner results.</strong>
+      {{ vuln.error or '' }}
+      {% if vuln.errors %}
+      <ul class="mp-context-list">
+        {% for engine, message in vuln.errors.items() %}{% if message %}<li><span class="mono">{{ engine }}</span>: {{ message }}</li>{% endif %}{% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+{% elif job.vuln_scan %}
+<div class="callout callout-warn mp-callout">
+  {{ icon('alert', 18) }}
+  <div>
+    <strong>Vulnerability checks were requested for this job, but this stored result does not contain their output.</strong>
+    Retest the job to run the selected scanners against the current scope.
   </div>
 </div>
 {% endif %}
@@ -347,7 +392,7 @@
       <h2 class="card-title">Vulnerability assessment findings</h2>
       <div class="card-sub">
         {% if assessment %}
-        {{ findings_total }} review lead(s) derived from active-scan service/version banners, TLS certificate metadata, HTTP titles and open ports
+        {{ findings_total }} review lead(s) derived from active-scan service/version banners, TLS certificate metadata, HTTP titles, open ports{% if vuln.ran %} and opt-in Nuclei/Nmap NSE vulnerability checks{% endif %}
         {% else %}
         No assessment stored for this job
         {% endif %}
@@ -355,7 +400,7 @@
     </div>
     {% if assessment and assessment.by_severity %}
     <div class="mp-sev-summary">
-      {% for name in ['High', 'Medium', 'Low', 'Info'] %}
+      {% for name in ['Critical', 'High', 'Medium', 'Low', 'Info'] %}
       <span class="badge sev-{{ name|lower }}">{{ name }} {{ sev.get(name, 0) }}</span>
       {% endfor %}
     </div>
@@ -391,7 +436,7 @@
     <div class="empty-title">No findings recorded</div>
     <div class="empty-text">
       {% if active.requested %}
-      The active scan did not observe any service, TLS, HTTP title or version pattern that matched the assessment rules. Review the open services and URLs below manually.
+      The active scan did not observe any service, TLS, HTTP title, version or scanner pattern that matched the assessment rules.{% if vuln.requested %} Check the vulnerability-check notice above for any per-engine errors.{% endif %} Review the open services and URLs below manually.
       {% else %}
       This was a DNS-only job: no packets were sent to the targets, so service exposure and TLS checks were not performed. Run a retest with active service discovery enabled and authorized to generate findings.
       {% endif %}

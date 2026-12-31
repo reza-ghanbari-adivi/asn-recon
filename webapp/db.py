@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS mapper_jobs (
     seeds TEXT NOT NULL DEFAULT '',
     active_scan INTEGER NOT NULL DEFAULT 0,
     passive_subdomains INTEGER NOT NULL DEFAULT 1,
+    vuln_scan INTEGER NOT NULL DEFAULT 0,
+    vuln_engines TEXT NOT NULL DEFAULT '',
     ports TEXT NOT NULL DEFAULT 'top100',
     rate INTEGER NOT NULL DEFAULT 300,
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed')),
@@ -126,6 +128,10 @@ def init_db(path) -> None:
         }
         if "retest_of" not in job_columns:
             conn.execute("ALTER TABLE mapper_jobs ADD COLUMN retest_of INTEGER")
+        if "vuln_scan" not in job_columns:
+            conn.execute("ALTER TABLE mapper_jobs ADD COLUMN vuln_scan INTEGER NOT NULL DEFAULT 0")
+        if "vuln_engines" not in job_columns:
+            conn.execute("ALTER TABLE mapper_jobs ADD COLUMN vuln_engines TEXT NOT NULL DEFAULT ''")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -373,18 +379,21 @@ def create_job(
     created_by: str,
     created_by_id=None,
     retest_of=None,
+    vuln_scan: int = 0,
+    vuln_engines: str = "",
 ) -> int:
     db = get_db()
     cur = db.execute(
         "INSERT INTO mapper_jobs "
         "(scope_id, scope_name, scope_domains, scope_cidrs, domains, cidrs, seeds, "
-        " active_scan, passive_subdomains, ports, rate, status, stage, progress, "
-        " created_by, created_by_id, created_at, retest_of) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Queued', 0, ?, ?, ?, ?)",
+        " active_scan, passive_subdomains, vuln_scan, vuln_engines, ports, rate, "
+        " status, stage, progress, created_by, created_by_id, created_at, retest_of) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'Queued', 0, ?, ?, ?, ?)",
         (
             scope_id, str(scope_name), str(scope_domains), str(scope_cidrs),
             str(domains), str(cidrs), str(seeds), 1 if active_scan else 0,
-            1 if passive_subdomains else 0, str(ports), int(rate),
+            1 if passive_subdomains else 0, 1 if vuln_scan else 0,
+            str(vuln_engines or ""), str(ports), int(rate),
             str(created_by), created_by_id, now_iso(),
             int(retest_of) if retest_of else None,
         ),

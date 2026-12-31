@@ -11,8 +11,10 @@
     <strong>Scope profiles are the authorization boundary.</strong>
     A mapping job can only target root domains and IPv4 ranges listed in an administrator-approved scope profile
     (or narrower subsets of it). DNS-only mapping is the default and sends no packets to the targets themselves:
-    it queries the Iranian public resolvers below. Active service discovery is opt-in, runs only against
-    in-scope IPs inside the targets you select, and requires the confirmation checkbox.
+    it queries the Iranian public resolvers below. Active service discovery and vulnerability checks are opt-in,
+    run only against in-scope IPs inside the targets you select, and require the confirmation checkbox.
+    Have a root domain such as <span class="mono">pna.co.ir</span> and need its ASN, prefixes and subdomains?
+    <a class="link" href="{{ url_for('mapper.discover') }}">Start from root-domain discovery →</a>
   </div>
 </div>
 
@@ -24,9 +26,12 @@
           <h2 class="card-title">New mapping job</h2>
           <div class="card-sub">Choose an authorized scope profile, then optionally narrow what to map inside it</div>
         </div>
-        {% if current_user and current_user.role == 'admin' %}
-        <a class="link" href="{{ url_for('mapper.scopes') }}">Manage scope profiles →</a>
-        {% endif %}
+        <div class="mp-action-row">
+          <a class="link" href="{{ url_for('mapper.discover') }}">Discover from a root domain →</a>
+          {% if current_user and current_user.role == 'admin' %}
+          <a class="link" href="{{ url_for('mapper.scopes') }}">Manage scope profiles →</a>
+          {% endif %}
+        </div>
       </div>
 
       {% if scopes %}
@@ -117,6 +122,30 @@
               <input type="checkbox" name="authorized" value="1">
               <span>I confirm I am authorized to actively scan the in-scope IPs that this job will send packets to.</span>
             </label>
+
+            <div class="toggle-row mp-vuln-box">
+              <label class="toggle">
+                <input type="checkbox" name="vuln_scan" value="1" id="vulnScanToggle">
+                <span class="toggle-track"></span>
+                <span class="toggle-text">
+                  <strong>Vulnerability checks (opt-in)</strong>
+                  <em>After service discovery, run Nuclei HTTP templates and Nmap NSE vulnerability scripts against the observed in-scope services only. Findings are review leads, not exploit proof; authentication, brute force and exploit payloads are never attempted.</em>
+                </span>
+              </label>
+              <div class="mp-active-fields" id="vulnScanFields" hidden>
+                <div class="mp-form-grid">
+                  <label class="check-label mp-vuln-engine">
+                    <input type="checkbox" name="vuln_nuclei" value="1" checked>
+                    <span><strong>Nuclei HTTP templates</strong><div class="hint">Conservative HTTP profile: <span class="mono">cve,kev</span> tags; intrusive, fuzz, brute-force, OAST, headless, file and code templates are excluded.</div></span>
+                  </label>
+                  <label class="check-label mp-vuln-engine">
+                    <input type="checkbox" name="vuln_nmap" value="1" checked>
+                    <span><strong>Nmap NSE vulnerability scripts</strong><div class="hint">Runs the <span class="mono">vuln and not dos</span> script category against discovered open ports, with script timeouts.</div></span>
+                  </label>
+                </div>
+                <div class="hint spaced-top">Select at least one engine when vulnerability checks are enabled. Both need their tools installed on the server; any missing tool is reported per engine on the job page without failing the mapping.</div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -166,6 +195,7 @@
               </td>
               <td>
                 {% if job.active_scan %}<span class="badge sev-high">Active</span>{% else %}<span class="badge sev-info">DNS only</span>{% endif %}
+                {% if job.vuln_scan %}<div class="small spaced-top"><span class="badge sev-critical">Vuln scan</span></div>{% endif %}
               </td>
               <td>
                 {% if job.status == 'done' %}<span class="badge badge-ok">Done</span>
@@ -176,7 +206,7 @@
               <td class="small">
                 {% if job.status == 'done' and job.summary and job.summary.counts %}
                 {{ job.summary.counts.get('hostnames', 0) }} hostname(s) · {{ job.summary.counts.get('ips', 0) }} IP(s) · {{ job.summary.counts.get('services', 0) }} service(s) · {{ job.summary.counts.get('urls', 0) }} URL(s)
-                {% if job.summary.counts.get('findings') is not none %} · <strong>{{ job.summary.counts.get('findings', 0) }} finding(s)</strong>{% endif %}
+                {% if job.summary.counts.get('findings') is not none %} · <strong>{{ job.summary.counts.get('findings', 0) }} finding(s)</strong>{% if job.summary.counts.get('critical_findings') %} <span class="badge sev-critical">{{ job.summary.counts.get('critical_findings') }} critical</span>{% endif %}{% endif %}
                 {% elif job.status == 'failed' %}
                 <span class="muted">{{ job.error[:90] }}</span>
                 {% else %}
@@ -281,8 +311,9 @@
           <div><span class="mp-step">2</span><div><strong>PTR sweep</strong><div class="small muted">Reverse DNS over the targeted IP ranges through the Iranian resolvers.</div></div></div>
           <div><span class="mp-step">3</span><div><strong>Hostname discovery &amp; forward DNS</strong><div class="small muted">Root domains, seeds and passive subdomains are resolved (A / CNAME) and linked to IPs.</div></div></div>
           <div><span class="mp-step">4</span><div><strong>Optional active services</strong><div class="small muted">Naabu + Nmap map open ports, versions, TLS certificate metadata and HTTP titles on in-scope IPs only.</div></div></div>
-          <div><span class="mp-step">5</span><div><strong>Assessment &amp; graph</strong><div class="small muted">Exposure, TLS, default-page and version-banner review leads, plus the domain → hostname → IP → service graph and URLs.</div></div></div>
-          <div><span class="mp-step">6</span><div><strong>Retest &amp; compare</strong><div class="small muted">Retest a job against the current scope profile and diff added, removed and changed hosts, IPs, services, URLs and findings.</div></div></div>
+          <div><span class="mp-step">5</span><div><strong>Optional vulnerability checks</strong><div class="small muted">Opt-in Nuclei HTTP templates and Nmap NSE vulnerability scripts against observed in-scope services only; matches are review leads, not exploit proof.</div></div></div>
+          <div><span class="mp-step">6</span><div><strong>Assessment &amp; graph</strong><div class="small muted">Exposure, TLS, default-page, version-banner and scanner review leads, plus the domain → hostname → IP → service graph and URLs.</div></div></div>
+          <div><span class="mp-step">7</span><div><strong>Retest &amp; compare</strong><div class="small muted">Retest a job against the current scope profile and diff added, removed and changed hosts, IPs, services, URLs and findings.</div></div></div>
         </div>
       </div>
     </section>

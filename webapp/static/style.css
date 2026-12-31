@@ -798,6 +798,19 @@ details.expand-block > summary {
 .mp-active-fields[hidden] { display: none; }
 .mp-confirm { margin-top: 10px; align-items: flex-start; line-height: 1.45; }
 .mp-confirm input { margin-top: 2px; }
+.mp-vuln-box { margin-top: 12px; }
+.mp-vuln-engine { align-items: flex-start; line-height: 1.45; }
+.mp-vuln-engine input { margin-top: 2px; flex: none; }
+.mp-vuln-engine .hint { font-weight: 400; margin-top: 3px; }
+.stat-value-sm { font-size: 20px; overflow-wrap: anywhere; }
+.mp-discover-form { display: flex; flex-direction: column; gap: 4px; }
+.mp-discover-form .field { margin-bottom: 0; }
+.mp-discovery-form-grid { display: grid; grid-template-columns: 1fr; gap: 4px; }
+.mp-asn-list { display: flex; flex-direction: column; gap: 16px; }
+.mp-asn-card { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--surface-2); }
+.mp-asn-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.mp-asn-card .table-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.back-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 
 .mp-scope-list { display: flex; flex-direction: column; }
 .mp-scope-item { padding: 12px 0; border-bottom: 1px solid var(--border); }

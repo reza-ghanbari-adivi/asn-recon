@@ -29,6 +29,9 @@
       <a class="nav-link {{ 'active' if ep in ('mapper.index', 'mapper.job_detail') }}" href="{{ url_for('mapper.index') }}">
         {{ icon('network') }}<span>Surface mapper</span>
       </a>
+      <a class="nav-link {{ 'active' if ep == 'mapper.discover' }}" href="{{ url_for('mapper.discover') }}">
+        {{ icon('search') }}<span>Root discovery</span>
+      </a>
       {% if current_user and current_user.role == 'admin' %}
       <a class="nav-link {{ 'active' if ep == 'mapper.scopes' }}" href="{{ url_for('mapper.scopes') }}">
         {{ icon('sliders') }}<span>Authorized scopes</span>

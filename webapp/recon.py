@@ -89,8 +89,10 @@ MEDIUM_RISK_SERVICES = {
 WEB_PORTS = {80, 443, 3000, 5000, 8000, 8008, 8080, 8081, 8088, 8443, 8888, 9000, 9443}
 HTTPS_PORTS = {443, 8443, 9443}
 
-FINDING_SEVERITIES = ("High", "Medium", "Low", "Info")
-FINDING_SEVERITY_ORDER = {"High": 4, "Medium": 3, "Low": 2, "Info": 1}
+FINDING_SEVERITIES = ("Critical", "High", "Medium", "Low", "Info")
+FINDING_SEVERITY_ORDER = {"Critical": 5, "High": 4, "Medium": 3, "Low": 2, "Info": 1}
+VULN_ENGINES = ("nuclei", "nmap")
+DEFAULT_VULN_ENGINES = ("nuclei", "nmap")
 
 # Exposure review rules for observed services. These are heuristics derived
 # from the port/service pair; they are review leads, not exploit results.
@@ -1162,7 +1164,162 @@ def _finding_slug(value) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
 
 
-def build_assessment(services, hostnames, *, active_info=None, now=None) -> dict:
+SCANNER_CATEGORIES = ("Nuclei template", "Nmap NSE check")
+
+
+def _reference_list(value) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        raw = [str(item) for item in value]
+    else:
+        raw = re.split(r"[;,\s]+", str(value or ""))
+    refs = []
+    for item in raw:
+        text = str(item).strip().strip(";,")
+        if text and text not in refs:
+            refs.append(text[:500])
+    return refs
+
+
+def _scanner_severity(value) -> str:
+    text = str(value or "").strip().lower()
+    for name in FINDING_SEVERITIES:
+        if text == name.lower():
+            return name
+    return "Info"
+
+
+def normalise_scanner_findings(scanner_results, services=None) -> list[dict]:
+    """Convert Nuclei and Nmap-NSE result rows into finding candidates.
+
+    Only endpoints that were actually observed as open services are accepted;
+    anything else is discarded as a scope/consistency guard.
+    """
+    scanner_results = scanner_results or {}
+    valid_ips = set()
+    valid_endpoints = set()
+    for service in services or []:
+        ip = str(service.get("ip") or "").strip()
+        if not ip:
+            continue
+        valid_ips.add(ip)
+        try:
+            port = int(service.get("port"))
+        except (TypeError, ValueError):
+            continue
+        if port:
+            valid_endpoints.add((ip, port))
+
+    def accepted(ip: str, port: int) -> bool:
+        if not ip or ip not in valid_ips:
+            return False
+        if port:
+            return (ip, port) in valid_endpoints
+        return True
+
+    findings: list[dict] = []
+    for row in scanner_results.get("nuclei") or []:
+        if not isinstance(row, dict):
+            continue
+        ip = str(row.get("IP") or row.get("ip") or "").strip()
+        port_text = str(row.get("Port") or row.get("port") or "").strip()
+        port = int(port_text) if port_text.isdigit() else 0
+        if not accepted(ip, port):
+            continue
+        template_id = str(row.get("Template_ID") or row.get("template-id") or "").strip()
+        template_name = str(row.get("Template_Name") or "").strip()
+        if not template_id and not template_name:
+            continue
+        title = template_name or template_id
+        if template_name and template_id and template_id.lower() not in template_name.lower():
+            title = f"{template_name} ({template_id})"
+        matched_at = str(row.get("Matched_At") or "").strip()
+        matcher = str(row.get("Matcher_Name") or "").strip()
+        extracted = str(row.get("Extracted_Results") or "").strip()
+        tags = str(row.get("Tags") or "").strip()
+        matched_target = matched_at or (f"{ip}:{port}" if port else ip)
+        evidence_parts = [f"Nuclei template {template_id or title} matched {matched_target}"]
+        if matcher:
+            evidence_parts.append(f"matcher={matcher}")
+        if extracted:
+            evidence_parts.append(f"extracted={extracted}")
+        if tags:
+            evidence_parts.append(f"tags={tags}")
+        description = str(row.get("Description") or "").strip()
+        remediation = str(row.get("Remediation") or "").strip() or (
+            "Validate the template match manually, identify the affected software and version, "
+            "and apply the vendor fix or mitigation."
+        )
+        findings.append({
+            "severity": _scanner_severity(row.get("Severity")),
+            "category": "Nuclei template",
+            "title": title[:240],
+            "target": f"{ip}:{port}" if port else ip,
+            "ip": ip,
+            "port": port or None,
+            "service": str(row.get("Service") or "").strip(),
+            "confidence": "Active template match; validate manually",
+            "evidence": "; ".join(evidence_parts)[:1500],
+            "impact": (description or (
+                "The active HTTP template matched this endpoint. A template match is a validation "
+                "lead and does not by itself prove exploitability."
+            ))[:1500],
+            "remediation": remediation[:1500],
+            "references": _reference_list(row.get("Reference")),
+        })
+
+    for row in scanner_results.get("nmap") or []:
+        if not isinstance(row, dict):
+            continue
+        ip = str(row.get("IP") or row.get("ip") or "").strip()
+        port_text = str(row.get("Port") or row.get("port") or "").strip()
+        port = int(port_text) if port_text.isdigit() else 0
+        if not accepted(ip, port):
+            continue
+        script_id = str(row.get("Script_ID") or "").strip()
+        output = str(row.get("Output") or "").strip()
+        if not script_id or not output:
+            continue
+        cves = str(row.get("CVEs") or "").strip()
+        product = " ".join(part for part in (
+            str(row.get("Product") or "").strip(),
+            str(row.get("Version") or "").strip(),
+        ) if part)
+        evidence = f"Nmap NSE script {script_id}"
+        if product:
+            evidence += f" on {product}"
+        if cves:
+            evidence += f" (CVEs: {cves})"
+        evidence += f": {output}"
+        refs = _reference_list(cves) if cves else []
+        doc_url = f"https://nmap.org/nsedoc/scripts/{script_id}.html"
+        if doc_url not in refs:
+            refs.append(doc_url)
+        findings.append({
+            "severity": _scanner_severity(row.get("Severity")),
+            "category": "Nmap NSE check",
+            "title": f"Nmap NSE: {script_id}"[:240],
+            "target": f"{ip}:{port}" if port else ip,
+            "ip": ip,
+            "port": port or None,
+            "service": str(row.get("Service") or "").strip(),
+            "confidence": str(row.get("Confidence") or "Nmap NSE script output")[:120],
+            "evidence": evidence[:1500],
+            "impact": (
+                "The Nmap NSE vulnerability script reported a condition on this endpoint. "
+                "Script output can be a false positive or false negative; confirm it manually "
+                "before treating it as a confirmed vulnerability."
+            ),
+            "remediation": (
+                "Confirm the affected software/version and configuration, then apply the vendor "
+                "fix, upgrade or compensating control."
+            ),
+            "references": refs,
+        })
+    return findings
+
+
+def build_assessment(services, hostnames, *, active_info=None, now=None,
+                      scanner_results=None) -> dict:
     """Turn observed service, TLS and HTTP evidence into review findings.
 
     Findings are derived only from what the job already observed. They do not
@@ -1326,6 +1483,14 @@ def build_assessment(services, hostnames, *, active_info=None, now=None) -> dict
                     rule["impact"], rule["recommendation"], rule["references"],
                 )
 
+    scanner_candidates = normalise_scanner_findings(scanner_results, services)
+    for item in scanner_candidates:
+        add_finding(
+            item["severity"], item["category"], item["title"], item["ip"],
+            item["port"], item["service"], item["confidence"], item["evidence"],
+            item["impact"], item["remediation"], item["references"],
+        )
+
     findings.sort(key=lambda item: (
         -FINDING_SEVERITY_ORDER.get(item["severity"], 0),
         ip_sort_key(item["ip"]),
@@ -1373,6 +1538,13 @@ def build_assessment(services, hostnames, *, active_info=None, now=None) -> dict
             "certificates_with_validity": cert_validities,
             "http_titles_observed": http_titles,
             "active_scan_ran": bool(active_info.get("ran")),
+            "scanner_matches": len(scanner_candidates),
+            "nuclei_matches": sum(
+                1 for finding in findings if finding["category"] == "Nuclei template"
+            ),
+            "nmap_nse_matches": sum(
+                1 for finding in findings if finding["category"] == "Nmap NSE check"
+            ),
             "services_with_findings": len({
                 finding["target"] for finding in findings
                 if finding["port"] is not None and finding["category"] != "Service identification"
@@ -1380,13 +1552,17 @@ def build_assessment(services, hostnames, *, active_info=None, now=None) -> dict
         },
         "methodology": [
             "Findings come from active-scan service/version banners, TLS certificate metadata, "
-            "observed HTTP titles and the open-port list. DNS-only jobs produce no service findings.",
+            "observed HTTP titles, the open-port list and opt-in Nuclei/Nmap NSE active checks. "
+            "DNS-only jobs produce no service findings.",
             "Exposure ratings are heuristics based on the exposed service type, not proof that a "
             "vulnerability is exploitable. Authentication, brute force and exploit payloads are never tested by the mapper.",
             "TLS certificate expiry, self-signed status and hostname matching are evaluated from Nmap ssl-cert output; "
             "the presented certificate can vary by SNI hostname.",
             "Version review candidates compare the Nmap version banner with a small built-in list of known "
             "vulnerable releases. Vendors often backport fixes, so confirm the build and patch level before acting.",
+            "Nuclei template matches use a conservative HTTP profile (intrusive, fuzz, brute-force, OAST, "
+            "headless, file and code tags excluded). Nmap NSE runs the 'vuln and not dos' script category "
+            "against discovered ports. Both are review leads, not exploit proof; validate each match manually.",
             "External IPs and hostnames are context only and are never assessed or probed.",
         ],
     }
@@ -1405,7 +1581,8 @@ def _dedupe(values):
 
 
 def run_mapping_job(params, *, dns_factory=None, subfinder=None,
-                    active_scanner=None, log=None, progress=None) -> dict:
+                    active_scanner=None, transparency=None, vuln_runner=None,
+                    log=None, progress=None) -> dict:
     """Run one mapping job and return the JSON-serialisable result document."""
     dns_factory = dns_factory or DnsClient
     subfinder = subfinder or subfinder_lookup
@@ -1440,8 +1617,21 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
     seeds = _dedupe(
         name for name in (clean_hostname(s) for s in (params.get("seeds") or [])) if name
     )
-    active_requested = bool(params.get("active_scan"))
     passive_requested = bool(params.get("passive_subdomains", True))
+    vuln_requested = bool(params.get("vuln_scan"))
+    raw_engines = params.get("vuln_engines") or []
+    if isinstance(raw_engines, str):
+        raw_engines = [part.strip().lower() for part in raw_engines.replace(";", ",").split(",")]
+    vuln_engines = []
+    for raw_engine in raw_engines:
+        engine = str(raw_engine).strip().lower()
+        if engine in VULN_ENGINES and engine not in vuln_engines:
+            vuln_engines.append(engine)
+    if vuln_requested and not vuln_engines:
+        vuln_engines = list(DEFAULT_VULN_ENGINES)
+    if not vuln_requested:
+        vuln_engines = []
+    active_requested = bool(params.get("active_scan")) or vuln_requested
     ports_label = str(params.get("ports") or "top100").strip().lower() or "top100"
     parse_ports(ports_label)  # validate before doing any work
     rate = validate_rate(params.get("rate") or 300)
@@ -1565,6 +1755,23 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
                     added += 1
                 candidate_sources[name].add("subfinder")
             add_log(f"[+] Passive enumeration for {domain}: {added} new hostname(s).")
+
+        if transparency is not None:
+            for domain in target_domains:
+                try:
+                    found_ct = transparency(domain) or []
+                except Exception as exc:
+                    add_log(f"[!] Certificate-transparency lookup skipped for {domain}: {exc}")
+                    continue
+                added = 0
+                for raw in found_ct:
+                    name = clean_hostname(raw)
+                    if not name or not domain_within_domain(name, domain):
+                        continue
+                    if name not in candidate_sources:
+                        added += 1
+                    candidate_sources[name].add("crt.sh")
+                add_log(f"[+] Certificate transparency for {domain}: {added} new hostname(s).")
 
     handled = 0
     for name in list(candidate_sources):
@@ -1714,6 +1921,119 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
 
     services.sort(key=lambda item: (-RISK_ORDER.get(item["risk"], 0), ip_sort_key(item["ip"]), item["port"]))
     active_info["endpoints"] = len(services)
+
+    # -- 4b. Optional active vulnerability checks ---------------------------
+    vuln_info = {
+        "requested": vuln_requested,
+        "engines_requested": list(vuln_engines),
+        "engines_ran": [],
+        "ran": False,
+        "results": {"nuclei": 0, "nmap": 0},
+        "dropped": 0,
+        "errors": {engine: "" for engine in vuln_engines},
+        "coverage": {},
+        "error": "",
+    }
+    scanner_results: dict[str, list[dict]] = {"nuclei": [], "nmap": []}
+    if vuln_requested:
+        report(88, "Vulnerability checks")
+        add_log(
+            "[*] Active vulnerability checks requested: "
+            + ", ".join(vuln_engines)
+            + " (Nuclei HTTP templates and Nmap NSE common-vulnerability scripts)."
+        )
+        if not active_info["ran"]:
+            vuln_info["error"] = (
+                active_info.get("error")
+                or "Active service discovery did not run, so vulnerability checks were skipped."
+            )
+            add_log("[!] " + vuln_info["error"])
+        elif not services:
+            vuln_info["error"] = (
+                "Active service discovery found no open services, so vulnerability checks "
+                "had nothing to test."
+            )
+            add_log("[*] " + vuln_info["error"])
+        else:
+            if vuln_runner is None:
+                from . import vulnscan as _vulnscan
+
+                def vuln_runner(engine, engine_services, networks, progress=None):
+                    return _vulnscan.run_engine(
+                        engine, engine_services, networks, progress=progress,
+                    )
+
+            observed_endpoints = {(service["ip"], int(service["port"])) for service in services}
+            observed_ips = {service["ip"] for service in services}
+
+            def clean_engine_rows(raw_rows):
+                cleaned = []
+                dropped = 0
+                for raw in raw_rows or []:
+                    if not isinstance(raw, dict):
+                        dropped += 1
+                        continue
+                    row = dict(raw)
+                    ip = str(row.get("IP") or row.get("ip") or "").strip()
+                    port_text = str(row.get("Port") if row.get("Port") not in (None, "") else row.get("port") or "").strip()
+                    port = int(port_text) if port_text.isdigit() else 0
+                    if (
+                        not ip
+                        or ip not in observed_ips
+                        or ip not in active_set
+                        or not ip_in_networks(ip, scope_networks)
+                        or (port_text and not port_text.isdigit())
+                        or (port and (ip, port) not in observed_endpoints)
+                    ):
+                        dropped += 1
+                        continue
+                    row["IP"] = ip
+                    row["Port"] = str(port) if port else ""
+                    row.pop("ip", None)
+                    row.pop("port", None)
+                    cleaned.append(row)
+                return cleaned, dropped
+
+            for engine in vuln_engines:
+                def engine_progress(fraction, engine_name=engine):
+                    report(
+                        88 + int(max(0.0, min(1.0, float(fraction))) * 2),
+                        f"Vulnerability checks ({engine_name})",
+                    )
+                try:
+                    engine_output = vuln_runner(
+                        engine, list(services), scope_networks,
+                        progress=engine_progress,
+                    )
+                except Exception as exc:
+                    vuln_info["errors"][engine] = str(exc)[:1000] or exc.__class__.__name__
+                    add_log(f"[!] {engine} vulnerability checks failed: {exc}")
+                    continue
+                if isinstance(engine_output, dict):
+                    raw_rows = engine_output.get("rows") or []
+                    targets = int(engine_output.get("targets") or 0)
+                    basis = str(engine_output.get("target_basis") or "")
+                else:
+                    raw_rows = engine_output or []
+                    targets = 0
+                    basis = ""
+                cleaned, dropped = clean_engine_rows(raw_rows)
+                vuln_info["dropped"] += dropped
+                if dropped:
+                    add_log(
+                        f"[!] Dropped {dropped} {engine} row(s) outside observed in-scope endpoints."
+                    )
+                scanner_results[engine] = cleaned
+                vuln_info["results"][engine] = len(cleaned)
+                vuln_info["engines_ran"].append(engine)
+                vuln_info["coverage"][engine] = {
+                    "targets": targets, "target_basis": basis,
+                }
+                add_log(
+                    f"[+] {engine} vulnerability checks completed: {len(cleaned)} result(s), "
+                    f"{targets} target(s) ({basis or 'observed endpoints'})."
+                )
+            vuln_info["ran"] = bool(vuln_info["engines_ran"])
 
     # -- 5. Hostnames, IPs, URLs -------------------------------------------
     report(90, "Building URLs and graph")
@@ -1867,7 +2187,10 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
     ]
 
     # -- 5b. Vulnerability assessment from observed evidence ----------------
-    assessment = build_assessment(services, hostname_rows, active_info=active_info)
+    assessment = build_assessment(
+        services, hostname_rows, active_info=active_info,
+        scanner_results=scanner_results,
+    )
     service_finding_counts: dict[tuple[str, int], list[dict]] = defaultdict(list)
     ip_finding_counts: dict[str, list[dict]] = defaultdict(list)
     for finding in assessment["findings"]:
@@ -1893,6 +2216,7 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
     if assessment["total"]:
         add_log(
             f"[+] Vulnerability assessment produced {assessment['total']} finding(s): "
+            f"{assessment['by_severity']['Critical']} critical, "
             f"{assessment['by_severity']['High']} high, {assessment['by_severity']['Medium']} medium, "
             f"{assessment['by_severity']['Low']} low, {assessment['by_severity']['Info']} info."
         )
@@ -1982,6 +2306,7 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
         "graph_nodes": len(nodes),
         "graph_edges": len(edges),
         "findings": assessment["total"],
+        "critical_findings": assessment["by_severity"]["Critical"],
         "high_findings": assessment["by_severity"]["High"],
         "medium_findings": assessment["by_severity"]["Medium"],
         "low_findings": assessment["by_severity"]["Low"],
@@ -1998,6 +2323,8 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
             "seeds": seeds,
             "active_scan": active_requested,
             "passive_subdomains": passive_requested,
+            "vuln_scan": vuln_requested,
+            "vuln_engines": list(vuln_engines),
             "ports": ports_label,
             "rate": rate,
             "dns_servers": dns_servers,
@@ -2014,6 +2341,7 @@ def run_mapping_job(params, *, dns_factory=None, subfinder=None,
         "risk": risk_counts,
         "assessment": assessment,
         "active": active_info,
+        "vuln_scan": vuln_info,
         "domains": domain_rows,
         "hostnames": hostname_rows,
         "ips": ip_rows,
@@ -2121,6 +2449,8 @@ def export_csv(result: dict, kind: str) -> tuple[str, str]:
 DIFF_SETTING_LABELS = {
     "active_scan": "Active service discovery",
     "passive_subdomains": "Passive subdomain enumeration",
+    "vuln_scan": "Vulnerability checks",
+    "vuln_engines": "Vulnerability scanners",
     "ports": "Ports",
     "rate": "Rate",
 }
@@ -2392,6 +2722,7 @@ def compare_results(previous: dict, current: dict, previous_meta=None,
             "urls": int(counts.get("urls", len(result.get("urls") or []))),
             "observed_urls": int(counts.get("observed_urls", 0)),
             "findings": int(counts.get("findings", len(findings_list))),
+            "critical_findings": int(counts.get("critical_findings", by_sev.get("Critical", 0))),
             "high_findings": int(counts.get("high_findings", by_sev.get("High", 0))),
             "medium_findings": int(counts.get("medium_findings", by_sev.get("Medium", 0))),
             "low_findings": int(counts.get("low_findings", by_sev.get("Low", 0))),
@@ -2428,9 +2759,16 @@ def compare_results(previous: dict, current: dict, previous_meta=None,
         for key in ("domains", "cidrs", "seeds")
     )
     settings_changes = []
-    for field in ("active_scan", "passive_subdomains", "ports", "rate"):
-        prev_value = prev_params.get(field)
-        cur_value = cur_params.get(field)
+    for field in ("active_scan", "passive_subdomains", "vuln_scan", "vuln_engines", "ports", "rate"):
+        if field == "vuln_scan":
+            prev_value = bool(prev_params.get("vuln_scan", False))
+            cur_value = bool(cur_params.get("vuln_scan", False))
+        elif field == "vuln_engines":
+            prev_value = sorted(str(value) for value in (prev_params.get("vuln_engines") or []))
+            cur_value = sorted(str(value) for value in (cur_params.get("vuln_engines") or []))
+        else:
+            prev_value = prev_params.get(field)
+            cur_value = cur_params.get(field)
         if prev_value != cur_value:
             settings_changes.append({
                 "field": field,

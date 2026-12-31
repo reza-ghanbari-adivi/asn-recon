@@ -126,10 +126,10 @@
     <span class="stat-value">{{ counts.current.urls }}</span>
     <span class="stat-sub">was {{ counts.previous.urls }} ({{ '%+d'|format(counts.delta.urls) }}) · +{{ summary.added_urls }} / −{{ summary.removed_urls }} · {{ summary.changed_urls }} changed</span>
   </div>
-  <div class="card stat {{ 'stat-danger' if fin.by_severity.current.High or fin.new else ('stat-warn' if fin.by_severity.current.Medium else '') }}">
+  <div class="card stat {{ 'stat-danger' if fin.by_severity.current.Critical or fin.by_severity.current.High or fin.new else ('stat-warn' if fin.by_severity.current.Medium else '') }}">
     <span class="stat-label">Assessment findings</span>
     <span class="stat-value">{{ counts.current.findings }}</span>
-    <span class="stat-sub">was {{ counts.previous.findings }} ({{ '%+d'|format(counts.delta.findings) }}) · {{ summary.new_findings }} new / {{ summary.resolved_findings }} resolved · {{ summary.changed_findings }} changed</span>
+    <span class="stat-sub">was {{ counts.previous.findings }} ({{ '%+d'|format(counts.delta.findings) }}) · {{ summary.new_findings }} new / {{ summary.resolved_findings }} resolved · {{ summary.changed_findings }} changed{% if fin.by_severity.current.Critical %} · {{ fin.by_severity.current.Critical }} critical{% endif %}</span>
   </div>
   <div class="card stat {{ 'stat-danger' if risk.current.High else ('stat-warn' if risk.current.Medium else '') }}">
     <span class="stat-label">High-risk services</span>
@@ -170,7 +170,7 @@
       <div class="card-sub">{{ summary.new_findings }} new · {{ summary.resolved_findings }} resolved · {{ summary.changed_findings }} changed · {{ summary.persisted_findings }} unchanged</div>
     </div>
     <div class="mp-sev-summary">
-      {% for name in ['High', 'Medium', 'Low', 'Info'] %}
+      {% for name in ['Critical', 'High', 'Medium', 'Low', 'Info'] %}
       <span class="badge sev-{{ name|lower }}">{{ name }} {{ fin.by_severity.current[name] }} ({{ '%+d'|format(fin.by_severity.delta[name]) }})</span>
       {% endfor %}
     </div>

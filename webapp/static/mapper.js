@@ -85,10 +85,26 @@
   function initJobForm() {
     var toggle = document.getElementById("activeScanToggle");
     var fields = document.getElementById("activeScanFields");
+    var syncActive = function () {
+      if (fields) fields.hidden = !(toggle && toggle.checked);
+    };
     if (toggle && fields) {
-      var syncActive = function () { fields.hidden = !toggle.checked; };
       toggle.addEventListener("change", syncActive);
       syncActive();
+    }
+
+    var vulnToggle = document.getElementById("vulnScanToggle");
+    var vulnFields = document.getElementById("vulnScanFields");
+    if (vulnToggle && vulnFields) {
+      var syncVuln = function () {
+        vulnFields.hidden = !vulnToggle.checked;
+        if (vulnToggle.checked && toggle && !toggle.checked) {
+          toggle.checked = true;
+          syncActive();
+        }
+      };
+      vulnToggle.addEventListener("change", syncVuln);
+      syncVuln();
     }
 
     var scopeSelect = $("[data-scope-select]");
@@ -326,7 +342,8 @@
     }
     var bySeverity = assessment.by_severity || {};
     var rows = [
-      { label: "High", count: Number(bySeverity.High || 0), color: "#d23f4d" },
+      { label: "Critical", count: Number(bySeverity.Critical || 0), color: "#a11627" },
+      { label: "High", count: Number(bySeverity.High || 0), color: "#e07a35" },
       { label: "Medium", count: Number(bySeverity.Medium || 0), color: "#d6a020" },
       { label: "Low", count: Number(bySeverity.Low || 0), color: "#1f9d55" },
       { label: "Info", count: Number(bySeverity.Info || 0), color: "#64748b" }
@@ -534,7 +551,7 @@
           if (node) {
             node.textContent = "Job #" + point.id + " · " + point.scope + " · " + point.targets + " — " +
               seriesName + ": " + (seriesName === "Open services" ? point.services : point.findings) +
-              (seriesName === "Assessment findings" ? " (High " + point.high_findings + ", hostnames " + point.hostnames + ", IPs " + point.ips + ")" : "");
+              (seriesName === "Assessment findings" ? " (Critical " + (point.critical_findings || 0) + ", High " + point.high_findings + ", hostnames " + point.hostnames + ", IPs " + point.ips + ")" : "");
           }
           index += 1;
         });
@@ -574,7 +591,7 @@
     var findingsCur = ((diff.findings && diff.findings.by_severity && diff.findings.by_severity.current) || {});
     var riskPrev = ((diff.risk && diff.risk.previous) || {});
     var riskCur = ((diff.risk && diff.risk.current) || {});
-    var levels = ["High", "Medium", "Low", "Info"];
+    var levels = ["Critical", "High", "Medium", "Low", "Info"];
     var labels = [];
     var prevValues = [];
     var curValues = [];

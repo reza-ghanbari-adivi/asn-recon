@@ -7,6 +7,17 @@
 
 <div class="back-row">
   <a class="back-link" href="{{ url_for('mapper.index') }}">{{ icon('arrow-left', 16) }} Back to surface mapper</a>
+  <a class="btn btn-outline btn-sm" href="{{ url_for('mapper.discover') }}">{{ icon('search', 15) }} Discover scope from a root domain</a>
+</div>
+
+<div class="callout callout-info mp-callout">
+  {{ icon('shield', 18) }}
+  <div>
+    <strong>Prefer to start from a domain?</strong>
+    <a class="link" href="{{ url_for('mapper.discover') }}">Root-domain discovery</a> resolves a root such as
+    <span class="mono">pna.co.ir</span>, looks up its origin ASN and announced IPv4 prefixes, enumerates subdomains
+    passively and can turn the result into a scope profile and a full assessment job from one page.
+  </div>
 </div>
 
 <div class="grid grid-main-tight">
